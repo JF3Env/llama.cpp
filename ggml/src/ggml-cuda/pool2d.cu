@@ -24,7 +24,7 @@ static  __global__ void pool2d_nchw_kernel(
     const int start_w = cur_ow * sw - pw;
     const int bw = max(0, start_w);
     const int ew = min(iw, start_w + kw);
-    const To scale = 1. / (kh * kw);
+    const To scale = (To) (1.0f / (float) (kh * kw));
     To res = 0;
 
     switch (op) {
@@ -78,7 +78,7 @@ static __global__ void pool2d_nchw_kernel_warp(
 
     const int win_w     = ew - bw;
     const int win_elems = (eh - bh) * win_w;
-    const To scale = 1. / (kh * kw);
+    const To scale = (To) (1.0f / (float) (kh * kw));
 
     To res;
     switch (op) {
