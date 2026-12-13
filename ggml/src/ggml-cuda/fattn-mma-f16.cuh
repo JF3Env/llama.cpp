@@ -1552,10 +1552,23 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     constexpr int tile_stride = nbatch_combine + 4;
     static_assert((DVp/2) % nbatch_combine == 0, "bad nbatch_combine");
 
+    auto select_kq_cmr = [&](const int sel) -> float2 {
+        float kq_max_sel = KQ_max[0];
+        float kq_sum_sel = KQ_rowsum[0];
+#pragma unroll
+        for (int c = 1; c < cols_per_thread; ++c) {
+            if (sel == c) {
+                kq_max_sel = KQ_max[c];
+                kq_sum_sel = KQ_rowsum[c];
+            }
+        }
+        return make_float2(kq_max_sel, kq_sum_sel);
+    };
+
     if constexpr (cols_per_warp == 8) {
         const int jc_cwmo = (threadIdx.x % (2*T_C_VKQ::J)) / T_C_VKQ::J; // jc combine write meta offset
         const int jc_cwm = threadIdx.y*(2*T_C_VKQ::J) + 2*T_C_VKQ::get_j(-1) + jc_cwmo; // jc combine write meta
-        const float2 KQ_cmr = make_float2(KQ_max[jc_cwmo], KQ_rowsum[jc_cwmo]); // KQ combine max rowsum
+        const float2 KQ_cmr = select_kq_cmr(jc_cwmo); // KQ combine max rowsum
 
         if constexpr (swz) {
             __syncthreads();
@@ -1585,7 +1598,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         // Use the 16 bytes of padding in each Q column to store the meta data: KQ max, KQ rowsum, KQ max scale.
 #if defined(TURING_MMA_AVAILABLE)
         const int jc_cwm = threadIdx.y*cols_per_warp + T_C_VKQ::get_i(threadIdx.x % 4);
-        const float2 KQ_cmr = make_float2(KQ_max[threadIdx.x % cols_per_thread], KQ_rowsum[threadIdx.x % cols_per_thread]);
+        const float2 KQ_cmr = select_kq_cmr(threadIdx.x % cols_per_thread);
         const bool thread_should_write = threadIdx.x % 4 < cols_per_thread;
 #elif defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
         const int jc_cwm = threadIdx.y*cols_per_warp + T_C_VKQ::get_i(0);
@@ -1593,7 +1606,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         const bool thread_should_write = threadIdx.x / 16 < cols_per_thread;
 #else // Volta
         const int jc_cwm = threadIdx.y*cols_per_warp + T_C_KQ::get_i(threadIdx.x & 2);
-        const float2 KQ_cmr = make_float2(KQ_max[(threadIdx.x & 2) / 2], KQ_rowsum[(threadIdx.x & 2) / 2]);
+        const float2 KQ_cmr = select_kq_cmr((threadIdx.x & 2) / 2);
         const bool thread_should_write = T_C_KQ::J == 8 || T_C_KQ::get_j(threadIdx.x & 2) < 8;
 #endif // defined(TURING_MMA_AVAILABLE)
 
