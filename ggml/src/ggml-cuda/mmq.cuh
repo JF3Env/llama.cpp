@@ -433,6 +433,23 @@ static __host__ int ggml_cuda_mmq_get_nbytes_shared_x(const ggml_cuda_mmq_config
     return (txs.qs + txs.dm + txs.sc) * 4;
 }
 
+static constexpr __host__ __device__ int ggml_cuda_mmq_get_iq_lut_words(const ggml_type type, const int J) {
+    // Only stage the 1-8 KB IQ LUT into shared memory for wide-J tiles (J >= 64), where
+    // the one-time load is well-amortized and avoids redundant copies across thousands of small-J MoE CTAs.
+    if (J < 64) {
+        return 0;
+    }
+    switch (type) {
+        case GGML_TYPE_IQ1_S:   return NGRID_IQ1S;
+        case GGML_TYPE_IQ2_XXS: return 256 * 2;
+        case GGML_TYPE_IQ2_XS:  return 512 * 2;
+        case GGML_TYPE_IQ2_S:   return 1024 * 2;
+        case GGML_TYPE_IQ3_XXS: return 256;
+        case GGML_TYPE_IQ3_S:   return 512;
+        default:                return 0;
+    }
+}
+
 // ------------------------------------------------------------
 
 // Weight types with a fused gate/up/GLU path (see ggml_cuda_mmq_get_util_funcs).
@@ -1109,6 +1126,35 @@ static __global__ void mul_mat_q(
 
         ids_dst_shared[j] = j;
     }
+#if defined(AMPERE_MMA_AVAILABLE)
+    {
+        constexpr int iq_lut_words = ggml_cuda_mmq_get_iq_lut_words(type, J);
+        if constexpr (iq_lut_words > 0) {
+            constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, prec_src1);
+            int * tile_y_init = ids_dst_shared + J;
+            int * tile_x_init = tile_y_init + GGML_PAD(J*MMQ_TILE_Y_K, nwarps*warp_size);
+            uint32_t * s_lut  = (uint32_t *) (tile_x_init + I*sram_stride);
+            const uint32_t * src_lut = nullptr;
+            if constexpr (type == GGML_TYPE_IQ1_S) {
+                src_lut = iq1s_grid_gpu;
+            } else if constexpr (type == GGML_TYPE_IQ2_XXS) {
+                src_lut = (const uint32_t *) iq2xxs_grid;
+            } else if constexpr (type == GGML_TYPE_IQ2_XS) {
+                src_lut = (const uint32_t *) iq2xs_grid;
+            } else if constexpr (type == GGML_TYPE_IQ2_S) {
+                src_lut = (const uint32_t *) iq2s_grid;
+            } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
+                src_lut = iq3xxs_grid;
+            } else if constexpr (type == GGML_TYPE_IQ3_S) {
+                src_lut = iq3s_grid;
+            }
+#pragma unroll 4
+            for (int l = threadIdx.y*warp_size + threadIdx.x; l < iq_lut_words; l += nwarps*warp_size) {
+                s_lut[l] = src_lut[l];
+            }
+        }
+    }
+#endif // defined(AMPERE_MMA_AVAILABLE)
     __syncthreads();
 
     // The fused kernel needs the whole K range of a tile in one block, so it always uses tiling.
@@ -1336,6 +1382,12 @@ static constexpr __device__ int mul_mat_q_stream_k_fixup_nthreads() {
     // With NVIDIA warp32, the half-sized fixup launch has nthreads/64 warps.
     // GCN wave64 needs the full MMQ thread count to keep the same nthreads/64 wavefronts.
     return ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1);
+#elif defined(AMPERE_MMA_AVAILABLE)
+    // On Ampere+ (sm_80+), full nthreads (8 warps) halves sum[J/nwarps] registers and doubles
+    // warp occupancy to hide ~89% long_scoreboard DRAM latency when J is divisible by nwarps.
+    constexpr int nthreads = ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1);
+    constexpr int nwarps   = nthreads / ggml_cuda_get_physical_warp_size();
+    return (J % nwarps == 0) ? nthreads : (nthreads / 2);
 #else
     return ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) / 2;
 #endif // GCN
@@ -1376,6 +1428,39 @@ static __global__ void mul_mat_q_stream_k_fixup(
         return;
     }
 
+    // Only GB10 with J == 128 selects the tile order at runtime.
+#if __CUDA_ARCH__ == GGML_CUDA_CC_GB10
+    constexpr bool jiwz_available = J == 128;
+#else
+    constexpr bool jiwz_available = false;
+#endif // __CUDA_ARCH__ == GGML_CUDA_CC_GB10
+
+    int it, wt, zt, jt;
+    if (jiwz_available && ntizw.z != 0) {
+        mmq_get_tile_indices<MMQ_ITER_ORDER_JIWZ>(fastdiv(kbc0, blocks_per_ne00), ntj, nchannels_y, nsamples_y, ntizw, it, wt, zt, jt);
+    } else {
+        mmq_get_tile_indices<MMQ_ITER_ORDER_IWZJ>(fastdiv(kbc0, blocks_per_ne00), ntj, nchannels_y, nsamples_y, ntizw, it, wt, zt, jt);
+    }
+
+    const int i_max = nrows_x - it*I - 1;
+    int col_low = 0;
+    int j_sup   = 0;
+    if (!ids_dst) {
+        j_sup = ncols_dst - jt*J;
+        if ((fallback && i > i_max) || int(threadIdx.y) >= j_sup) {
+            return;
+        }
+    } else {
+        const ggml_cuda_mm_id_tile_spec tsj = tile_spec[jt];
+        zt      = tsj.expert;
+        col_low = tsj.col_low;
+        j_sup   = tsj.col_high - col_low;
+        // CTA-uniform early exit so __syncthreads() below stays deadlock-free.
+        if (j_sup <= 0 || (fallback && int(blockIdx.y)*warp_size > i_max)) {
+            return;
+        }
+    }
+
     bool any_fixup = false;
 
     // Iterate over previous blocks and sum up partial sums written to fixup buffer.
@@ -1393,7 +1478,6 @@ static __global__ void mul_mat_q_stream_k_fixup(
         }
 
         any_fixup = true;
-
 
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
@@ -1414,29 +1498,9 @@ static __global__ void mul_mat_q_stream_k_fixup(
         return;
     }
 
-    // Only GB10 with J == 128 selects the tile order at runtime.
-#if __CUDA_ARCH__ == GGML_CUDA_CC_GB10
-    constexpr bool jiwz_available = J == 128;
-#else
-    constexpr bool jiwz_available = false;
-#endif // __CUDA_ARCH__ == GGML_CUDA_CC_GB10
-
-    int it, wt, zt, jt;
-    if (jiwz_available && ntizw.z != 0) {
-        mmq_get_tile_indices<MMQ_ITER_ORDER_JIWZ>(fastdiv(kbc0, blocks_per_ne00), ntj, nchannels_y, nsamples_y, ntizw, it, wt, zt, jt);
-    } else {
-        mmq_get_tile_indices<MMQ_ITER_ORDER_IWZJ>(fastdiv(kbc0, blocks_per_ne00), ntj, nchannels_y, nsamples_y, ntizw, it, wt, zt, jt);
-    }
-
     if (!ids_dst) {
         const int64_t offset_dst = (int64_t) wt*stride_sample_dst + (int64_t) zt*stride_channel_dst + (int64_t) jt*J*stride_col_dst + it*I;
         dst += offset_dst;
-
-        const int i_max = nrows_x   - it*I - 1;
-        const int j_sup = ncols_dst - jt*J;
-        if (fallback && i > i_max) {
-            return;
-        }
 
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
@@ -1452,16 +1516,6 @@ static __global__ void mul_mat_q_stream_k_fixup(
     }
 
     __shared__ int ids_dst_shared[J];
-    const ggml_cuda_mm_id_tile_spec tsj = tile_spec[jt];
-    zt                 = tsj.expert;
-    const int col_low  = tsj.col_low;
-    const int col_high = tsj.col_high;
-    const int j_sup    = col_high - col_low;
-
-    if (j_sup <= 0) {
-        return;
-    }
-
     for (int j = threadIdx.y*warp_size + threadIdx.x; j < J; j += nwarps*warp_size) {
         ids_dst_shared[j] = ids_dst[col_low + j];
     }
@@ -1470,7 +1524,6 @@ static __global__ void mul_mat_q_stream_k_fixup(
     const int offset_dst = it*I;
     dst += offset_dst;
 
-    const int i_max = nrows_x  - it*I - 1;
     if (fallback && i > i_max) {
         return;
     }
@@ -1502,7 +1555,9 @@ static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const i
     const size_t nbs_ids = config.J*sizeof(int);
     const size_t nbs_x = ggml_cuda_mmq_get_nbytes_shared_x(config, cc);
     const size_t nbs_y = config.J * (sizeof(block_q8_1_mmq));
-    return nbs_ids + nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int));
+    const size_t nbs_lut = ampere_mma_available(ggml_cuda_highest_compiled_arch(cc)) ?
+        ggml_cuda_mmq_get_iq_lut_words(config.type, config.J) * sizeof(uint32_t) : 0;
+    return nbs_ids + nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int)) + nbs_lut;
 }
 
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
@@ -1616,7 +1671,10 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     const dim3 block_nums_fixup(block_nums_stream_k.x, config.I/warp_size, 1);
 
     // GCN wave64 already halves the warp count relative to NVIDIA warp32, so halving nwarps again would halve fixup parallelism.
-    const int nwarps_fixup = GGML_CUDA_CC_IS_GCN(cc) ? nwarps : nwarps/2;
+    // Ampere+ NVIDIA GPUs also use full nwarps when J % nwarps == 0 to halve sum[] regs and double active warps.
+    const bool full_nwarps_fixup = GGML_CUDA_CC_IS_GCN(cc) ||
+        (ampere_mma_available(ggml_cuda_highest_compiled_arch(cc)) && (J % nwarps == 0));
+    const int nwarps_fixup = full_nwarps_fixup ? nwarps : nwarps/2;
     const dim3 block_dims_fixup(block_dims.x, nwarps_fixup, block_dims.z);
 
     auto kernel = mul_mat_q<type, J, fallback, prec_src1, has_fusion>;

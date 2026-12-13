@@ -1227,7 +1227,17 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
 
     #pragma unroll
         for (int l = 0; l < QR1_S/2; ++l) {
+#if defined(AMPERE_MMA_AVAILABLE)
+            const int grid = [&]() {
+                if constexpr (J >= 64) {
+                    return ((const uint32_t *) (x_tile + I*sram_stride))[qs[l] | (((qh >> (3*l)) & 0x07) << 8)];
+                } else {
+                    return iq1s_grid_gpu[qs[l] | (((qh >> (3*l)) & 0x07) << 8)];
+                }
+            }();
+#else
             const int grid = iq1s_grid_gpu[qs[l] | (((qh >> (3*l)) & 0x07) << 8)];
+#endif
 
             const int grid0 = (grid >> 0) & 0x0F0F0F0F;
             const int grid1 = (grid >> 4) & 0x0F0F0F0F;
@@ -1289,7 +1299,17 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
 
 #pragma unroll
         for (int l = 0; l < QR2_XXS; ++l) {
+#if defined(AMPERE_MMA_AVAILABLE)
+            const uint2 grid_pos = [&]() {
+                if constexpr (J >= 64) {
+                    return ((const uint2 *) (x_tile + I*sram_stride))[aux8[l]];
+                } else {
+                    return ((const uint2 *) iq2xxs_grid)[aux8[l]];
+                }
+            }();
+#else
             const uint2 grid_pos = ((const uint2*)iq2xxs_grid)[aux8[l]];
+#endif
             const uint32_t signs = unpack_ksigns(aux32 >> (7 * l));
 
             const int signs0 = __vcmpne4(signs & 0x08040201, 0);
@@ -1353,7 +1373,17 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
 
     #pragma unroll
         for (int l = 0; l < QR2_XS; ++l) {
+#if defined(AMPERE_MMA_AVAILABLE)
+            const uint2 grid_pos = [&]() {
+                if constexpr (J >= 64) {
+                    return ((const uint2 *) (x_tile + I*sram_stride))[q2[l] & 0x1FF];
+                } else {
+                    return ((const uint2 *) iq2xs_grid)[q2[l] & 0x1FF];
+                }
+            }();
+#else
             const uint2 grid_pos = ((const uint2*)iq2xs_grid)[q2[l] & 0x1FF];
+#endif
             const uint32_t signs = unpack_ksigns(q2[l] >> 9);
 
             const int signs0 = __vcmpne4(signs & 0x08040201, 0);
@@ -1423,6 +1453,19 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
 
 #pragma unroll
         for (int l = 0; l < QR2_S; ++l) {
+#if defined(AMPERE_MMA_AVAILABLE)
+            const uint2 grid_pos = [&]() {
+                if constexpr (J >= 64) {
+                    return ((const uint2 *) (x_tile + I*sram_stride))[qs[l] | ((qh << (8-2*l)) & 0x300)];
+                } else {
+                    return ((const uint2 *) iq2s_grid)[qs[l] | ((qh << (8-2*l)) & 0x300)];
+                }
+            }();
+            const int signs0 = __vcmpne4(((signs_packed_8[l] & 0x03) << 7) | ((signs_packed_8[l] & 0x0C) << 21), 0x00000000);
+            const int signs1 = __vcmpne4(((signs_packed_8[l] & 0x30) << 3) | ((signs_packed_8[l] & 0xC0) << 17), 0x00000000);
+            const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
+            const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+#else
             const int * grid_pos = (const int *)(iq2s_grid + (qs[l] | ((qh << (8-2*l)) & 0x300)));
 
             const int signs0 = __vcmpne4(((signs_packed_8[l] & 0x03) << 7) | ((signs_packed_8[l] & 0x0C) << 21), 0x00000000);
@@ -1430,6 +1473,7 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
 
             const int grid_l = __vsub4(grid_pos[0] ^ signs0, signs0);
             const int grid_h = __vsub4(grid_pos[1] ^ signs1, signs1);
+#endif
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
             x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid_l;
@@ -1489,7 +1533,18 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
 
 #pragma unroll
         for (int l = 0; l < QR3_XXS; ++l) {
+#if defined(AMPERE_MMA_AVAILABLE)
+            const int2 grid_pos = [&]() {
+                if constexpr (J >= 64) {
+                    const uint32_t * lut = (const uint32_t *) (x_tile + I*sram_stride);
+                    return make_int2(lut[q3[2*l+0]], lut[q3[2*l+1]]);
+                } else {
+                    return make_int2(iq3xxs_grid[q3[2*l+0]], iq3xxs_grid[q3[2*l+1]]);
+                }
+            }();
+#else
             const int2 grid_pos = make_int2(iq3xxs_grid[q3[2*l+0]], iq3xxs_grid[q3[2*l+1]]);
+#endif
             const uint32_t signs = unpack_ksigns(aux32 >> (7*l));
 
             const int signs0 = __vcmpne4(signs & 0x08040201, 0);
@@ -1558,9 +1613,24 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
 
 #pragma unroll
         for (int l = 0; l < QR3_S; ++l) {
+#if defined(AMPERE_MMA_AVAILABLE)
+            const int2 grid_pos = [&]() {
+                if constexpr (J >= 64) {
+                    const uint32_t * lut = (const uint32_t *) (x_tile + I*sram_stride);
+                    return make_int2(
+                        lut[qs[2*l+0] | ((qh << (8 - 2*l)) & 0x100)],
+                        lut[qs[2*l+1] | ((qh << (7 - 2*l)) & 0x100)]);
+                } else {
+                    return make_int2(
+                        iq3s_grid[qs[2*l+0] | ((qh << (8 - 2*l)) & 0x100)],
+                        iq3s_grid[qs[2*l+1] | ((qh << (7 - 2*l)) & 0x100)]);
+                }
+            }();
+#else
             const int2 grid_pos = make_int2(
                 iq3s_grid[qs[2*l+0] | ((qh << (8 - 2*l)) & 0x100)],
                 iq3s_grid[qs[2*l+1] | ((qh << (7 - 2*l)) & 0x100)]);
+#endif
 
             const int signs0 = __vcmpne4(((signs_packed_8[l] & 0x03) << 7) | ((signs_packed_8[l] & 0x0C) << 21), 0x00000000);
             const int signs1 = __vcmpne4(((signs_packed_8[l] & 0x30) << 3) | ((signs_packed_8[l] & 0xC0) << 17), 0x00000000);
