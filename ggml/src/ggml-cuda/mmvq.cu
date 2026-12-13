@@ -827,10 +827,16 @@ static __global__ void mul_mat_vec_q(
     }
 
 
-    // Small-K single-column fast path: assign 1 warp per output row (rows_per_cuda_block == nwarps).
-    // Eliminates idle warps (when blocks_per_row_x < nwarps * blocks_per_iter_1warp), eliminates
-    // __syncthreads() barrier stalls (~45% on RTX 4070), eliminates shared memory, and cuts register usage.
-    if constexpr (small_k && ncols_dst == 1 && rows_per_cuda_block == nwarps && vdr * warp_size >= qi) {
+    // Small-K single-column fast path: assign 1 warp per output row (rows_per_cuda_block == nwarps)
+    // for 256-weight superblock (QK_K) quants without heavy LUT contention.
+    // Eliminates idle warps, __syncthreads() barrier stalls (~45% on RTX 4070), shared memory, and cuts registers.
+    constexpr bool mmvq_1warp_per_row_type =
+        type == GGML_TYPE_Q2_K    || type == GGML_TYPE_Q3_K    ||
+        type == GGML_TYPE_Q4_K    || type == GGML_TYPE_Q5_K    ||
+        type == GGML_TYPE_Q6_K    || type == GGML_TYPE_IQ1_S   ||
+        type == GGML_TYPE_IQ1_M   || type == GGML_TYPE_IQ2_XXS ||
+        type == GGML_TYPE_IQ2_S;
+    if constexpr (small_k && ncols_dst == 1 && rows_per_cuda_block == nwarps && vdr * warp_size >= qi && mmvq_1warp_per_row_type) {
         const int row = row0 + threadIdx.y;
         if (rows_per_cuda_block > 1 && uint32_t(row) >= stride_col_dst) {
             return;
@@ -1387,15 +1393,11 @@ static void mul_mat_vec_q_switch_ncols_dst(
         bool       use    = nwarps > 1 && blocks_per_row_x < nwarps * blocks_per_iter_1warp;
         if (!use && cc == GGML_CUDA_CC_ADA_LOVELACE && c_ncols_dst == 1 && nwarps > 1 && !has_ids &&
             vdr * warp_size >= qi && (int64_t) nrows_x * nchannels_dst >= 1024) {
-            // Low-bit quants (<4 bpw) have compact rows where 1-warp-per-row eliminates barrier/smem overhead
-            // and improves DRAM streaming even for large K (e.g. +4.4% on Qwen3.8-27B IQ2_XXS, +8.2% on Q2_K).
+            // Ultra-compact 256-weight superblocks (<2.6 bpw) where 1-warp-per-row eliminates barrier/smem overhead
+            // and improves DRAM streaming even for large K (+5.0% on Qwen3.8-27B IQ2_XXS, +8.0% on Q2_K).
             constexpr bool is_low_bit_ada =
-                type == GGML_TYPE_Q1_0    || type == GGML_TYPE_Q2_0   ||
-                type == GGML_TYPE_Q2_K    || type == GGML_TYPE_Q3_K   ||
-                type == GGML_TYPE_IQ1_S   || type == GGML_TYPE_IQ1_M  ||
-                type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS ||
-                type == GGML_TYPE_IQ2_S   || type == GGML_TYPE_IQ3_XXS ||
-                type == GGML_TYPE_IQ3_S;
+                type == GGML_TYPE_Q2_K  || type == GGML_TYPE_IQ1_S ||
+                type == GGML_TYPE_IQ1_M || type == GGML_TYPE_IQ2_XXS;
             if constexpr (is_low_bit_ada) {
                 use = true;
             }
@@ -1419,7 +1421,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
         const bool is_nvidia_pascal_older = GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_VOLTA;
 
         if (is_nvidia_turing_plus) {
-            if (cc != GGML_CUDA_CC_ADA_LOVELACE && ncols_dst == 1 &&
+            if (ncols_dst == 1 &&
                     std::find(iq_slow_turing.begin(), iq_slow_turing.end(), type) != iq_slow_turing.end()) {
                 use = false;
             }
