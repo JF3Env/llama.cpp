@@ -1003,6 +1003,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
 
+    q8_1_cache.release(device);
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
@@ -3303,6 +3304,63 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 }
 #endif // USE_CUDA_GRAPH
 
+static void ggml_cuda_q8_1_cache_invalidate_tensor(ggml_cuda_q8_1_cache & cache, const ggml_tensor * t) {
+    if (t == nullptr) {
+        cache.invalidate_all();
+        return;
+    }
+    uintptr_t lo = 0, hi = 0;
+    ggml_cuda_q8_1_cache::tensor_byte_span(t, lo, hi);
+    if (lo >= hi) {
+        cache.invalidate_all();
+        return;
+    }
+    cache.invalidate_range(lo, hi);
+}
+
+static void ggml_cuda_q8_1_cache_on_node_written(ggml_cuda_q8_1_cache & cache, const ggml_tensor * node) {
+    if (node == nullptr) {
+        cache.invalidate_all();
+        return;
+    }
+    switch (node->op) {
+        case GGML_OP_NONE:
+        case GGML_OP_RESHAPE:
+        case GGML_OP_VIEW:
+        case GGML_OP_PERMUTE:
+        case GGML_OP_TRANSPOSE:
+            return;
+        case GGML_OP_CPY:
+            ggml_cuda_q8_1_cache_invalidate_tensor(cache, node);
+            ggml_cuda_q8_1_cache_invalidate_tensor(cache, node->src[1]);
+            if (node->src[1] && node->src[1]->view_src) {
+                ggml_cuda_q8_1_cache_invalidate_tensor(cache, node->src[1]->view_src);
+            }
+            return;
+        case GGML_OP_SET_ROWS:
+            ggml_cuda_q8_1_cache_invalidate_tensor(cache, node);
+            if (node->view_src) {
+                ggml_cuda_q8_1_cache_invalidate_tensor(cache, node->view_src);
+            }
+            return;
+        case GGML_OP_FILL:
+        case GGML_OP_SSM_CONV:
+        case GGML_OP_GATED_DELTA_NET:
+        case GGML_OP_FLASH_ATTN_EXT:
+            ggml_cuda_q8_1_cache_invalidate_tensor(cache, node);
+            return;
+        default:
+            cache.on_node_written(node);
+            return;
+    }
+}
+
+static void ggml_cuda_q8_1_cache_on_nodes_written(ggml_cuda_q8_1_cache & cache, ggml_tensor * const * nodes, int count) {
+    for (int i = 0; i < count; ++i) {
+        ggml_cuda_q8_1_cache_on_node_written(cache, nodes[i]);
+    }
+}
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
 
@@ -3344,6 +3402,22 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         // Only perform the graph execution if CUDA graphs are not enabled, or we are capturing the graph.
         // With the use of CUDA graphs, the execution will be performed by the graph launch.
         if (!use_cuda_graph || cuda_graph_update_required) {
+            struct q8_1_cache_scope {
+                ggml_cuda_q8_1_cache & cache;
+                q8_1_cache_scope(ggml_cuda_q8_1_cache & c, bool is_capturing) : cache(c) {
+                    cache.invalidate_all();
+                    cache.graph_active = true;
+                    cache.capturing    = is_capturing;
+                    cache.stream_safe  = true;
+                }
+                ~q8_1_cache_scope() {
+                    cache.invalidate_all();
+                    cache.graph_active = false;
+                    cache.capturing    = false;
+                    cache.stream_safe  = false;
+                }
+            } q8_1_scope(cuda_ctx->q8_1_cache, use_cuda_graph && cuda_graph_update_required);
+
             [[maybe_unused]] int prev_i = 0;
 
             if (stream_ctx.concurrent_events.size() > 0) {
@@ -3414,6 +3488,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
                 if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx)) {
+                    cuda_ctx->q8_1_cache.invalidate_all();
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
                     chunk_end = i + chunk_size;
@@ -3433,9 +3508,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                         is_concurrent_event_active = false;
                         concurrent_event           = nullptr;
+                        cuda_ctx->q8_1_cache.invalidate_all();
                     } else {
                         GGML_ASSERT (concurrent_event->stream_mapping.find(node) != concurrent_event->stream_mapping.end());
                         cuda_ctx->curr_stream_no = concurrent_event->stream_mapping[node];
+                        cuda_ctx->q8_1_cache.invalidate_all();
                         GGML_LOG_DEBUG("Setting stream no to %d for node %s\n", cuda_ctx->curr_stream_no, node->name);
                     }
                 } else if (i - prev_i > 1) {
@@ -3445,6 +3522,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                     if (is_concurrent_event_active) {
                         cuda_ctx->curr_stream_no = concurrent_event->stream_mapping[node];
+                        cuda_ctx->q8_1_cache.invalidate_all();
                         GGML_LOG_DEBUG("Setting stream no to %d for node %s\n", cuda_ctx->curr_stream_no, node->name);
                     }
                 }
@@ -3461,6 +3539,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
+                const bool q8_stream_safe = (cuda_ctx->curr_stream_no == 0) && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx);
+                if (!q8_stream_safe) {
+                    cuda_ctx->q8_1_cache.invalidate_all();
+                }
+                cuda_ctx->q8_1_cache.stream_safe = q8_stream_safe;
+
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 // only the first node of a fused group can join
@@ -3469,6 +3553,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 if (nodes_to_skip != 0) {
+                    ggml_cuda_q8_1_cache_on_nodes_written(cuda_ctx->q8_1_cache, cgraph->nodes + i, nodes_to_skip + 1);
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
@@ -3500,9 +3585,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+                ggml_cuda_q8_1_cache_on_node_written(cuda_ctx->q8_1_cache, node);
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
+                    if (is_concurrent_event_active) {
+                        cuda_ctx->q8_1_cache.invalidate_all();
+                    }
                }
             }
 
