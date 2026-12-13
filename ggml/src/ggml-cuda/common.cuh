@@ -1470,6 +1470,261 @@ struct ggml_cuda_stream_context;
 // defined in internal-ops.cuh
 struct ggml_cuda_internal_async;
 
+// Per-context intra-graph Q8_1 quantized activation cache.
+// Eliminates redundant quantize_q8_1 / quantize_mmq_q8_1 / quantize_mmq_few_q8_1
+// launches when multiple consecutive GEMMs/GEMVs read the exact same unmodified
+// src1 tensor (e.g. Q/K/V projections, GDN qkv/z/a/b, unfused gate/up).
+// Persistent fixed-cap device slots are lazily allocated outside CUDA graph capture
+// and freed only on context destruction, keeping device pointers stable for CUDA graphs.
+struct ggml_cuda_q8_1_cache {
+    enum slot_id : int {
+        SLOT_MMVQ        = 0,
+        SLOT_MMQ_D4      = 1,
+        SLOT_MMQ_DS4     = 2,
+        SLOT_MMQ_D2S6    = 3,
+        SLOT_MMQ_FEW_D4  = 4,
+        SLOT_MMQ_FEW_DS4 = 5,
+        NUM_SLOTS        = 6,
+    };
+
+    struct key_t {
+        const void * src_data    = nullptr;
+        ggml_type    src_type    = GGML_TYPE_COUNT;
+        int64_t      ne10        = 0;
+        int64_t      ne11        = 0;
+        int64_t      ne12        = 0;
+        int64_t      ne13        = 0;
+        int64_t      s11         = 0;
+        int64_t      s12         = 0;
+        int64_t      s13         = 0;
+        int64_t      ne10_padded = 0;
+        uint32_t     flags       = 0;
+
+        bool operator==(const key_t & o) const {
+            return src_data    == o.src_data    &&
+                   src_type    == o.src_type    &&
+                   ne10        == o.ne10        &&
+                   ne11        == o.ne11        &&
+                   ne12        == o.ne12        &&
+                   ne13        == o.ne13        &&
+                   s11         == o.s11         &&
+                   s12         == o.s12         &&
+                   s13         == o.s13         &&
+                   ne10_padded == o.ne10_padded &&
+                   flags       == o.flags;
+        }
+    };
+
+    struct slot_t {
+        void *    ptr          = nullptr;
+        size_t    cap          = 0;
+        bool      alloc_failed = false;
+        bool      valid        = false;
+        uintptr_t src_lo       = 0;
+        uintptr_t src_hi       = 0;
+        key_t     key          = {};
+    };
+
+    slot_t slots[NUM_SLOTS] = {};
+    bool   graph_active     = false;
+    bool   capturing        = false;
+    bool   stream_safe      = false;
+
+    static bool is_disabled() {
+        static const bool disabled = [] {
+            const char * env = std::getenv("GGML_CUDA_DISABLE_Q8_1_CACHE");
+            return env != nullptr && std::atoi(env) != 0;
+        }();
+        return disabled;
+    }
+
+    static size_t default_cap(int slot_idx) {
+        switch (slot_idx) {
+            case SLOT_MMVQ:        return  2 * 1024 * 1024;
+            case SLOT_MMQ_D4:
+            case SLOT_MMQ_DS4:
+            case SLOT_MMQ_D2S6:    return 20 * 1024 * 1024;
+            case SLOT_MMQ_FEW_D4:
+            case SLOT_MMQ_FEW_DS4: return  2 * 1024 * 1024;
+            default:               return 0;
+        }
+    }
+
+    static void tensor_byte_span(const ggml_tensor * t, uintptr_t & lo, uintptr_t & hi) {
+        if (t == nullptr || t->data == nullptr) {
+            lo = 0;
+            hi = 0;
+            return;
+        }
+        const size_t blck_size = (size_t) ggml_blck_size(t->type);
+        const size_t type_size = ggml_type_size(t->type);
+        size_t span = type_size;
+        if (t->ne[0] > 0 && t->ne[1] > 0 && t->ne[2] > 0 && t->ne[3] > 0 && blck_size > 0) {
+            const size_t nb0_blocks = ((size_t) t->ne[0] + blck_size - 1) / blck_size;
+            size_t max_off = 0;
+            if (nb0_blocks > 1) max_off += (nb0_blocks - 1) * t->nb[0];
+            if (t->ne[1] > 1)   max_off += ((size_t) t->ne[1] - 1) * t->nb[1];
+            if (t->ne[2] > 1)   max_off += ((size_t) t->ne[2] - 1) * t->nb[2];
+            if (t->ne[3] > 1)   max_off += ((size_t) t->ne[3] - 1) * t->nb[3];
+            span = max_off + type_size;
+        }
+        const size_t nbytes = ggml_nbytes(t);
+        if (nbytes > span) {
+            span = nbytes;
+        }
+        lo = (uintptr_t) t->data;
+        hi = lo + span;
+    }
+
+    static bool op_writes_only_dst(enum ggml_op op) {
+        switch (op) {
+            case GGML_OP_MUL_MAT:
+            case GGML_OP_MUL_MAT_ID:
+            case GGML_OP_ADD:
+            case GGML_OP_ADD_ID:
+            case GGML_OP_SUB:
+            case GGML_OP_MUL:
+            case GGML_OP_DIV:
+            case GGML_OP_SCALE:
+            case GGML_OP_SQR:
+            case GGML_OP_SQRT:
+            case GGML_OP_SIN:
+            case GGML_OP_COS:
+            case GGML_OP_CLAMP:
+            case GGML_OP_LOG:
+            case GGML_OP_UNARY:
+            case GGML_OP_GLU:
+            case GGML_OP_RMS_NORM:
+            case GGML_OP_NORM:
+            case GGML_OP_L2_NORM:
+            case GGML_OP_GROUP_NORM:
+            case GGML_OP_ROPE:
+            case GGML_OP_SOFT_MAX:
+            case GGML_OP_GET_ROWS:
+            case GGML_OP_DUP:
+            case GGML_OP_CONT:
+            case GGML_OP_REPEAT:
+            case GGML_OP_CONCAT:
+            case GGML_OP_SUM_ROWS:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    void invalidate_all() {
+        for (int i = 0; i < NUM_SLOTS; ++i) {
+            slots[i].valid = false;
+        }
+    }
+
+    void invalidate_range(uintptr_t lo, uintptr_t hi) {
+        for (int i = 0; i < NUM_SLOTS; ++i) {
+            if (slots[i].valid && lo < slots[i].src_hi && slots[i].src_lo < hi) {
+                slots[i].valid = false;
+            }
+        }
+    }
+
+    void on_node_written(const ggml_tensor * node) {
+        if (node == nullptr) {
+            invalidate_all();
+            return;
+        }
+        switch (node->op) {
+            case GGML_OP_NONE:
+            case GGML_OP_RESHAPE:
+            case GGML_OP_VIEW:
+            case GGML_OP_PERMUTE:
+            case GGML_OP_TRANSPOSE:
+                return;
+            default:
+                break;
+        }
+        if (!op_writes_only_dst(node->op)) {
+            invalidate_all();
+            return;
+        }
+        uintptr_t lo = 0, hi = 0;
+        tensor_byte_span(node, lo, hi);
+        if (lo >= hi) {
+            invalidate_all();
+            return;
+        }
+        invalidate_range(lo, hi);
+    }
+
+    void on_nodes_written(ggml_tensor * const * nodes, int count) {
+        for (int i = 0; i < count; ++i) {
+            on_node_written(nodes[i]);
+        }
+    }
+
+    void * lookup_or_acquire(
+            int slot_idx, int device, const ggml_tensor * src1,
+            const key_t & key, size_t nbytes, bool & hit) {
+        hit = false;
+        if (!graph_active || !stream_safe || is_disabled() || slot_idx < 0 || slot_idx >= NUM_SLOTS) {
+            return nullptr;
+        }
+        if (ggml_cuda_get_device() != device) {
+            return nullptr;
+        }
+        slot_t & s = slots[slot_idx];
+        const size_t cap = default_cap(slot_idx);
+        if (nbytes == 0 || nbytes > cap) {
+            return nullptr;
+        }
+        if (s.valid && s.ptr != nullptr && nbytes <= s.cap && s.key == key) {
+            hit = true;
+            return s.ptr;
+        }
+        if (s.ptr == nullptr) {
+            if (s.alloc_failed || capturing) {
+                return nullptr;
+            }
+            cudaError_t err = cudaMalloc(&s.ptr, cap);
+            if (err != cudaSuccess) {
+                (void) cudaGetLastError();
+                s.ptr = nullptr;
+                s.alloc_failed = true;
+                return nullptr;
+            }
+            s.cap = cap;
+        }
+        if (nbytes > s.cap) {
+            return nullptr;
+        }
+        uintptr_t lo = 0, hi = 0;
+        tensor_byte_span(src1, lo, hi);
+        if (lo >= hi) {
+            return nullptr;
+        }
+        s.valid  = true;
+        s.key    = key;
+        s.src_lo = lo;
+        s.src_hi = hi;
+        return s.ptr;
+    }
+
+    void release(int device) {
+        bool switched = false;
+        for (int i = 0; i < NUM_SLOTS; ++i) {
+            if (slots[i].ptr != nullptr) {
+                if (!switched) {
+                    ggml_cuda_set_device(device);
+                    switched = true;
+                }
+                CUDA_CHECK(cudaFree(slots[i].ptr));
+                slots[i].ptr = nullptr;
+                slots[i].cap = 0;
+            }
+            slots[i].valid = false;
+            slots[i].alloc_failed = false;
+        }
+    }
+};
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1508,6 +1763,7 @@ struct ggml_backend_cuda_context {
 
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
     std::unique_ptr<ggml_cuda_internal_async> internal_async;
+    ggml_cuda_q8_1_cache q8_1_cache;
 
     ~ggml_backend_cuda_context();
 
