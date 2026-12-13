@@ -821,6 +821,108 @@ static __global__ void mul_mat_vec_q(
     }
 
 
+    // Small-K single-column fast path: assign 1 warp per output row (rows_per_cuda_block == nwarps).
+    // Eliminates idle warps (when blocks_per_row_x < nwarps * blocks_per_iter_1warp), eliminates
+    // __syncthreads() barrier stalls (~45% on RTX 4070), eliminates shared memory, and cuts register usage.
+    if constexpr (small_k && ncols_dst == 1 && rows_per_cuda_block == nwarps && vdr * warp_size >= qi) {
+        const int row = row0 + threadIdx.y;
+        if (rows_per_cuda_block > 1 && uint32_t(row) >= stride_col_dst) {
+            return;
+        }
+
+        float x_bias_val    = 0.0f;
+        float gate_bias_val = 0.0f;
+        float x_scale_val   = 1.0f;
+        float gate_scale_val = 1.0f;
+        if constexpr (has_fusion) {
+            if (threadIdx.x == 0) {
+                const uint32_t channel_bias = ids ? channel_x : channel_dst;
+                if (use_bias) {
+                    x_bias_val = x_bias[sample_dst * stride_sample_dst + channel_bias * stride_channel_dst + row];
+                }
+                if (use_gate_bias) {
+                    gate_bias_val = gate_bias[sample_dst * stride_sample_dst + channel_bias * stride_channel_dst + row];
+                }
+                if constexpr (type == GGML_TYPE_NVFP4) {
+                    if (use_scale) {
+                        x_scale_val = x_scale[ids ? channel_x : 0];
+                    }
+                    if (use_gate_scale) {
+                        gate_scale_val = gate_scale[ids ? channel_x : 0];
+                    }
+                }
+            }
+        }
+
+        const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
+        const int kbx_row = sample_x*stride_sample_x + channel_x*stride_channel_x + row*stride_row_x;
+        constexpr int blocks_per_iter_warp = vdr * warp_size / qi;
+        const int kqs = vdr * (threadIdx.x % (qi/vdr));
+
+        float acc = 0.0f;
+        float acc_gate = 0.0f;
+
+        for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter_warp) {
+            const int kby = kbx * (qk/QK8_1);
+            acc += vec_dot_q_cuda(vx, &y[kby], kbx_row + kbx, kqs);
+            if constexpr (has_fusion) {
+                if (use_gate) {
+                    acc_gate += vec_dot_q_cuda(vgate, &y[kby], kbx_row + kbx, kqs);
+                }
+            }
+        }
+
+        acc = warp_reduce_sum<warp_size, true>(acc);
+        if constexpr (has_fusion) {
+            if (use_gate) {
+                acc_gate = warp_reduce_sum<warp_size, true>(acc_gate);
+            }
+        }
+
+        if (threadIdx.x == 0) {
+            float result = acc;
+            if constexpr (has_fusion) {
+                if constexpr (type == GGML_TYPE_NVFP4) {
+                    result *= x_scale_val;
+                }
+                result += x_bias_val;
+                if (use_gate) {
+                    float gate_value = acc_gate;
+                    if constexpr (type == GGML_TYPE_NVFP4) {
+                        gate_value *= gate_scale_val;
+                    }
+                    gate_value += gate_bias_val;
+                    switch (active_glu) {
+                        case GGML_GLU_OP_SWIGLU:
+                            result *= ggml_cuda_op_silu_single(gate_value);
+                            break;
+                        case GGML_GLU_OP_GEGLU:
+                            result *= ggml_cuda_op_gelu_single(gate_value);
+                            break;
+                        case GGML_GLU_OP_SWIGLU_OAI:
+                            result = ggml_cuda_op_swiglu_oai_single(gate_value, result);
+                            break;
+                        case GGML_GLU_OP_SWIGLU_CLAMP:
+                            result = ggml_cuda_op_swiglu_clamp_single(gate_value, result, glu_limit);
+                            break;
+                        default:
+                            result = result * gate_value;
+                            break;
+                    }
+                }
+            }
+            dst[sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row] = result;
+        }
+        if constexpr (!has_fusion) {
+            GGML_UNUSED_VARS(use_gate, use_bias, use_gate_bias, use_scale, use_gate_scale, active_glu, glu_limit, gate_bias, x_bias, x_scale, gate_scale, acc_gate, x_bias_val, gate_bias_val, x_scale_val, gate_scale_val);
+        }
+        if constexpr (type != GGML_TYPE_NVFP4) {
+            GGML_UNUSED_VARS(use_scale, use_gate_scale, x_scale, gate_scale, x_scale_val, gate_scale_val);
+        }
+        GGML_UNUSED_VARS(tid, blocks_per_iter);
+        return;
+    } else {
+
     [[maybe_unused]] float x_biases[ncols_dst]    = { 0.0f };
     [[maybe_unused]] float gate_biases[ncols_dst] = { 0.0f };
     [[maybe_unused]] float x_scales = 1.0f;
@@ -994,6 +1096,7 @@ static __global__ void mul_mat_vec_q(
     }
     if constexpr (type != GGML_TYPE_NVFP4) {
         GGML_UNUSED_VARS(use_scale, use_gate_scale, x_scale, gate_scale, x_scales, gate_scales);
+    }
     }
 }
 
