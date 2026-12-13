@@ -482,7 +482,7 @@ static __global__ void quantize_mmq_mxfp4(const src_t * __restrict__ x,
         scales[b] = e;
         const float inv_s = (amax == 0.0f) ? 0.0f : __frcp_rn(ggml_cuda_e8m0_to_fp32(e));
 
-#if CUDART_VERSION >= 12080
+#if CUDART_VERSION >= 12080 && defined(BLACKWELL_MMA_AVAILABLE)
         const float scaled_val = xi * inv_s;
 
         const float val0 = ggml_cuda_shfl(scaled_val, base, WARP_SIZE);
