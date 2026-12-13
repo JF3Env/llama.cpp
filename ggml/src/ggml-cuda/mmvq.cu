@@ -337,8 +337,14 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
     // k-quants cost more to decode and mvq redoes that per column, so MMQ wins sooner.
     // Only list quant-types MMQ supports, others would fall back to cuBLAS.
     if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_ADA_LOVELACE) {
-        switch (type) { // tuned on RTX 4090
+        switch (type) { // tuned on RTX 4070 / Ada Lovelace
             case GGML_TYPE_Q2_K:
+            case GGML_TYPE_IQ1_S:
+            case GGML_TYPE_IQ2_XXS:
+            case GGML_TYPE_IQ2_XS:
+            case GGML_TYPE_IQ2_S:
+            case GGML_TYPE_IQ3_XXS:
+            case GGML_TYPE_IQ3_S:
                 return ne11 <= 4;
             case GGML_TYPE_Q3_K:
                 return ne11 <= 6;
@@ -1379,6 +1385,21 @@ static void mul_mat_vec_q_switch_ncols_dst(
         // Trigger when the full thread block covers all K blocks in a single loop iteration and few threads remain idle.
         const int  nwarps = calc_nwarps(type, c_ncols_dst, table_id);
         bool       use    = nwarps > 1 && blocks_per_row_x < nwarps * blocks_per_iter_1warp;
+        if (!use && cc == GGML_CUDA_CC_ADA_LOVELACE && c_ncols_dst == 1 && nwarps > 1 && !has_ids &&
+            vdr * warp_size >= qi && (int64_t) nrows_x * nchannels_dst >= 1024) {
+            // Low-bit quants (<4 bpw) have compact rows where 1-warp-per-row eliminates barrier/smem overhead
+            // and improves DRAM streaming even for large K (e.g. +4.4% on Qwen3.8-27B IQ2_XXS, +8.2% on Q2_K).
+            constexpr bool is_low_bit_ada =
+                type == GGML_TYPE_Q1_0    || type == GGML_TYPE_Q2_0   ||
+                type == GGML_TYPE_Q2_K    || type == GGML_TYPE_Q3_K   ||
+                type == GGML_TYPE_IQ1_S   || type == GGML_TYPE_IQ1_M  ||
+                type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS ||
+                type == GGML_TYPE_IQ2_S   || type == GGML_TYPE_IQ3_XXS ||
+                type == GGML_TYPE_IQ3_S;
+            if constexpr (is_low_bit_ada) {
+                use = true;
+            }
+        }
 
         constexpr std::array<ggml_type, 2> iq_slow_turing = {
             GGML_TYPE_IQ3_XXS,
@@ -1398,7 +1419,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
         const bool is_nvidia_pascal_older = GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_VOLTA;
 
         if (is_nvidia_turing_plus) {
-            if (ncols_dst == 1 &&
+            if (cc != GGML_CUDA_CC_ADA_LOVELACE && ncols_dst == 1 &&
                     std::find(iq_slow_turing.begin(), iq_slow_turing.end(), type) != iq_slow_turing.end()) {
                 use = false;
             }
