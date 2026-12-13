@@ -56,7 +56,7 @@ template <int C, int V> struct alignas(128) shared {
         matrix<C, V> solved;
     } scratch;
 
-    float lower[C * C], prefix[C], beta[C];
+    float lower[C * C], prefix[C], beta[C], decay[C], end_decay[C];
 
     static __device__ __forceinline__ int lower_index(int r, int c) { return r * C + c; }
 };
@@ -115,17 +115,22 @@ __device__ __forceinline__ tile_t load(const matrix<R, C> & m, int row, int col,
 }
 
 // B is addressed as B-transpose. Preserve both BF16 first-order residual terms.
+// Stagger al/bl lifetimes to cut peak fragment register pressure (eliminates spills at 128 regs).
 template <int K, bool TA = false, bool TB = false, int AR, int AC, int BR, int BC>
 __device__ __forceinline__ void product(acc & c, const matrix<AR, AC> & a, const matrix<BR, BC> & b, int row, int col) {
 #pragma unroll
     for (int k = 0; k < K; k += 16) {
-        const auto ah = load<a_tile, TA>(a, row, k, false);
-        const auto al = load<a_tile, TA>(a, row, k, true);
         const auto bh = load<b_tile, TB>(b, col, k, false);
-        const auto bl = load<b_tile, TB>(b, col, k, true);
-        mma(c, al, bh);
-        mma(c, ah, bl);
+        {
+            const auto al = load<a_tile, TA>(a, row, k, true);
+            mma(c, al, bh);
+        }
+        const auto ah = load<a_tile, TA>(a, row, k, false);
         mma(c, ah, bh);
+        {
+            const auto bl = load<b_tile, TB>(b, col, k, true);
+            mma(c, ah, bl);
+        }
     }
 }
 
@@ -244,8 +249,16 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
                 if (t < C) {
                     s.prefix[t] = g;
                     s.beta[t]   = beta;
+                    s.decay[t]  = expf(g);
                 }
                 carry = ggml_cuda_shfl(g, warp_size - 1, warp_size);
+            }
+            const float g_end = s.prefix[valid - 1];
+            for (int base = 0; base < C; base += warp_size) {
+                const int t = base + lane;
+                if (t < C) {
+                    s.end_decay[t] = expf(g_end - s.prefix[t]);
+                }
             }
         }
 #pragma unroll
@@ -269,21 +282,29 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
                     return;
                 }
             }
+#pragma unroll
             for (int ti = (V == 32 ? warp - 4 : warp); ti < (C / 16) * (V / N); ti += (V == 32 ? 4 : warps)) {
                 const int r = (ti / (V / N)) * 16;
                 const int c = (ti % (V / N)) * N;
-                acc qs;
-                acc ks;
-                product<D, false, true>(qs, s.q, s.scratch.state, r, c);
-                product<D, false, true>(ks, s.k, s.scratch.state, r, c);
+                {
+                    acc qs;
+                    product<D, false, true>(qs, s.q, s.scratch.state, r, c);
 #pragma unroll
-                for (int i = 0; i < acc::ne; ++i) {
-                    const int t = r + acc::get_i(i);
-                    const int v = c + acc::get_j(i);
-                    const float decay = expf(s.prefix[t]);
-                    const float vv    = t < valid ? a.v[voff + (t0 + t) * a.sv2 + v] : 0.f;
-                    s.delta.store(t, v, s.beta[t] * (vv - decay * ks.x[i]));
-                    base_output[ti / warps].x[i] = decay * qs.x[i];
+                    for (int i = 0; i < acc::ne; ++i) {
+                        const int t = r + acc::get_i(i);
+                        base_output[ti / warps].x[i] = s.decay[t] * qs.x[i];
+                    }
+                }
+                {
+                    acc ks;
+                    product<D, false, true>(ks, s.k, s.scratch.state, r, c);
+#pragma unroll
+                    for (int i = 0; i < acc::ne; ++i) {
+                        const int t = r + acc::get_i(i);
+                        const int v = c + acc::get_j(i);
+                        const float vv = t < valid ? a.v[voff + (t0 + t) * a.sv2 + v] : 0.f;
+                        s.delta.store(t, v, s.beta[t] * (vv - s.decay[t] * ks.x[i]));
+                    }
                 }
             }
         };
@@ -353,6 +374,7 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
         }
         __syncthreads();
         // out = base output + P * solved
+#pragma unroll
         for (int ti = (SPLIT_PROJECTION ? warp - 4 : warp); ti < (C / 16) * (V / N) && (!SPLIT_PROJECTION || warp >= 4);
              ti += warps) {
             const int r = (ti / (V / N)) * 16;
@@ -374,10 +396,10 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
             const int v = i % V;
             const int j = s.scratch.solved.index(t, v);
             const float x = __bfloat162float(s.scratch.solved.hi[j]) + __bfloat162float(s.scratch.solved.lo[j]);
-            s.delta.store(t, v, x * expf(s.prefix[valid - 1] - s.prefix[t]));
+            s.delta.store(t, v, x * s.end_decay[t]);
         }
         __syncthreads();
-        const float decay = expf(s.prefix[valid - 1]);
+        const float decay = s.decay[valid - 1];
 #pragma unroll
         for (int j = 0; j < PER_WARP; ++j) {
             const int ti = warp + j * warps;
