@@ -30,10 +30,16 @@ static constexpr __host__ __device__ int mmq_few_unit_size_of() {
 static constexpr __host__ __device__ int mmq_few_unit_size(const ggml_type type) {
     switch (type) {
         case GGML_TYPE_Q8_0:    return mmq_few_unit_size_of<GGML_TYPE_Q8_0>();
+        case GGML_TYPE_Q2_K:    return mmq_few_unit_size_of<GGML_TYPE_Q2_K>();
         case GGML_TYPE_Q3_K:    return mmq_few_unit_size_of<GGML_TYPE_Q3_K>();
         case GGML_TYPE_Q4_K:    return mmq_few_unit_size_of<GGML_TYPE_Q4_K>();
         case GGML_TYPE_Q5_K:    return mmq_few_unit_size_of<GGML_TYPE_Q5_K>();
         case GGML_TYPE_Q6_K:    return mmq_few_unit_size_of<GGML_TYPE_Q6_K>();
+        case GGML_TYPE_IQ1_S:   return mmq_few_unit_size_of<GGML_TYPE_IQ1_S>();
+        case GGML_TYPE_IQ2_XXS: return mmq_few_unit_size_of<GGML_TYPE_IQ2_XXS>();
+        case GGML_TYPE_IQ2_XS:  return mmq_few_unit_size_of<GGML_TYPE_IQ2_XS>();
+        case GGML_TYPE_IQ2_S:   return mmq_few_unit_size_of<GGML_TYPE_IQ2_S>();
+        case GGML_TYPE_IQ3_XXS: return mmq_few_unit_size_of<GGML_TYPE_IQ3_XXS>();
         case GGML_TYPE_IQ3_S:   return mmq_few_unit_size_of<GGML_TYPE_IQ3_S>();
         case GGML_TYPE_IQ4_NL:  return mmq_few_unit_size_of<GGML_TYPE_IQ4_NL>();
         case GGML_TYPE_IQ4_XS:  return mmq_few_unit_size_of<GGML_TYPE_IQ4_XS>();
@@ -43,9 +49,10 @@ static constexpr __host__ __device__ int mmq_few_unit_size(const ggml_type type)
     }
 }
 
-// Q4_K and Q5_K also need the src1 sums for their mins.
+// Q4_K, Q5_K, and IQ1_S also need the src1 sums for their mins/delta.
 static constexpr __host__ __device__ mmq_q8_1_ds_layout mmq_few_ds_layout(const ggml_type type) {
-    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ? MMQ_Q8_1_DS_LAYOUT_DS4 : MMQ_Q8_1_DS_LAYOUT_D4;
+    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_IQ1_S ?
+        MMQ_Q8_1_DS_LAYOUT_DS4 : MMQ_Q8_1_DS_LAYOUT_D4;
 }
 
 // Units of 256 values per ring stage: 1 for Q6_K, 3 column groups (fewer free registers) and 32-row tiles (2 blocks per SM), else 2.
@@ -81,14 +88,29 @@ static constexpr __host__ __device__ int mmq_few_sram_stride(const ggml_type typ
     return mmq_few_unaligned(type, nunits_stage) && nchunks % 2 == 0 ? 16*(nchunks + 1) : 16*nchunks;
 }
 
+static constexpr __host__ __device__ int mmq_few_iq_lut_words(const ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_IQ1_S:   return NGRID_IQ1S;
+        case GGML_TYPE_IQ2_XXS: return 256 * 2;
+        case GGML_TYPE_IQ2_XS:  return 512 * 2;
+        case GGML_TYPE_IQ2_S:   return 1024 * 2;
+        case GGML_TYPE_IQ3_XXS: return 256;
+        case GGML_TYPE_IQ3_S:   return 512;
+        default:                return 0;
+    }
+}
+
 static constexpr __host__ __device__ int mmq_few_nbytes_shared(const ggml_type type, const int ncg, const int nmt, const bool fp4) {
-    return MMQ_FEW_NWARPS*mmq_few_nstages(type)*nmt*MMQ_FEW_NROWS*mmq_few_sram_stride(type, mmq_few_nunits_stage(type, ncg, nmt, fp4));
+    const int ring_bytes = MMQ_FEW_NWARPS*mmq_few_nstages(type)*nmt*MMQ_FEW_NROWS*mmq_few_sram_stride(type, mmq_few_nunits_stage(type, ncg, nmt, fp4));
+    return ring_bytes + mmq_few_iq_lut_words(type)*int(sizeof(uint32_t));
 }
 
 // With Q6_K and Q8_0 two CUDA blocks with 32-row tiles would not fit into an SM.
 static constexpr __host__ __device__ bool mmq_few_tall_supported(const ggml_type type) {
-    return type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
-           type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_NVFP4;
+    return type == GGML_TYPE_Q2_K    || type == GGML_TYPE_Q3_K    || type == GGML_TYPE_Q4_K    || type == GGML_TYPE_Q5_K ||
+           type == GGML_TYPE_IQ1_S   || type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS  || type == GGML_TYPE_IQ2_S ||
+           type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S   || type == GGML_TYPE_IQ4_NL  || type == GGML_TYPE_IQ4_XS ||
+           type == GGML_TYPE_NVFP4;
 }
 
 // The MUL_MAT_ID src1 quantizer keeps the natural value order, the NVFP4 decoder needs the nvfp4 order (see quantize_mmq_few_q8_1).
@@ -376,30 +398,27 @@ template <int ncg>
 static __device__ __forceinline__ void mmq_few_vec_dot_q3_K(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
     const int t = threadIdx.x % 4;
 
-    int   hm[2][2];
-    int   sc[2][4]; // the 16 scales of a row as int8, minus 32
     float d[2];
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
-        const block_q3_K * bx = (const block_q3_K *) x[r];
-        hm[r][0] = ~get_int_b2(bx->hmask,      t); // a set bit means that 4 is subtracted
-        hm[r][1] = ~get_int_b2(bx->hmask + 16, t);
-#pragma unroll
-        for (int ksc = 0; ksc < 4; ++ksc) {
-            sc[r][ksc] = unpack_scales_q3_K(bx->scales, ksc);
-        }
-        d[r] = __half2float(bx->d);
+        d[r] = __half2float(((const block_q3_K *) x[r])->d);
     }
 
     float sum_d[ncg][4] = {{0.0f}};
-#pragma unroll
+#pragma unroll 1
     for (int n = 0; n < 2; ++n) {
+        int hm[2][2];
         int qs[2][2];
+        int sc[2][2]; // unpack only the 8 scales needed for this half to eliminate 255-reg spilling
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
             const block_q3_K * bx = (const block_q3_K *) x[r];
+            hm[r][0] = (~get_int_b2(bx->hmask,      t)) >> (4*n);
+            hm[r][1] = (~get_int_b2(bx->hmask + 16, t)) >> (4*n);
             qs[r][0] = get_int_b2(bx->qs + 32*n,      t);
             qs[r][1] = get_int_b2(bx->qs + 32*n + 16, t);
+            sc[r][0] = unpack_scales_q3_K(bx->scales, 2*n + 0);
+            sc[r][1] = unpack_scales_q3_K(bx->scales, 2*n + 1);
         }
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -408,14 +427,80 @@ static __device__ __forceinline__ void mmq_few_vec_dot_q3_K(const char * const (
             int hi[2];
 #pragma unroll
             for (int r = 0; r < 2; ++r) {
-                lo[r] = __vsub4((qs[r][0] >> (2*j)) & 0x03030303, ((hm[r][0] >> s) & 0x01010101) << 2);
-                hi[r] = __vsub4((qs[r][1] >> (2*j)) & 0x03030303, ((hm[r][1] >> s) & 0x01010101) << 2);
+                lo[r] = __vsub4((qs[r][0] >> (2*j)) & 0x03030303, ((hm[r][0] >> j) & 0x01010101) << 2);
+                hi[r] = __vsub4((qs[r][1] >> (2*j)) & 0x03030303, ((hm[r][1] >> j) & 0x01010101) << 2);
             }
-            const int sc_s[2] = {sc[0][s/2] >> (16*(s % 2)), sc[1][s/2] >> (16*(s % 2))}; // scales 2s and 2s+1
+            const int sc_s[2] = {sc[0][j/2] >> (16*(j % 2)), sc[1][j/2] >> (16*(j % 2))}; // scales 2s and 2s+1
             mmq_few_mma_k16_add<GGML_TYPE_Q3_K>(lo, hi, sc_s, yf, s, sum_d);
         }
     }
     mmq_few_add_scaled(sum, d, sum_d);
+}
+
+// Q2_K: 4-bit scales (0..15) * 2-bit quants (0..3) <= 45 < 128 fit in int8, so both the scaled
+// dot product and the 16-element min sum fold into single m16n8k32 int8 MMAs per sub-block (D4 layout).
+template <int ncg>
+static __device__ __forceinline__ void mmq_few_vec_dot_q2_K(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
+    const int t = threadIdx.x % 4;
+
+    float d[2];
+    float dmin[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const float2 dm = __half22float2(((const block_q2_K *) x[r])->dm);
+        d[r]    = dm.x;
+        dmin[r] = dm.y;
+    }
+
+    float sum_d[ncg][4] = {{0.0f}};
+    float sum_m[ncg][4] = {{0.0f}};
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        int qs[2][2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const block_q2_K * bx = (const block_q2_K *) x[r];
+            qs[r][0] = get_int_b4(bx->qs + 32*n,      t);
+            qs[r][1] = get_int_b4(bx->qs + 32*n + 16, t);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int s = 4*n + j;
+            int lo[2], hi[2], mlo[2], mhi[2];
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const block_q2_K * bx = (const block_q2_K *) x[r];
+                const int sc0 = bx->scales[2*s + 0];
+                const int sc1 = bx->scales[2*s + 1];
+                lo[r]  = ((qs[r][0] >> (2*j)) & 0x03030303) * (sc0 & 0x0F);
+                hi[r]  = ((qs[r][1] >> (2*j)) & 0x03030303) * (sc1 & 0x0F);
+                mlo[r] = (sc0 >> 4) * 0x01010101;
+                mhi[r] = (sc1 >> 4) * 0x01010101;
+            }
+#pragma unroll
+            for (int c = 0; c < ncg; ++c) {
+                const int2 b = mmq_few_get_b(yf[c], s);
+                const tile<16, 8, int> C_d = mmq_few_mma(lo,  hi,  b);
+                const tile<16, 8, int> C_m = mmq_few_mma(mlo, mhi, b);
+                const float2 dy = mmq_few_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf[c], s);
+                sum_d[c][0] += dy.x * float(C_d.x[0]);
+                sum_d[c][1] += dy.y * float(C_d.x[1]);
+                sum_d[c][2] += dy.x * float(C_d.x[2]);
+                sum_d[c][3] += dy.y * float(C_d.x[3]);
+                sum_m[c][0] += dy.x * float(C_m.x[0]);
+                sum_m[c][1] += dy.y * float(C_m.x[1]);
+                sum_m[c][2] += dy.x * float(C_m.x[2]);
+                sum_m[c][3] += dy.y * float(C_m.x[3]);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < ncg; ++c) {
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            sum[c][l] += d[l/2]*sum_d[c][l] - dmin[l/2]*sum_m[c][l];
+        }
+    }
 }
 
 template <int ncg>
@@ -482,7 +567,209 @@ static __device__ __forceinline__ void mmq_few_vec_dot_q8_0_iq4_nl(const char * 
 }
 
 template <int ncg>
-static __device__ __forceinline__ void mmq_few_vec_dot_iq3_s(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
+static __device__ __forceinline__ void mmq_few_vec_dot_iq1_s(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4], const uint32_t * __restrict__ s_lut) {
+    const int t     = threadIdx.x % 4;
+    const int l_lo  = t / 2;
+    const int l_hi  = 2 + t / 2;
+    const int shift = 4 * (t & 1);
+
+    float d[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        d[r] = __half2float(((const block_iq1_s *) x[r])->d);
+    }
+
+    float sum_d[ncg][4] = {{0.0f}};
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        int   lo[2];
+        int   hi[2];
+        int   ls[2];
+        float ls_delta[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const block_iq1_s * bx = (const block_iq1_s *) x[r];
+            const int qh = bx->qh[s];
+            const int grid_lo = s_lut[bx->qs[4*s + l_lo] | (((qh >> (3*l_lo)) & 0x07) << 8)];
+            const int grid_hi = s_lut[bx->qs[4*s + l_hi] | (((qh >> (3*l_hi)) & 0x07) << 8)];
+            lo[r] = (grid_lo >> shift) & 0x0F0F0F0F;
+            hi[r] = (grid_hi >> shift) & 0x0F0F0F0F;
+            ls[r] = ((qh >> 11) & 0x0E) + 1;
+            const float delta = -1.0f + IQ1S_DELTA - (qh & 0x8000) * (2.0f*IQ1S_DELTA/0x8000);
+            ls_delta[r] = float(ls[r]) * delta;
+        }
+        mmq_few_mma_add<GGML_TYPE_IQ1_S>(lo, hi, ls, yf, s, sum_d);
+#pragma unroll
+        for (int c = 0; c < ncg; ++c) {
+            const float2 sm = mmq_few_get_sum(yf[c], s);
+            sum_d[c][0] += ls_delta[0] * sm.x;
+            sum_d[c][1] += ls_delta[0] * sm.y;
+            sum_d[c][2] += ls_delta[1] * sm.x;
+            sum_d[c][3] += ls_delta[1] * sm.y;
+        }
+    }
+    mmq_few_add_scaled(sum, d, sum_d);
+}
+
+template <int ncg>
+static __device__ __forceinline__ void mmq_few_vec_dot_iq2_xxs(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4], const uint32_t * __restrict__ s_lut) {
+    const int t     = threadIdx.x % 4;
+    const int l_lo  = t / 2;
+    const int l_hi  = 2 + t / 2;
+    const int h     = t & 1;
+    const int smask = h ? 0x80402010 : 0x08040201;
+
+    float d[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        d[r] = 0.125f * __half2float(((const block_iq2_xxs *) x[r])->d);
+    }
+
+    float sum_d[ncg][4] = {{0.0f}};
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        int lo[2];
+        int hi[2];
+        int ls[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const block_iq2_xxs * bx = (const block_iq2_xxs *) x[r];
+            const uint8_t * aux8 = (const uint8_t *) bx->qs + 8*s;
+            const uint32_t aux32 = get_int_b2(bx->qs, 2*s + 1);
+            const uint32_t grid_lo  = s_lut[2*aux8[l_lo] + h];
+            const uint32_t grid_hi  = s_lut[2*aux8[l_hi] + h];
+            const uint32_t signs_lo = unpack_ksigns(aux32 >> (7*l_lo));
+            const uint32_t signs_hi = unpack_ksigns(aux32 >> (7*l_hi));
+            const int mask_lo = __vcmpne4(signs_lo & smask, 0);
+            const int mask_hi = __vcmpne4(signs_hi & smask, 0);
+            lo[r] = __vsub4(grid_lo ^ mask_lo, mask_lo);
+            hi[r] = __vsub4(grid_hi ^ mask_hi, mask_hi);
+            ls[r] = (aux32 >> 27) | 1;
+        }
+        mmq_few_mma_add<GGML_TYPE_IQ2_XXS>(lo, hi, ls, yf, s, sum_d);
+    }
+    mmq_few_add_scaled(sum, d, sum_d);
+}
+
+template <int ncg>
+static __device__ __forceinline__ void mmq_few_vec_dot_iq2_xs(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4], const uint32_t * __restrict__ s_lut) {
+    const int t     = threadIdx.x % 4;
+    const int l_lo  = t / 2;
+    const int l_hi  = 2 + t / 2;
+    const int h     = t & 1;
+    const int smask = h ? 0x80402010 : 0x08040201;
+
+    float d[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        d[r] = 0.125f * __half2float(((const block_iq2_xs *) x[r])->d);
+    }
+
+    float sum_d[ncg][4] = {{0.0f}};
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        int lo[2], hi[2], sc_lo[2], sc_hi[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const block_iq2_xs * bx = (const block_iq2_xs *) x[r];
+            const uint16_t q2_lo = bx->qs[4*s + l_lo];
+            const uint16_t q2_hi = bx->qs[4*s + l_hi];
+            const uint32_t grid_lo  = s_lut[2*(q2_lo & 0x1FF) + h];
+            const uint32_t grid_hi  = s_lut[2*(q2_hi & 0x1FF) + h];
+            const uint32_t signs_lo = unpack_ksigns(q2_lo >> 9);
+            const uint32_t signs_hi = unpack_ksigns(q2_hi >> 9);
+            const int mask_lo = __vcmpne4(signs_lo & smask, 0);
+            const int mask_hi = __vcmpne4(signs_hi & smask, 0);
+            lo[r] = __vsub4(grid_lo ^ mask_lo, mask_lo);
+            hi[r] = __vsub4(grid_hi ^ mask_hi, mask_hi);
+            const int ls = bx->scales[s];
+            sc_lo[r] = 2*(ls & 0x0F) + 1;
+            sc_hi[r] = 2*(ls >> 4)   + 1;
+        }
+        mmq_few_mma_k16_add<GGML_TYPE_IQ2_XS>(lo, hi, sc_lo, sc_hi, yf, s, sum_d);
+    }
+    mmq_few_add_scaled(sum, d, sum_d);
+}
+
+template <int ncg>
+static __device__ __forceinline__ void mmq_few_vec_dot_iq2_s(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4], const uint32_t * __restrict__ s_lut) {
+    const int t    = threadIdx.x % 4;
+    const int l_lo = t / 2;
+    const int l_hi = 2 + t / 2;
+    const int h    = t & 1;
+
+    float d[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        d[r] = 0.125f * __half2float(((const block_iq2_s *) x[r])->d);
+    }
+
+    float sum_d[ncg][4] = {{0.0f}};
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        int lo[2], hi[2], sc_lo[2], sc_hi[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const block_iq2_s * bx = (const block_iq2_s *) x[r];
+            const int qh = bx->qh[s];
+            const int idx_lo = bx->qs[4*s + l_lo] | ((qh << (8 - 2*l_lo)) & 0x300);
+            const int idx_hi = bx->qs[4*s + l_hi] | ((qh << (8 - 2*l_hi)) & 0x300);
+            const uint32_t grid_lo = s_lut[2*idx_lo + h];
+            const uint32_t grid_hi = s_lut[2*idx_hi + h];
+            const int sign_lo = (bx->qs[32 + 4*s + l_lo] >> (4*h)) & 0x0F;
+            const int sign_hi = (bx->qs[32 + 4*s + l_hi] >> (4*h)) & 0x0F;
+            const int mask_lo = __vcmpne4(((sign_lo & 0x03) << 7) | ((sign_lo & 0x0C) << 21), 0x00000000);
+            const int mask_hi = __vcmpne4(((sign_hi & 0x03) << 7) | ((sign_hi & 0x0C) << 21), 0x00000000);
+            lo[r] = __vsub4(grid_lo ^ mask_lo, mask_lo);
+            hi[r] = __vsub4(grid_hi ^ mask_hi, mask_hi);
+            const int ls = bx->scales[s];
+            sc_lo[r] = 2*(ls & 0x0F) + 1;
+            sc_hi[r] = 2*(ls >> 4)   + 1;
+        }
+        mmq_few_mma_k16_add<GGML_TYPE_IQ2_S>(lo, hi, sc_lo, sc_hi, yf, s, sum_d);
+    }
+    mmq_few_add_scaled(sum, d, sum_d);
+}
+
+template <int ncg>
+static __device__ __forceinline__ void mmq_few_vec_dot_iq3_xxs(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4], const uint32_t * __restrict__ s_lut) {
+    const int t     = threadIdx.x % 4;
+    const int l_lo  = t / 2;
+    const int l_hi  = 2 + t / 2;
+    const int h     = t & 1;
+    const int smask = h ? 0x80402010 : 0x08040201;
+
+    float d[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        d[r] = 0.25f * __half2float(((const block_iq3_xxs *) x[r])->d);
+    }
+
+    float sum_d[ncg][4] = {{0.0f}};
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        int lo[2], hi[2], ls[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const block_iq3_xxs * bx = (const block_iq3_xxs *) x[r];
+            const uint32_t aux32 = get_int_b2(bx->qs, QK_K/16 + s);
+            const int grid_lo = s_lut[bx->qs[8*s + t]];
+            const int grid_hi = s_lut[bx->qs[8*s + 4 + t]];
+            const uint32_t signs_lo = unpack_ksigns(aux32 >> (7*l_lo));
+            const uint32_t signs_hi = unpack_ksigns(aux32 >> (7*l_hi));
+            const int mask_lo = __vcmpne4(signs_lo & smask, 0);
+            const int mask_hi = __vcmpne4(signs_hi & smask, 0);
+            lo[r] = __vsub4(grid_lo ^ mask_lo, mask_lo);
+            hi[r] = __vsub4(grid_hi ^ mask_hi, mask_hi);
+            ls[r] = 2*(aux32 >> 28) + 1;
+        }
+        mmq_few_mma_add<GGML_TYPE_IQ3_XXS>(lo, hi, ls, yf, s, sum_d);
+    }
+    mmq_few_add_scaled(sum, d, sum_d);
+}
+
+template <int ncg>
+static __device__ __forceinline__ void mmq_few_vec_dot_iq3_s(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4], const uint32_t * __restrict__ s_lut) {
     const int t = threadIdx.x % 4;
 
     float d[2];
@@ -504,8 +791,8 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq3_s(const char * const 
             // the values [4k, 4k + 4) of a sub-block come from grid entry k, with the signs in bits 4*(k%2) of byte k/2
             const int k_lo = t;
             const int k_hi = 4 + t;
-            const int grid_lo = iq3s_grid[bx->qs[8*s + k_lo] | (((qh >> k_lo) & 1) << 8)];
-            const int grid_hi = iq3s_grid[bx->qs[8*s + k_hi] | (((qh >> k_hi) & 1) << 8)];
+            const int grid_lo = s_lut[bx->qs[8*s + k_lo] | (((qh >> k_lo) & 1) << 8)];
+            const int grid_hi = s_lut[bx->qs[8*s + k_hi] | (((qh >> k_hi) & 1) << 8)];
             const int sign_lo = (bx->signs[4*s + k_lo/2] >> (4*(k_lo % 2))) & 0x0F;
             const int sign_hi = (bx->signs[4*s + k_hi/2] >> (4*(k_hi % 2))) & 0x0F;
             const int mask_lo = __vcmpne4(((sign_lo & 0x03) << 7) | ((sign_lo & 0x0C) << 21), 0x00000000);
@@ -658,17 +945,29 @@ static __device__ __forceinline__ void mmq_few_vec_dot_f8(const char * const (&x
 }
 
 template <ggml_type type, int ncg>
-static __device__ __forceinline__ void mmq_few_vec_dot(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
+static __device__ __forceinline__ void mmq_few_vec_dot(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4], const uint32_t * __restrict__ s_lut) {
     if constexpr (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL) {
         mmq_few_vec_dot_q8_0_iq4_nl<type, ncg>(x, yf, sum);
+    } else if constexpr (type == GGML_TYPE_Q2_K) {
+        mmq_few_vec_dot_q2_K<ncg>(x, yf, sum);
     } else if constexpr (type == GGML_TYPE_Q3_K) {
         mmq_few_vec_dot_q3_K<ncg>(x, yf, sum);
     } else if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
         mmq_few_vec_dot_q45_K<type, ncg>(x, yf, sum);
     } else if constexpr (type == GGML_TYPE_Q6_K) {
         mmq_few_vec_dot_q6_K<ncg>(x, yf, sum);
+    } else if constexpr (type == GGML_TYPE_IQ1_S) {
+        mmq_few_vec_dot_iq1_s<ncg>(x, yf, sum, s_lut);
+    } else if constexpr (type == GGML_TYPE_IQ2_XXS) {
+        mmq_few_vec_dot_iq2_xxs<ncg>(x, yf, sum, s_lut);
+    } else if constexpr (type == GGML_TYPE_IQ2_XS) {
+        mmq_few_vec_dot_iq2_xs<ncg>(x, yf, sum, s_lut);
+    } else if constexpr (type == GGML_TYPE_IQ2_S) {
+        mmq_few_vec_dot_iq2_s<ncg>(x, yf, sum, s_lut);
+    } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
+        mmq_few_vec_dot_iq3_xxs<ncg>(x, yf, sum, s_lut);
     } else if constexpr (type == GGML_TYPE_IQ3_S) {
-        mmq_few_vec_dot_iq3_s<ncg>(x, yf, sum);
+        mmq_few_vec_dot_iq3_s<ncg>(x, yf, sum, s_lut);
     } else if constexpr (type == GGML_TYPE_IQ4_XS) {
         mmq_few_vec_dot_iq4_xs<ncg>(x, yf, sum);
     } else if constexpr (type == GGML_TYPE_NVFP4) {
@@ -676,6 +975,7 @@ static __device__ __forceinline__ void mmq_few_vec_dot(const char * const (&x)[2
     } else {
         static_assert(type == GGML_TYPE_COUNT, "unsupported type");
     }
+    GGML_UNUSED(s_lut);
 }
 
 #endif // defined(CP_ASYNC_AVAILABLE)
@@ -714,6 +1014,8 @@ static __global__ void mul_mat_q_few(
 
     extern __shared__ char data_mmq_few[];
     char * ring = data_mmq_few + threadIdx.y*nstages*nbytes_stage;
+    constexpr int iq_lut_words = mmq_few_iq_lut_words(type);
+    uint32_t * s_lut = (uint32_t *) (data_mmq_few + nwarps*nstages*nbytes_stage);
 
     const bool ksplit   = mmq_few_ksplit(has_ids, nunits);
     const int  row0_blk = blockIdx.x*(ksplit ? nrows : nwarps*nrows);
@@ -738,6 +1040,27 @@ static __global__ void mul_mat_q_few(
     } else {
         x   += int64_t(sample_dst/sample_ratio)*stride_sample_x + int64_t(channel_dst/channel_ratio)*stride_channel_x;
         dst += int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
+    }
+    if constexpr (iq_lut_words > 0) {
+        const uint32_t * src_lut = nullptr;
+        if constexpr (type == GGML_TYPE_IQ1_S) {
+            src_lut = iq1s_grid_gpu;
+        } else if constexpr (type == GGML_TYPE_IQ2_XXS) {
+            src_lut = (const uint32_t *) iq2xxs_grid;
+        } else if constexpr (type == GGML_TYPE_IQ2_XS) {
+            src_lut = (const uint32_t *) iq2xs_grid;
+        } else if constexpr (type == GGML_TYPE_IQ2_S) {
+            src_lut = (const uint32_t *) iq2s_grid;
+        } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
+            src_lut = iq3xxs_grid;
+        } else if constexpr (type == GGML_TYPE_IQ3_S) {
+            src_lut = iq3s_grid;
+        }
+#pragma unroll 4
+        for (int l = threadIdx.y*warp_size + threadIdx.x; l < iq_lut_words; l += nwarps*warp_size) {
+            s_lut[l] = src_lut[l];
+        }
+        __syncthreads();
     }
     const int4 * GGML_CUDA_RESTRICT y = y_ptr + (int64_t(sample_dst)*nchannels + channel_dst)*nunits*ncg*y_int4;
 
@@ -854,7 +1177,7 @@ static __global__ void mul_mat_q_few(
                 } else if constexpr (f16_y) {
                     mmq_few_vec_dot_f8<ncg>(xr, yf[k], sum[m]);
                 } else {
-                    mmq_few_vec_dot<type, ncg>(xr, yf[k], sum[m]);
+                    mmq_few_vec_dot<type, ncg>(xr, yf[k], sum[m], s_lut);
                 }
             }
             if (has_next) {
@@ -1583,6 +1906,9 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
         case GGML_TYPE_Q8_0:
             launch_mul_mat_q_few_switch_ncg<GGML_TYPE_Q8_0>(src0, src1, dst, src1_q_ptr, nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
             break;
+        case GGML_TYPE_Q2_K:
+            launch_mul_mat_q_few_switch_ncg<GGML_TYPE_Q2_K>(src0, src1, dst, src1_q_ptr, nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
+            break;
         case GGML_TYPE_Q3_K:
             launch_mul_mat_q_few_switch_ncg<GGML_TYPE_Q3_K>(src0, src1, dst, src1_q_ptr, nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
             break;
@@ -1594,6 +1920,21 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
             break;
         case GGML_TYPE_Q6_K:
             launch_mul_mat_q_few_switch_ncg<GGML_TYPE_Q6_K>(src0, src1, dst, src1_q_ptr, nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
+            break;
+        case GGML_TYPE_IQ1_S:
+            launch_mul_mat_q_few_switch_ncg<GGML_TYPE_IQ1_S>(src0, src1, dst, src1_q_ptr, nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
+            break;
+        case GGML_TYPE_IQ2_XXS:
+            launch_mul_mat_q_few_switch_ncg<GGML_TYPE_IQ2_XXS>(src0, src1, dst, src1_q_ptr, nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
+            break;
+        case GGML_TYPE_IQ2_XS:
+            launch_mul_mat_q_few_switch_ncg<GGML_TYPE_IQ2_XS>(src0, src1, dst, src1_q_ptr, nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
+            break;
+        case GGML_TYPE_IQ2_S:
+            launch_mul_mat_q_few_switch_ncg<GGML_TYPE_IQ2_S>(src0, src1, dst, src1_q_ptr, nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
+            break;
+        case GGML_TYPE_IQ3_XXS:
+            launch_mul_mat_q_few_switch_ncg<GGML_TYPE_IQ3_XXS>(src0, src1, dst, src1_q_ptr, nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
             break;
         case GGML_TYPE_IQ3_S:
             launch_mul_mat_q_few_switch_ncg<GGML_TYPE_IQ3_S>(src0, src1, dst, src1_q_ptr, nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
@@ -1668,16 +2009,22 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
     if (has_ids) { // after MMVQ, which is faster up to its max. batch size
         return get_mmvq_mmid_max_batch(type, cc) + 1;
     }
-    switch (type) { // all GPUs except DGX Spark, tuned on RTX 5090
-        case GGML_TYPE_Q3_K:   return 3;
-        case GGML_TYPE_Q5_K:   return 3;
-        case GGML_TYPE_Q4_K:   return 4;
-        case GGML_TYPE_IQ4_NL: return 4;
-        case GGML_TYPE_Q6_K:   return 4;
-        case GGML_TYPE_Q8_0:   return 5;
-        case GGML_TYPE_IQ3_S:  return 5;
-        case GGML_TYPE_IQ4_XS: return 6;
-        default:               return 0;
+    switch (type) { // all GPUs except DGX Spark, tuned on RTX 5090 / RTX 4070 sm_89
+        case GGML_TYPE_Q2_K:    return 3;
+        case GGML_TYPE_Q3_K:    return 3;
+        case GGML_TYPE_Q5_K:    return 3;
+        case GGML_TYPE_Q4_K:    return 4;
+        case GGML_TYPE_IQ1_S:   return 3;
+        case GGML_TYPE_IQ2_XXS: return 3;
+        case GGML_TYPE_IQ2_XS:  return 3;
+        case GGML_TYPE_IQ2_S:   return 3;
+        case GGML_TYPE_IQ3_XXS: return 3;
+        case GGML_TYPE_IQ4_NL:  return 4;
+        case GGML_TYPE_Q6_K:    return 4;
+        case GGML_TYPE_Q8_0:    return 5;
+        case GGML_TYPE_IQ3_S:   return 5;
+        case GGML_TYPE_IQ4_XS:  return 6;
+        default:                return 0;
     }
 }
 
