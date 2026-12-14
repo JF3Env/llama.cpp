@@ -941,6 +941,13 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
             (type_src0 == GGML_TYPE_BF16 || (type_src0 == GGML_TYPE_F32 && src0_ne[2]*src0_ne[3] == 1 && nchannels_y == 1))) {
         const bool    blackwell = cc >= GGML_CUDA_CC_BLACKWELL;
         const int     nsm       = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+        // Ada Lovelace (sm_89, e.g. 46 SMs): 2D matrices with nrows <= 256 launch <= 8 CTAs in MMF
+        // (16%-39% DRAM utilization on Qwen 4 F32 router [2048,256] and BF16 [2048,128] at ncols=4..8);
+        // MMVF launches 128-256 CTAs (+14% on F32 [2048,256], +37% on BF16 [2048,128]); at nrows=512 BF16 MMF wins.
+        if (cc == GGML_CUDA_CC_ADA_LOVELACE && src0_ne[2]*src0_ne[3] == 1 && nchannels_y == 1 &&
+                src0_ne[1] <= 256 && ne11 <= MMVF_MAX_BATCH_SIZE) {
+            return true;
+        }
         // F32 MMF runs as TF32 at half the BF16 MMA rate, so F32 keeps the 8-column limit below cc 12.0 too (measured on an RTX 3090 Ti)
         const int64_t max_ncols = (blackwell || type_src0 == GGML_TYPE_F32) ? MMVF_MAX_BATCH_SIZE : 5;
         const int64_t max_k     = blackwell ? 6144 : 4096;
