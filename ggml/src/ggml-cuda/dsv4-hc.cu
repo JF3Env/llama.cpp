@@ -101,7 +101,7 @@ static __global__ void dsv4_hc_comb_f32(
     }
 }
 
-template <bool gated, typename T>
+template <bool gated, typename T, bool write_q8_1 = false>
 static __global__ void dsv4_hc_pre(
         const T * x,
         const T * weights,
@@ -117,7 +117,8 @@ static __global__ void dsv4_hc_pre(
         int64_t sw2,
         int64_t sd0,
         int64_t sd1,
-        float   scale) {
+        float   scale,
+        block_q8_1 * q8_1_dst = nullptr) {
     ggml_cuda_pdl_lc();
     const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i0 >= n_embd) {
@@ -139,11 +140,15 @@ static __global__ void dsv4_hc_pre(
             sum += xv * wv;
         }
 
-        dst[i0*sd0 + it*sd1] = ggml_cuda_cast<T>(scale * sum);
+        const float out = scale * sum;
+        dst[i0*sd0 + it*sd1] = ggml_cuda_cast<T>(out);
+        if constexpr (write_q8_1) {
+            ggml_cuda_store_q8_1_warp32(q8_1_dst, it * (n_embd / QK8_1) + (i0 >> 5), threadIdx.x & 31, out);
+        }
     }
 }
 
-template <bool gated>
+template <bool gated, bool write_q8_1 = false>
 static __global__ void dsv4_hc_pre_f32_vec4(
         const float * x,
         const float * weights,
@@ -157,7 +162,8 @@ static __global__ void dsv4_hc_pre_f32_vec4(
         int64_t sw1,
         int64_t sw2,
         int64_t sd1_4,
-        float   scale) {
+        float   scale,
+        block_q8_1 * q8_1_dst = nullptr) {
     ggml_cuda_pdl_lc();
     const int64_t i4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i4 >= n_embd4) {
@@ -194,7 +200,11 @@ static __global__ void dsv4_hc_pre_f32_vec4(
             }
         }
 
-        dst4[it * sd1_4 + i4] = make_float4(scale * sum.x, scale * sum.y, scale * sum.z, scale * sum.w);
+        const float4 out4 = make_float4(scale * sum.x, scale * sum.y, scale * sum.z, scale * sum.w);
+        dst4[it * sd1_4 + i4] = out4;
+        if constexpr (write_q8_1) {
+            ggml_cuda_store_q8_1_vec4(q8_1_dst, it * (n_embd4 / 8) + (i4 >> 3), threadIdx.x & 7, out4);
+        }
     }
 }
 
@@ -490,7 +500,7 @@ void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 }
 
 template <typename T>
-static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst, void * q8_1_dst = nullptr) {
     const ggml_tensor * x       = dst->src[0];
     const ggml_tensor * weights = dst->src[1];
 
@@ -518,6 +528,7 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     const int64_t sd1 = nbd1 / sizeof(T);
 
     if constexpr (std::is_same_v<T, float>) {
+        GGML_ASSERT(q8_1_dst == nullptr || (n_embd % MATRIX_ROW_PADDING == 0 && sd0 == 1 && (n_tokens == 1 || sd1 == n_embd)));
         const bool can_vec4 = (n_tokens >= 8) && (n_embd % 4 == 0) && sx0 == 1 && sd0 == 1 &&
             ((uintptr_t) x->data % 16 == 0) && ((uintptr_t) dst->data % 16 == 0) &&
             (sx1 % 4 == 0) && (sx2 % 4 == 0) && (sd1 % 4 == 0) &&
@@ -528,13 +539,23 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
             const dim3 block_dims(block_size, 1, 1);
             const dim3 grid_dims((n_embd4 + block_size - 1) / block_size, (unsigned int) std::min<int64_t>(n_tokens, 65535), 1);
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
-            auto kernel = gated ? dsv4_hc_pre_f32_vec4<true> : dsv4_hc_pre_f32_vec4<false>;
-            ggml_cuda_kernel_launch(kernel, launch_params,
-                    (const float *) x->data, (const float *) weights->data, (float *) dst->data,
-                    n_embd4, hc, n_tokens,
-                    sx1 / 4, sx2 / 4,
-                    sw0, gated ? sw1 / 4 : sw1, gated ? sw2 / 4 : sw2,
-                    sd1 / 4, scale);
+            if (q8_1_dst != nullptr) {
+                auto kernel = gated ? dsv4_hc_pre_f32_vec4<true, true> : dsv4_hc_pre_f32_vec4<false, true>;
+                ggml_cuda_kernel_launch(kernel, launch_params,
+                        (const float *) x->data, (const float *) weights->data, (float *) dst->data,
+                        n_embd4, hc, n_tokens,
+                        sx1 / 4, sx2 / 4,
+                        sw0, gated ? sw1 / 4 : sw1, gated ? sw2 / 4 : sw2,
+                        sd1 / 4, scale, (block_q8_1 *) q8_1_dst);
+            } else {
+                auto kernel = gated ? dsv4_hc_pre_f32_vec4<true, false> : dsv4_hc_pre_f32_vec4<false, false>;
+                ggml_cuda_kernel_launch(kernel, launch_params,
+                        (const float *) x->data, (const float *) weights->data, (float *) dst->data,
+                        n_embd4, hc, n_tokens,
+                        sx1 / 4, sx2 / 4,
+                        sw0, gated ? sw1 / 4 : sw1, gated ? sw2 / 4 : sw2,
+                        sd1 / 4, scale, nullptr);
+            }
             return;
         }
     }
@@ -544,22 +565,36 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     const dim3 grid_dims((n_embd + block_size - 1) / block_size, (unsigned int) std::min<int64_t>(n_tokens, 65535), 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
-    auto kernel = gated ? dsv4_hc_pre<true, T> : dsv4_hc_pre<false, T>;
+    if constexpr (std::is_same_v<T, float>) {
+        if (q8_1_dst != nullptr) {
+            auto kernel = gated ? dsv4_hc_pre<true, float, true> : dsv4_hc_pre<false, float, true>;
+            ggml_cuda_kernel_launch(kernel, launch_params,
+                    (const float *) x->data, (const float *) weights->data, (float *) dst->data,
+                    n_embd, hc, n_tokens,
+                    sx0, sx1, sx2,
+                    sw0, sw1, sw2,
+                    sd0, sd1,
+                    scale, (block_q8_1 *) q8_1_dst);
+            return;
+        }
+    }
+    auto kernel = gated ? dsv4_hc_pre<true, T, false> : dsv4_hc_pre<false, T, false>;
     ggml_cuda_kernel_launch(kernel, launch_params,
             (const T *) x->data, (const T *) weights->data, (T *) dst->data,
             n_embd, hc, n_tokens,
             sx0, sx1, sx2,
             sw0, sw1, sw2,
             sd0, sd1,
-            scale);
+            scale, nullptr);
 }
 
-void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst, void * q8_1_dst) {
     switch (dst->type) {
         case GGML_TYPE_F32:
-            dsv4_hc_pre_cuda<float>(ctx, dst);
+            dsv4_hc_pre_cuda<float>(ctx, dst, q8_1_dst);
             break;
         case GGML_TYPE_BF16:
+            GGML_ASSERT(q8_1_dst == nullptr);
             dsv4_hc_pre_cuda<nv_bfloat16>(ctx, dst);
             break;
         default:

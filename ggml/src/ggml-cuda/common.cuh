@@ -1470,10 +1470,48 @@ struct ggml_cuda_stream_context;
 // defined in internal-ops.cuh
 struct ggml_cuda_internal_async;
 
+// Inline bit-exact Q8_1 block emitters matching quantize_q8_1 (for dual-output producer fusion into q8_1_cache).
+static __device__ __forceinline__ void ggml_cuda_store_q8_1_warp32(
+        block_q8_1 * __restrict__ y, const int64_t ib, const int lane32, const float xi) {
+    float amax = fabsf(xi);
+    amax = warp_reduce_max<QK8_1>(amax);
+    const float  d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
+    const int sum  = warp_reduce_sum<QK8_1, true>((int) q);
+    y[ib].qs[lane32] = q;
+    if (lane32 == 0) {
+        y[ib].ds = make_half2(d, d * sum);
+    }
+}
+
+// 8 consecutive lanes each holding 4 contiguous floats (8 * 4 = 32 = QK8_1) emit one block_q8_1.
+static __device__ __forceinline__ void ggml_cuda_store_q8_1_vec4(
+        block_q8_1 * __restrict__ y, const int64_t ib, const int lane8, const float4 r) {
+    float amax = fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w)));
+    amax = warp_reduce_max<8>(amax);
+    const float d = amax / 127.0f;
+    const int8_t q0 = amax == 0.0f ? 0 : (int8_t) roundf(r.x / d);
+    const int8_t q1 = amax == 0.0f ? 0 : (int8_t) roundf(r.y / d);
+    const int8_t q2 = amax == 0.0f ? 0 : (int8_t) roundf(r.z / d);
+    const int8_t q3 = amax == 0.0f ? 0 : (int8_t) roundf(r.w / d);
+    const int sum = warp_reduce_sum<8, true>((int) q0 + (int) q1 + (int) q2 + (int) q3);
+    int32_t q4;
+    int8_t * qp = (int8_t *) &q4;
+    qp[0] = q0;
+    qp[1] = q1;
+    qp[2] = q2;
+    qp[3] = q3;
+    ((int32_t *) y[ib].qs)[lane8] = q4;
+    if (lane8 == 0) {
+        y[ib].ds = make_half2(d, d * sum);
+    }
+}
+
 // Per-context intra-graph Q8_1 quantized activation cache.
 // Eliminates redundant quantize_q8_1 / quantize_mmq_q8_1 / quantize_mmq_few_q8_1
 // launches when multiple consecutive GEMMs/GEMVs read the exact same unmodified
-// src1 tensor (e.g. Q/K/V projections, GDN qkv/z/a/b, unfused gate/up).
+// src1 tensor (e.g. Q/K/V projections, GDN qkv/z/a/b, MoE routed+shared experts, or
+// dual-output producers such as rms_norm/dsv4_hc_pre/silu/unary_gated).
 // Persistent fixed-cap device slots are lazily allocated outside CUDA graph capture
 // and freed only on context destruction, keeping device pointers stable for CUDA graphs.
 struct ggml_cuda_q8_1_cache {
@@ -1486,6 +1524,9 @@ struct ggml_cuda_q8_1_cache {
         SLOT_MMQ_FEW_DS4 = 5,
         NUM_SLOTS        = 6,
     };
+
+    static constexpr int    MMVQ_WAYS    = 4;
+    static constexpr size_t MMVQ_WAY_CAP = 1024 * 1024; // 1 MiB per way (4 MiB single allocation)
 
     struct key_t {
         const void * src_data    = nullptr;
@@ -1516,19 +1557,25 @@ struct ggml_cuda_q8_1_cache {
     };
 
     struct slot_t {
-        void *    ptr          = nullptr;
-        size_t    cap          = 0;
-        bool      alloc_failed = false;
-        bool      valid        = false;
-        uintptr_t src_lo       = 0;
-        uintptr_t src_hi       = 0;
-        key_t     key          = {};
+        void *    ptr           = nullptr;
+        size_t    cap           = 0;
+        bool      alloc_failed  = false;
+        bool      valid         = false;
+        bool      just_produced = false;
+        uintptr_t src_lo        = 0;
+        uintptr_t src_hi        = 0;
+        uint64_t  last_use      = 0;
+        key_t     key           = {};
     };
 
-    slot_t slots[NUM_SLOTS] = {};
-    bool   graph_active     = false;
-    bool   capturing        = false;
-    bool   stream_safe      = false;
+    slot_t   slots[NUM_SLOTS]        = {};
+    slot_t   mmvq_ways[MMVQ_WAYS]    = {};
+    void *   mmvq_base               = nullptr;
+    bool     mmvq_alloc_failed       = false;
+    uint64_t lru_clock               = 0;
+    bool     graph_active            = false;
+    bool     capturing               = false;
+    bool     stream_safe             = false;
 
     static bool is_disabled() {
         static const bool disabled = [] {
@@ -1540,7 +1587,7 @@ struct ggml_cuda_q8_1_cache {
 
     static size_t default_cap(int slot_idx) {
         switch (slot_idx) {
-            case SLOT_MMVQ:        return  2 * 1024 * 1024;
+            case SLOT_MMVQ:        return MMVQ_WAY_CAP;
             case SLOT_MMQ_D4:
             case SLOT_MMQ_DS4:
             case SLOT_MMQ_D2S6:    return 20 * 1024 * 1024;
@@ -1548,6 +1595,60 @@ struct ggml_cuda_q8_1_cache {
             case SLOT_MMQ_FEW_DS4: return  2 * 1024 * 1024;
             default:               return 0;
         }
+    }
+
+    static key_t make_mmvq_key(const ggml_tensor * t, size_t & nbytes_out) {
+        const size_t  ts         = ggml_type_size(t->type);
+        const int64_t ne0        = t->ne[0];
+        const int64_t ne1        = t->ne[1];
+        const int64_t ne2        = t->ne[2];
+        const int64_t ne3        = t->ne[3];
+        const int64_t s1         = t->nb[1] / ts;
+        const int64_t s2         = t->nb[2] / ts;
+        const int64_t s3         = t->nb[3] / ts;
+        const int64_t ne0_padded = GGML_PAD(ne0, MATRIX_ROW_PADDING);
+        const int64_t nrows      = ne1 * ne2 * ne3;
+        nbytes_out = (size_t) (nrows * ne0_padded) * sizeof(block_q8_1) / QK8_1;
+
+        const bool contig = (t->nb[0] == ts) &&
+            (ne1 == 1 || s1 == ne0) &&
+            (ne2 == 1 || s2 == ne1 * ne0) &&
+            (ne3 == 1 || s3 == ne2 * ne1 * ne0);
+
+        key_t k = {};
+        k.src_data = t->data;
+        k.src_type = t->type;
+        if (contig) {
+            if (ne0 % MATRIX_ROW_PADDING == 0) {
+                // Zero inter-row padding: any contiguous reshape/view over these elements has identical Q8_1 blocks.
+                const int64_t total = ne0 * nrows;
+                k.ne10        = total;
+                k.ne11        = 1;
+                k.ne12        = 1;
+                k.ne13        = 1;
+                k.ne10_padded = total;
+                k.flags       = 0x80000000u;
+            } else {
+                k.ne10        = ne0;
+                k.ne11        = nrows;
+                k.ne12        = 1;
+                k.ne13        = 1;
+                k.s11         = ne0;
+                k.ne10_padded = ne0_padded;
+                k.flags       = 0x40000000u;
+            }
+        } else {
+            k.ne10        = ne0;
+            k.ne11        = ne1;
+            k.ne12        = ne2;
+            k.ne13        = ne3;
+            k.s11         = ne1 > 1 ? s1 : 0;
+            k.s12         = ne2 > 1 ? s2 : 0;
+            k.s13         = ne3 > 1 ? s3 : 0;
+            k.ne10_padded = ne0_padded;
+            k.flags       = 0;
+        }
+        return k;
     }
 
     static void tensor_byte_span(const ggml_tensor * t, uintptr_t & lo, uintptr_t & hi) {
@@ -1605,7 +1706,26 @@ struct ggml_cuda_q8_1_cache {
             case GGML_OP_CONT:
             case GGML_OP_REPEAT:
             case GGML_OP_CONCAT:
+            case GGML_OP_SUM:
             case GGML_OP_SUM_ROWS:
+            case GGML_OP_MEAN:
+            case GGML_OP_CUMSUM:
+            case GGML_OP_ARGMAX:
+            case GGML_OP_ARGSORT:
+            case GGML_OP_TOP_K:
+            case GGML_OP_PAD:
+            case GGML_OP_PAD_REFLECT_1D:
+            case GGML_OP_ARANGE:
+            case GGML_OP_LEAKY_RELU:
+            case GGML_OP_TRI:
+            case GGML_OP_CONV_2D_DW:
+            case GGML_OP_SSM_SCAN:
+            case GGML_OP_SOLVE_TRI:
+            case GGML_OP_LIGHTNING_INDEXER:
+            case GGML_OP_DSV4_HC_COMB:
+            case GGML_OP_DSV4_HC_PRE:
+            case GGML_OP_DSV4_HC_POST:
+            case GGML_OP_TOP_K_MASK:
                 return true;
             default:
                 return false;
@@ -1615,14 +1735,30 @@ struct ggml_cuda_q8_1_cache {
     void invalidate_all() {
         for (int i = 0; i < NUM_SLOTS; ++i) {
             slots[i].valid = false;
+            slots[i].just_produced = false;
+        }
+        for (int w = 0; w < MMVQ_WAYS; ++w) {
+            mmvq_ways[w].valid = false;
+            mmvq_ways[w].just_produced = false;
         }
     }
 
     void invalidate_range(uintptr_t lo, uintptr_t hi) {
         for (int i = 0; i < NUM_SLOTS; ++i) {
-            if (slots[i].valid && lo < slots[i].src_hi && slots[i].src_lo < hi) {
+            if (slots[i].valid && !slots[i].just_produced && lo < slots[i].src_hi && slots[i].src_lo < hi) {
                 slots[i].valid = false;
             }
+        }
+        for (int w = 0; w < MMVQ_WAYS; ++w) {
+            if (mmvq_ways[w].valid && !mmvq_ways[w].just_produced && lo < mmvq_ways[w].src_hi && mmvq_ways[w].src_lo < hi) {
+                mmvq_ways[w].valid = false;
+            }
+        }
+    }
+
+    void clear_just_produced() {
+        for (int w = 0; w < MMVQ_WAYS; ++w) {
+            mmvq_ways[w].just_produced = false;
         }
     }
 
@@ -1658,6 +1794,68 @@ struct ggml_cuda_q8_1_cache {
         for (int i = 0; i < count; ++i) {
             on_node_written(nodes[i]);
         }
+        clear_just_produced();
+    }
+
+    bool ensure_mmvq_alloc() {
+        if (mmvq_base != nullptr) {
+            return true;
+        }
+        if (mmvq_alloc_failed || capturing) {
+            return false;
+        }
+        cudaError_t err = cudaMalloc(&mmvq_base, MMVQ_WAYS * MMVQ_WAY_CAP);
+        if (err != cudaSuccess) {
+            (void) cudaGetLastError();
+            mmvq_base = nullptr;
+            mmvq_alloc_failed = true;
+            return false;
+        }
+        for (int w = 0; w < MMVQ_WAYS; ++w) {
+            mmvq_ways[w].ptr = (char *) mmvq_base + w * MMVQ_WAY_CAP;
+            mmvq_ways[w].cap = MMVQ_WAY_CAP;
+        }
+        return true;
+    }
+
+    int pick_mmvq_victim() const {
+        int victim = 0;
+        uint64_t best_use = UINT64_MAX;
+        for (int w = 0; w < MMVQ_WAYS; ++w) {
+            if (!mmvq_ways[w].valid) {
+                return w;
+            }
+            if (mmvq_ways[w].last_use < best_use) {
+                best_use = mmvq_ways[w].last_use;
+                victim = w;
+            }
+        }
+        return victim;
+    }
+
+    void * acquire_mmvq_producer(int device, const ggml_tensor * dst, const key_t & key, size_t nbytes) {
+        if (!graph_active || !stream_safe || is_disabled() || ggml_cuda_get_device() != device) {
+            return nullptr;
+        }
+        if (nbytes == 0 || nbytes > MMVQ_WAY_CAP || !ensure_mmvq_alloc()) {
+            return nullptr;
+        }
+        uintptr_t lo = 0, hi = 0;
+        tensor_byte_span(dst, lo, hi);
+        if (lo >= hi) {
+            return nullptr;
+        }
+        // Invalidate any older entries aliasing dst before publishing the freshly produced entry.
+        invalidate_range(lo, hi);
+        const int victim = pick_mmvq_victim();
+        slot_t & s = mmvq_ways[victim];
+        s.valid         = true;
+        s.just_produced = true;
+        s.key           = key;
+        s.src_lo        = lo;
+        s.src_hi        = hi;
+        s.last_use      = ++lru_clock;
+        return s.ptr;
     }
 
     void * lookup_or_acquire(
@@ -1669,6 +1867,36 @@ struct ggml_cuda_q8_1_cache {
         }
         if (ggml_cuda_get_device() != device) {
             return nullptr;
+        }
+        if (slot_idx == SLOT_MMVQ) {
+            if (nbytes == 0 || nbytes > MMVQ_WAY_CAP) {
+                return nullptr;
+            }
+            for (int w = 0; w < MMVQ_WAYS; ++w) {
+                slot_t & s = mmvq_ways[w];
+                if (s.valid && s.ptr != nullptr && nbytes <= s.cap && s.key == key) {
+                    s.last_use = ++lru_clock;
+                    hit = true;
+                    return s.ptr;
+                }
+            }
+            if (!ensure_mmvq_alloc()) {
+                return nullptr;
+            }
+            uintptr_t lo = 0, hi = 0;
+            tensor_byte_span(src1, lo, hi);
+            if (lo >= hi) {
+                return nullptr;
+            }
+            const int victim = pick_mmvq_victim();
+            slot_t & s = mmvq_ways[victim];
+            s.valid         = true;
+            s.just_produced = false;
+            s.key           = key;
+            s.src_lo        = lo;
+            s.src_hi        = hi;
+            s.last_use      = ++lru_clock;
+            return s.ptr;
         }
         slot_t & s = slots[slot_idx];
         const size_t cap = default_cap(slot_idx);
@@ -1700,10 +1928,11 @@ struct ggml_cuda_q8_1_cache {
         if (lo >= hi) {
             return nullptr;
         }
-        s.valid  = true;
-        s.key    = key;
-        s.src_lo = lo;
-        s.src_hi = hi;
+        s.valid         = true;
+        s.just_produced = false;
+        s.key           = key;
+        s.src_lo        = lo;
+        s.src_hi        = hi;
         return s.ptr;
     }
 
@@ -1720,8 +1949,25 @@ struct ggml_cuda_q8_1_cache {
                 slots[i].cap = 0;
             }
             slots[i].valid = false;
+            slots[i].just_produced = false;
             slots[i].alloc_failed = false;
         }
+        if (mmvq_base != nullptr) {
+            if (!switched) {
+                ggml_cuda_set_device(device);
+                switched = true;
+            }
+            CUDA_CHECK(cudaFree(mmvq_base));
+            mmvq_base = nullptr;
+        }
+        for (int w = 0; w < MMVQ_WAYS; ++w) {
+            mmvq_ways[w].ptr = nullptr;
+            mmvq_ways[w].cap = 0;
+            mmvq_ways[w].valid = false;
+            mmvq_ways[w].just_produced = false;
+            mmvq_ways[w].last_use = 0;
+        }
+        mmvq_alloc_failed = false;
     }
 };
 
