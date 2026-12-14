@@ -3346,6 +3346,44 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 1;
     }
 
+    if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID &&
+            i + 2 < cgraph->n_nodes &&
+            ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD }, { i + 2 })) {
+        const ggml_tensor * gate_in  = node->src[0];
+        const ggml_tensor * mul_node = cgraph->nodes[i + 1];
+        ggml_tensor *       add_node = cgraph->nodes[i + 2];
+        const ggml_tensor * shexp    = (mul_node->src[0] == node) ? mul_node->src[1] :
+                                       (mul_node->src[1] == node) ? mul_node->src[0] : nullptr;
+        const ggml_tensor * moe_out  = (add_node->src[0] == mul_node) ? add_node->src[1] :
+                                       (add_node->src[1] == mul_node) ? add_node->src[0] : nullptr;
+        if (gate_in && shexp && moe_out &&
+                gate_in->type == GGML_TYPE_F32 && shexp->type == GGML_TYPE_F32 &&
+                moe_out->type == GGML_TYPE_F32 && add_node->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(gate_in) && ggml_is_contiguous(shexp) &&
+                ggml_is_contiguous(moe_out) && ggml_is_contiguous(add_node) &&
+                ggml_are_same_shape(shexp, mul_node) && ggml_are_same_shape(shexp, moe_out) &&
+                ggml_are_same_shape(shexp, add_node) &&
+                gate_in->ne[0] == 1 && ggml_nrows(gate_in) == ggml_nrows(add_node) &&
+                gate_in->ne[1] == add_node->ne[1] && gate_in->ne[2] == add_node->ne[2] &&
+                gate_in->ne[3] == add_node->ne[3] && ggml_nrows(add_node) <= 65535) {
+            auto safe_alias_or_disjoint = [](const ggml_tensor * dst, const ggml_tensor * src, bool allow_same_ptr) {
+                if (allow_same_ptr && dst->data == src->data) {
+                    return true;
+                }
+                uintptr_t d_lo = 0, d_hi = 0, s_lo = 0, s_hi = 0;
+                ggml_cuda_q8_1_cache::tensor_byte_span(dst, d_lo, d_hi);
+                ggml_cuda_q8_1_cache::tensor_byte_span(src, s_lo, s_hi);
+                return d_lo < d_hi && s_lo < s_hi && (d_hi <= s_lo || s_hi <= d_lo);
+            };
+            if (safe_alias_or_disjoint(add_node, gate_in, false) &&
+                    safe_alias_or_disjoint(add_node, shexp, true) &&
+                    safe_alias_or_disjoint(add_node, moe_out, true)) {
+                ggml_cuda_op_sigmoid_bcast_mul_add(*cuda_ctx, gate_in, shexp, moe_out, add_node);
+                return 2;
+            }
+        }
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
@@ -3387,6 +3425,61 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {
         ggml_cuda_op_softcap(*cuda_ctx, cgraph->nodes[i + 2], node);
         return 2;
+    }
+
+    if (node->op == GGML_OP_SCALE && node->type == GGML_TYPE_F32 && node->src[0] != nullptr &&
+            node->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(node) && ggml_is_contiguous(node->src[0]) &&
+            ggml_nrows(node) <= 65535) {
+        auto safe_alias_or_disjoint = [](const ggml_tensor * dst, const ggml_tensor * src, bool allow_same_ptr) {
+            if (allow_same_ptr && dst->data == src->data) {
+                return true;
+            }
+            uintptr_t d_lo = 0, d_hi = 0, s_lo = 0, s_hi = 0;
+            ggml_cuda_q8_1_cache::tensor_byte_span(dst, d_lo, d_hi);
+            ggml_cuda_q8_1_cache::tensor_byte_span(src, s_lo, s_hi);
+            return d_lo < d_hi && s_lo < s_hi && (d_hi <= s_lo || s_hi <= d_lo);
+        };
+        const ggml_tensor * scale_src = node->src[0];
+        if (i + 2 < cgraph->n_nodes &&
+                cgraph->nodes[i + 2]->op == GGML_OP_UNARY &&
+                ggml_get_unary_op(cgraph->nodes[i + 2]) == GGML_UNARY_OP_SILU &&
+                ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY }, { i, i + 2 })) {
+            const ggml_tensor * view_node = cgraph->nodes[i + 1];
+            ggml_tensor *       silu_node = cgraph->nodes[i + 2];
+            if (view_node->src[0] == node && view_node->view_src == node && view_node->view_offs == 0 &&
+                    silu_node->src[0] == view_node && silu_node->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(silu_node) &&
+                    view_node->ne[0] <= node->ne[0] && view_node->ne[0] == silu_node->ne[0] &&
+                    ggml_nrows(view_node) == ggml_nrows(node) && ggml_nrows(silu_node) == ggml_nrows(node) &&
+                    view_node->nb[0] == sizeof(float) && view_node->nb[1] == node->nb[1] &&
+                    node->ne[2] == 1 && node->ne[3] == 1 &&
+                    safe_alias_or_disjoint(node, scale_src, true) &&
+                    safe_alias_or_disjoint(silu_node, scale_src, false) &&
+                    safe_alias_or_disjoint(silu_node, node, false)) {
+                void * q8_1_dst = nullptr;
+                if (silu_node->ne[0] % QK8_1 == 0) {
+                    q8_1_dst = ggml_cuda_q8_1_try_acquire_producer(cuda_ctx, cgraph, i + 2, silu_node, /*require_pad_multiple=*/false);
+                }
+                ggml_cuda_op_scale_silu_fused(*cuda_ctx, node, silu_node, /*write_scale_dst=*/true, q8_1_dst);
+                return 2;
+            }
+        }
+        if (i + 1 < cgraph->n_nodes &&
+                cgraph->nodes[i + 1]->op == GGML_OP_UNARY &&
+                ggml_get_unary_op(cgraph->nodes[i + 1]) == GGML_UNARY_OP_SILU &&
+                ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY }, { i + 1 })) {
+            ggml_tensor * silu_node = cgraph->nodes[i + 1];
+            if (silu_node->src[0] == node && silu_node->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(silu_node) && ggml_are_same_shape(node, silu_node) &&
+                    safe_alias_or_disjoint(silu_node, scale_src, true)) {
+                void * q8_1_dst = nullptr;
+                if (silu_node->ne[0] % QK8_1 == 0) {
+                    q8_1_dst = ggml_cuda_q8_1_try_acquire_producer(cuda_ctx, cgraph, i + 1, silu_node, /*require_pad_multiple=*/false);
+                }
+                ggml_cuda_op_scale_silu_fused(*cuda_ctx, node, silu_node, /*write_scale_dst=*/false, q8_1_dst);
+                return 1;
+            }
+        }
     }
 
     return 0;
@@ -3455,6 +3548,29 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                     params->user_data, const_cast<ggml_tensor *>(match.expert_scale), match.dst);
             }
             i += match.node_count - 1;
+        }
+
+        if (cgraph->nodes[i]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i]) == GGML_UNARY_OP_SIGMOID &&
+                i + 2 < cgraph->n_nodes &&
+                ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD }, { i + 2 })) {
+            const ggml_tensor * gate_in = cgraph->nodes[i]->src[0];
+            if (gate_in && gate_in->ne[0] == 1 && cgraph->nodes[i + 2]->type == GGML_TYPE_F32) {
+                add_alloc_deps(i, i + 2);
+            }
+        }
+
+        if (cgraph->nodes[i]->op == GGML_OP_SCALE && cgraph->nodes[i]->type == GGML_TYPE_F32) {
+            if (i + 2 < cgraph->n_nodes &&
+                    cgraph->nodes[i + 2]->op == GGML_OP_UNARY &&
+                    ggml_get_unary_op(cgraph->nodes[i + 2]) == GGML_UNARY_OP_SILU &&
+                    ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY }, { i, i + 2 })) {
+                add_alloc_deps(i, i + 2);
+            } else if (i + 1 < cgraph->n_nodes &&
+                    cgraph->nodes[i + 1]->op == GGML_OP_UNARY &&
+                    ggml_get_unary_op(cgraph->nodes[i + 1]) == GGML_UNARY_OP_SILU &&
+                    ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY }, { i + 1 })) {
+                add_alloc_deps(i, i + 1);
+            }
         }
 
         if (cgraph->nodes[i]->op == GGML_OP_UNARY || cgraph->nodes[i]->op == GGML_OP_SOFT_MAX ||
