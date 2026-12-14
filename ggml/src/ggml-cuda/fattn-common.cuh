@@ -997,7 +997,7 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
 static __global__ void flash_attn_mask_to_KV_max(
-        const half2 * mask_ptr, int * KV_max_ptr, const int ne30, const int64_t s31, const uint3 ne33, const int64_t s33) {
+        const half2 * mask_ptr, int * KV_max_ptr, const int ne30, const int64_t s31, const uint3 ne33, const int64_t s33, const int nbatch_fa) {
     const half2 * GGML_CUDA_RESTRICT mask   = mask_ptr;
     int         * GGML_CUDA_RESTRICT KV_max = KV_max_ptr;
 
@@ -1016,6 +1016,7 @@ static __global__ void flash_attn_mask_to_KV_max(
     __syncthreads();
 
     int KV_max_sj = (ne30 - 1) * FATTN_KQ_STRIDE;
+    int thread_all_inf = 1;
     for (; KV_max_sj >= 0; KV_max_sj -= FATTN_KQ_STRIDE) {
         int all_inf = 1;
 
@@ -1024,6 +1025,7 @@ static __global__ void flash_attn_mask_to_KV_max(
             const float2 tmp = __half22float2(mask[j*s31 + KV_max_sj/2 + tid]);
             all_inf = all_inf && int(isinf(tmp.x)) && int(isinf(tmp.y));
         }
+        thread_all_inf = all_inf;
 
         all_inf = warp_reduce_all(all_inf);
         if (tid % WARP_SIZE == 0) {
@@ -1039,16 +1041,34 @@ static __global__ void flash_attn_mask_to_KV_max(
         }
     }
 
-    // If the break in the loop was not triggered, KV_max_sj is now -FATTN_KQ_STRIDE.
-    // If the break was triggered it's the lower edge of the tile with the first non-masked values.
-    // In either case, walk back the decrementation by FATTN_KQ_STRIDE.
-    KV_max_sj += FATTN_KQ_STRIDE;
-
-    if (threadIdx.x != 0) {
+    if (KV_max_sj < 0) {
+        if (tid == 0) {
+            KV_max[sequence*ne31 + jt] = 0;
+        }
         return;
     }
 
-    KV_max[sequence*ne31 + jt] = KV_max_sj;
+    // Refine within the 256-column tile to nbatch_fa granularity so kernels with small nbatch_fa
+    // (e.g. 32 on DKQ=256) skip trailing masked blocks without changing FATTN_KQ_STRIDE.
+    int local_max = thread_all_inf ? 0 : (2*tid + 2);
+    local_max = warp_reduce_max(local_max);
+    if (tid % WARP_SIZE == 0) {
+        buf_iw[tid / WARP_SIZE] = local_max;
+    }
+    __syncthreads();
+
+    if (tid != 0) {
+        return;
+    }
+
+    int tile_max = 0;
+#pragma unroll
+    for (int w = 0; w < (FATTN_KQ_STRIDE / 2) / WARP_SIZE; ++w) {
+        tile_max = max(tile_max, buf_iw[w]);
+    }
+    const int step = (nbatch_fa > 0 && (FATTN_KQ_STRIDE % nbatch_fa) == 0) ? nbatch_fa : FATTN_KQ_STRIDE;
+    const int rounded = ((tile_max + step - 1) / step) * step;
+    KV_max[sequence*ne31 + jt] = KV_max_sj + rounded;
 }
 
 void ggml_cuda_flash_attn_ext_compact_mask(
@@ -1480,7 +1500,9 @@ void launch_fattn(
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
     // The scan reads ncols1 mask rows per tile, including the last tile.
     const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
-        n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
+        n_kv_cols % FATTN_KQ_STRIDE == 0 &&
+        (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows ||
+         (stream_k && nbatch_fa <= 64 && Q->ne[1] >= 512 && GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_ADA_LOVELACE));
     if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
         const int64_t s33 = mask->nb[3] / sizeof(half2);
@@ -1494,7 +1516,8 @@ void launch_fattn(
         KV_max.alloc(ne_KV_max);
         ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
         ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, launch_params,
-            (const half2 *) mask->data, KV_max.ptr, iter_k, s31, init_fastdiv_values(mask->ne[3]), s33);
+            (const half2 *) mask->data, KV_max.ptr, iter_k, s31, init_fastdiv_values(mask->ne[3]), s33,
+            stream_k ? nbatch_fa : FATTN_KQ_STRIDE);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -1516,13 +1539,17 @@ void launch_fattn(
     dim3 blocks_num;
     if (stream_k) {
         // Stream-K splits the work before the mask scan is applied, so skipped KV tiles make the blocks uneven.
-        const bool prefer_whole_tiles = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_GB10 && async_kv_preload && scan_mask;
+        const bool is_ada = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_ADA_LOVELACE;
+        const bool prefer_whole_tiles = GGML_CUDA_CC_IS_NVIDIA(cc) && async_kv_preload && scan_mask &&
+            (cc == GGML_CUDA_CC_GB10 || is_ada);
 
-        auto should_use_stream_k = [prefer_whole_tiles](const int cc, const int ntiles_dst, const int max_blocks, const int DKQ) {
+        auto should_use_stream_k = [prefer_whole_tiles, is_ada, kv_rows](const int cc, const int ntiles_dst, const int max_blocks, const int DKQ) {
             const int tiles_nwaves             = (ntiles_dst + max_blocks - 1) / max_blocks;
             const int tiles_efficiency_percent = 100 * ntiles_dst / (max_blocks*tiles_nwaves);
 
-            if (prefer_whole_tiles && tiles_efficiency_percent >= 75) {
+            // With kv_rows (e.g. Qwen 4 QSA grouped row lists), the padded list width can be 4x-8x larger than KV_max,
+            // so Stream-K splits across dead tail padding cause severe CTA imbalance plus fixup overhead.
+            if (prefer_whole_tiles && (tiles_efficiency_percent >= 75 || (is_ada && kv_rows && ntiles_dst >= max_blocks))) {
                 return false;
             }
             if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_ADA_LOVELACE) {
@@ -1541,7 +1568,7 @@ void launch_fattn(
         blocks_num.y = 1;
         blocks_num.z = 1;
 
-        if(use_stream_k) {
+        if (use_stream_k) {
             const int nblocks_stream_k_raw = std::min(max_blocks, ntiles_KV*ntiles_dst);
             // Round down to a multiple of ntiles_dst so that each output tile gets the same number of blocks (avoids fixup).
             // Only do this if the occupancy loss from rounding is acceptable.
