@@ -180,7 +180,8 @@ static int ggml_cuda_mmq_get_J_best(
                 const int64_t nrows_tile = cfg.I / 2;
                 const int64_t nti = (nrows_x + nrows_tile - 1) / nrows_tile;
                 const int64_t ntj = (ncols + cfg.J - 1) / cfg.J;
-                if (nti * ntj * nchannels * 2 >= nsm) {
+                const int64_t nslots = cfg.occupancy > 1 ? (int64_t) nsm * cfg.occupancy : (int64_t) nsm;
+                if (nti * ntj * nchannels * 2 >= nslots) {
                     break;
                 }
                 const int next_j = J_best / 2;
@@ -622,13 +623,15 @@ bool ggml_cuda_mmq_fusion_is_efficient(
     if (J_best == 0) {
         return false;
     }
-    const int64_t nrows_tile = ggml_cuda_mmq_get_config(type, J_best, fallback, cc, prec_src1).I / 2;
+    const ggml_cuda_mmq_config cfg = ggml_cuda_mmq_get_config(type, J_best, fallback, cc, prec_src1);
+    const int64_t nrows_tile = cfg.I / 2;
     const int64_t ntiles     = (ncols + J_best - 1)/J_best * ((nrows_x + nrows_tile - 1)/nrows_tile) * nchannels;
     // Same condition as launch_mul_mat_q uses to run the stream-k kernel with one block per tile.
-    // On Ada Lovelace (sm_89), a single fused wave (>= 65% of SMs, e.g. 32 CTAs on 46 SMs) still
+    // On Ada Lovelace (sm_89), a single fused wave (>= 65% of SM slots, e.g. 32 CTAs @ occ=1 or 64 CTAs @ occ=2) still
     // beats 2x Stream-K + 2x fixup + standalone GLU by eliminating fixup traffic, 2nd Y read, and GLU launches.
-    const int64_t tiles_nwaves             = (ntiles + nsm - 1) / nsm;
-    const int64_t tiles_efficiency_percent = 100 * ntiles / (nsm*tiles_nwaves);
+    const int64_t nslots = (cc == GGML_CUDA_CC_ADA_LOVELACE && cfg.occupancy > 1) ? (int64_t) nsm * cfg.occupancy : (int64_t) nsm;
+    const int64_t tiles_nwaves             = (ntiles + nslots - 1) / nslots;
+    const int64_t tiles_efficiency_percent = 100 * ntiles / (nslots*tiles_nwaves);
     if (cc == GGML_CUDA_CC_ADA_LOVELACE && tiles_nwaves == 1 && tiles_efficiency_percent >= 65) {
         return true;
     }

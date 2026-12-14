@@ -1649,8 +1649,11 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     const int tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
     const int tiles_efficiency_percent = 100 * ntiles_dst / (nsm*tiles_nwaves);
     // GCN and CDNA configs run several blocks per CU, so stream-k uses one block per occupancy slot.
+    // On Ada dense matrices with 128-thread occ>=2 tiles, fill all occupancy slots per SM.
     const bool multi_block_cu = GGML_CUDA_CC_IS_GCN(cc) || GGML_CUDA_CC_IS_CDNA(cc);
-    const int stream_k_blocks = multi_block_cu ? nsm * config.occupancy : nsm;
+    const bool ada_multi_block = cc == GGML_CUDA_CC_ADA_LOVELACE && args.ids_dst == nullptr &&
+        config.nthreads <= 128 && config.occupancy > 1;
+    const int stream_k_blocks = (multi_block_cu || ada_multi_block) ? nsm * config.occupancy : nsm;
 
     const int k_chunks = (args.ncols_x + config.K_vram - 1) / config.K_vram;
     // Use tiling when Stream-K is unlikely to improve performance:
