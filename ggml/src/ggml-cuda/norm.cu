@@ -189,9 +189,10 @@ static __global__ void rms_norm_f32(const T *     x,
 
             if constexpr (do_vec) {
                 const int      ncols4 = ncols / 4;
-                const float4 * mul4   = (const float4 *) mulc;
+                const float4 * __restrict__ mul4 = (const float4 *) mulc;
 
                 float4 xs[vpt];
+                [[maybe_unused]] float4 ms[do_multiply && vpt <= 3 ? vpt : 1];
                 float  tmp = 0.0f;
 
 #pragma unroll
@@ -199,6 +200,9 @@ static __global__ void rms_norm_f32(const T *     x,
                     const int i = tid + k*block_size;
                     if (i < ncols4) {
                         xs[k] = rms_norm_load4(xc, i);
+                        if constexpr (do_multiply && vpt <= 3) {
+                            ms[k] = mul4[i];
+                        }
                         tmp += xs[k].x*xs[k].x + xs[k].y*xs[k].y + xs[k].z*xs[k].z + xs[k].w*xs[k].w;
                     }
                 }
@@ -211,7 +215,12 @@ static __global__ void rms_norm_f32(const T *     x,
                     if (i < ncols4) {
                         float4 r = make_float4(scale*xs[k].x, scale*xs[k].y, scale*xs[k].z, scale*xs[k].w);
                         if constexpr (do_multiply) {
-                            const float4 m = mul4[i];
+                            float4 m;
+                            if constexpr (vpt <= 3) {
+                                m = ms[k];
+                            } else {
+                                m = mul4[i];
+                            }
                             r.x *= m.x;
                             r.y *= m.y;
                             r.z *= m.z;
@@ -268,8 +277,10 @@ static __global__ void rms_norm_f32(const T *     x,
             }
 
             if constexpr (block_size > WARP_SIZE) {
-                // sync is needed as we reuse s_sum across block_reduce invocations, see #26385
-                __syncthreads();
+                // sync is only needed when reusing s_sum across another block_reduce iteration, see #26385
+                if (channel + gridDim.y < nchannels || sample + gridDim.z < nsamples) {
+                    __syncthreads();
+                }
             }
         }
     }
@@ -398,8 +409,10 @@ static __global__ void l2_norm_f32(
             }
 
             if constexpr (block_size > WARP_SIZE) {
-                // sync is needed as we reuse s_sum across block_reduce invocations, see #26385
-                __syncthreads();
+                // sync is only needed when reusing s_sum across another block_reduce iteration, see #26385
+                if (channel + gridDim.y < nchannels || sample + gridDim.z < nsamples) {
+                    __syncthreads();
+                }
             }
         }
     }
@@ -559,6 +572,10 @@ static void rms_norm_f32_dispatch(
             RMS_NORM_LAUNCH(512,  1, true);
         } else if (n4 <= 1024) {
             RMS_NORM_LAUNCH(1024, 1, true);
+        } else if (n4 <= 1536) {
+            RMS_NORM_LAUNCH(512,  3, true);
+        } else if (n4 <= 2048) {
+            RMS_NORM_LAUNCH(1024, 2, true);
         } else if (n4 <= 4096) {
             RMS_NORM_LAUNCH(1024, 4, true);
         } else {
