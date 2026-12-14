@@ -1227,7 +1227,7 @@ static __global__ void mul_mat_vec_q(
                          (smem_lut ? (mmvq_iq_smem_lut_words<type>() > 0) :
                                      (type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K ||
                                       type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
-                                      type == GGML_TYPE_Q6_K))) {
+                                      type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0))) {
         constexpr int smem_lut_words = smem_lut ? mmvq_iq_smem_lut_words<type>() : 0;
         [[maybe_unused]] __shared__ alignas(16) uint32_t s_lut[smem_lut_words > 0 ? smem_lut_words : 1];
         if constexpr (smem_lut_words > 0) {
@@ -2046,7 +2046,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
         // Ada Lovelace (46 SMs): narrow-N long-K Q8_0 (e.g. Qwen4 HC down_inject [8192, 260])
         // has only ~5.6 CTAs/SM at nwarps=4 (41% active warps, 22% LG throttle); doubling to 8 warps lifts occupancy.
         if (cc == GGML_CUDA_CC_ADA_LOVELACE && type == GGML_TYPE_Q8_0 && !has_ids &&
-            nrows_x <= 512 && blocks_per_row_x >= 128) {
+            nrows_x <= 512 && blocks_per_row_x >= 64) {
             return true;
         }
         if (table_id != MMVQ_PARAMETERS_GB10) {
