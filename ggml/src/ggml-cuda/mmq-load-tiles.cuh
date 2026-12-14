@@ -1454,7 +1454,7 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
         for (int l = 0; l < QR2_XS; ++l) {
 #if defined(AMPERE_MMA_AVAILABLE)
             const uint2 grid_pos = [&]() {
-                if constexpr (J >= 64) {
+                if constexpr (ggml_cuda_mmq_get_iq_lut_words(type, J) > 0) {
                     return ((const uint2 *) (x_tile + I*sram_stride))[q2[l] & 0x1FF];
                 } else {
                     return ((const uint2 *) iq2xs_grid)[q2[l] & 0x1FF];
@@ -1533,7 +1533,7 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
         for (int l = 0; l < QR2_S; ++l) {
 #if defined(AMPERE_MMA_AVAILABLE)
             const uint2 grid_pos = [&]() {
-                if constexpr (J >= 64) {
+                if constexpr (ggml_cuda_mmq_get_iq_lut_words(type, J) > 0) {
                     return ((const uint2 *) (x_tile + I*sram_stride))[qs[l] | ((qh << (8-2*l)) & 0x300)];
                 } else {
                     return ((const uint2 *) iq2s_grid)[qs[l] | ((qh << (8-2*l)) & 0x300)];
