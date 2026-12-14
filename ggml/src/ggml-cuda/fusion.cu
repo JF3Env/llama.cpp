@@ -3417,6 +3417,76 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 3;
     }
 
+    if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID &&
+            i + 4 < cgraph->n_nodes &&
+            ggml_can_fuse_subgraph(cgraph, i,
+                { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL },
+                { i + 2, i + 4 })) {
+        ggml_tensor * sigmoid  = cgraph->nodes[i + 0];
+        ggml_tensor * scale_o  = cgraph->nodes[i + 1];
+        ggml_tensor * hc_post  = cgraph->nodes[i + 2];
+        ggml_tensor * rms_node = cgraph->nodes[i + 3];
+        ggml_tensor * mul_node = cgraph->nodes[i + 4];
+        const ggml_tensor * norm_w = (mul_node->src[0] == rms_node) ? mul_node->src[1] :
+                                     (mul_node->src[1] == rms_node) ? mul_node->src[0] : nullptr;
+        if (scale_o->src[0] == sigmoid && ggml_get_op_params_f32(scale_o, 1) == 0.0f &&
+                hc_post->src[2] == scale_o && hc_post->src[3] == nullptr &&
+                rms_node->src[0] == hc_post && norm_w != nullptr &&
+                hc_post->type == GGML_TYPE_F32 && mul_node->type == GGML_TYPE_F32 &&
+                norm_w->type == GGML_TYPE_F32 && hc_post->src[0]->type == GGML_TYPE_F32 &&
+                hc_post->src[1]->type == GGML_TYPE_F32 && sigmoid->src[0]->type == GGML_TYPE_F32 &&
+                hc_post->src[0]->ne[0] % 4 == 0 && hc_post->src[0]->ne[0] / 4 <= 1024 &&
+                ggml_are_same_shape(hc_post, mul_node) &&
+                norm_w->ne[0] == hc_post->src[0]->ne[0] &&
+                (norm_w->ne[1] == 1 || norm_w->ne[1] == hc_post->src[1]->ne[1]) &&
+                norm_w->ne[2] == 1 && norm_w->ne[3] == 1) {
+            auto disjoint_or_same = [](const ggml_tensor * a, const ggml_tensor * b, bool allow_same) {
+                if (allow_same && a->data == b->data && ggml_nbytes(a) == ggml_nbytes(b)) {
+                    return true;
+                }
+                uintptr_t a_lo = 0, a_hi = 0, b_lo = 0, b_hi = 0;
+                ggml_cuda_q8_1_cache::tensor_byte_span(a, a_lo, a_hi);
+                ggml_cuda_q8_1_cache::tensor_byte_span(b, b_lo, b_hi);
+                return a_lo < a_hi && b_lo < b_hi && (a_hi <= b_lo || b_hi <= a_lo);
+            };
+            const ggml_tensor * x_t   = hc_post->src[0];
+            const ggml_tensor * res_t = hc_post->src[1];
+            const ggml_tensor * pst_t = sigmoid->src[0];
+            const bool mem_ok =
+                disjoint_or_same(hc_post, mul_node, false) &&
+                disjoint_or_same(hc_post, x_t, false) &&
+                disjoint_or_same(hc_post, pst_t, false) &&
+                disjoint_or_same(hc_post, norm_w, false) &&
+                disjoint_or_same(hc_post, res_t, true) &&
+                disjoint_or_same(mul_node, x_t, false) &&
+                disjoint_or_same(mul_node, res_t, false) &&
+                disjoint_or_same(mul_node, pst_t, false) &&
+                disjoint_or_same(mul_node, norm_w, false);
+            if (mem_ok) {
+                const bool aligned =
+                    (x_t->nb[0] == sizeof(float) && res_t->nb[0] == sizeof(float) &&
+                     norm_w->nb[0] == sizeof(float) && hc_post->nb[0] == sizeof(float) &&
+                     mul_node->nb[0] == sizeof(float)) &&
+                    ((uintptr_t) x_t->data % 16 == 0) && ((uintptr_t) res_t->data % 16 == 0) &&
+                    ((uintptr_t) norm_w->data % 16 == 0) && ((uintptr_t) hc_post->data % 16 == 0) &&
+                    ((uintptr_t) mul_node->data % 16 == 0) &&
+                    ((x_t->nb[1] % 16) == 0) && ((res_t->nb[1] % 16) == 0) && ((res_t->nb[2] % 16) == 0) &&
+                    (norm_w->ne[1] == 1 || (norm_w->nb[1] % 16) == 0) &&
+                    ((hc_post->nb[1] % 16) == 0) && ((hc_post->nb[2] % 16) == 0) &&
+                    ((mul_node->nb[1] % 16) == 0) && ((mul_node->nb[2] % 16) == 0);
+                if (aligned && x_t->ne[1] <= 128) {
+                    void * q8_1_dst = nullptr;
+                    if (ggml_is_contiguous(mul_node) && mul_node->ne[0] % MATRIX_ROW_PADDING == 0) {
+                        q8_1_dst = ggml_cuda_q8_1_try_acquire_producer(cuda_ctx, cgraph, i + 4, mul_node, /*require_pad_multiple=*/true);
+                    }
+                    if (ggml_cuda_op_dsv4_hc_post_rms_norm_mul(*cuda_ctx, hc_post, nullptr, scale_o, rms_node, norm_w, mul_node, q8_1_dst)) {
+                        return 4;
+                    }
+                }
+            }
+        }
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 2], nullptr, cgraph->nodes[i + 1]);
         return 2;
@@ -3548,6 +3618,16 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                     params->user_data, const_cast<ggml_tensor *>(match.expert_scale), match.dst);
             }
             i += match.node_count - 1;
+        }
+
+        if (cgraph->nodes[i]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i]) == GGML_UNARY_OP_SIGMOID &&
+                i + 4 < cgraph->n_nodes &&
+                cgraph->nodes[i + 2]->op == GGML_OP_DSV4_HC_POST &&
+                cgraph->nodes[i + 2]->src[0] != nullptr && cgraph->nodes[i + 2]->src[0]->ne[1] <= 128 &&
+                ggml_can_fuse_subgraph(cgraph, i,
+                    { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL },
+                    { i + 2, i + 4 })) {
+            add_alloc_deps(i, i + 4);
         }
 
         if (cgraph->nodes[i]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i]) == GGML_UNARY_OP_SIGMOID &&
