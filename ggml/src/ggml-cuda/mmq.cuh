@@ -436,14 +436,16 @@ static __host__ int ggml_cuda_mmq_get_nbytes_shared_x(const ggml_cuda_mmq_config
 }
 
 static constexpr __host__ __device__ int ggml_cuda_mmq_get_iq_lut_words(const ggml_type type, const int J) {
-    // Stage compact <= 2 KB IQ LUTs into shared memory from J >= 16 (keeps total smem <= 44 KiB
-    // so 2 CTAs/SM still fit in Ada 100 KB smem for MoE J=16), and larger 4-8 KB LUTs from J >= 64.
+    // Stage IQ LUTs into shared memory while preserving >= 2 CTAs/SM on Ada (48 KiB user smem/CTA):
+    // - <= 2 KiB (IQ2_XXS/IQ3_XXS/IQ3_S) fits at I=128 from J >= 16 (<= 43.3 KiB, 2 CTAs/SM).
+    // - IQ1_M uses I=64, 128 threads at J=16 so its 8 KiB LUT fits in 32.1 KiB (3 CTAs/SM).
+    // - IQ1_S/IQ2_XS/IQ2_S (4-8 KiB) stay at I=128 and stage LUT from J >= 64.
     switch (type) {
-        case GGML_TYPE_IQ2_XXS: return J >= 16 ? 256 * 2 : 0;
-        case GGML_TYPE_IQ3_XXS: return J >= 16 ? 256     : 0;
-        case GGML_TYPE_IQ3_S:   return J >= 16 ? 512     : 0;
-        case GGML_TYPE_IQ1_S:
-        case GGML_TYPE_IQ1_M:   return J >= 64 ? NGRID_IQ1S : 0;
+        case GGML_TYPE_IQ2_XXS: return J >= 16 ? 256 * 2    : 0;
+        case GGML_TYPE_IQ3_XXS: return J >= 16 ? 256        : 0;
+        case GGML_TYPE_IQ3_S:   return J >= 16 ? 512        : 0;
+        case GGML_TYPE_IQ1_M:   return J >= 16 ? NGRID_IQ1S : 0;
+        case GGML_TYPE_IQ1_S:   return J >= 64 ? NGRID_IQ1S : 0;
         case GGML_TYPE_IQ2_XS:  return J >= 64 ? 512 * 2    : 0;
         case GGML_TYPE_IQ2_S:   return J >= 64 ? 1024 * 2   : 0;
         default:                return 0;
@@ -989,7 +991,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
     extern __shared__ int data_mul_mat_q[];
     int * tile_y = data_mul_mat_q + J;
-    int * tile_x = tile_y + GGML_PAD(J*MMQ_TILE_Y_K, nwarps*warp_size);
+    int * tile_x = tile_y + J*MMQ_TILE_Y_K;
 
 #if defined(BLACKWELL_MMA_AVAILABLE)
     // FP4 tile stores 8 blocks. src1 above Q4 uses the generic
@@ -1015,7 +1017,9 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
             for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
                 int l = l0 + threadIdx.y*warp_size + threadIdx.x;
 
-                tile_y[l] = by0[l];
+                if (l0 + nwarps * warp_size <= J * MMQ_TILE_Y_K || l < J * MMQ_TILE_Y_K) {
+                    tile_y[l] = by0[l];
+                }
             }
         }
 
@@ -1031,7 +1035,9 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
             for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
                 int l = l0 + threadIdx.y*warp_size + threadIdx.x;
 
-                tile_y[l] = by0[l];
+                if (l0 + nwarps * warp_size <= J * MMQ_TILE_Y_K || l < J * MMQ_TILE_Y_K) {
+                    tile_y[l] = by0[l];
+                }
             }
         }
 
@@ -1144,7 +1150,7 @@ static __global__ void mul_mat_q(
         if constexpr (iq_lut_words > 0) {
             constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, prec_src1);
             int * tile_y_init = ids_dst_shared + J;
-            int * tile_x_init = tile_y_init + GGML_PAD(J*MMQ_TILE_Y_K, nwarps*warp_size);
+            int * tile_x_init = tile_y_init + J*MMQ_TILE_Y_K;
             uint32_t * s_lut  = (uint32_t *) (tile_x_init + I*sram_stride);
             const uint32_t * src_lut = nullptr;
             if constexpr (type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M) {
@@ -1160,9 +1166,20 @@ static __global__ void mul_mat_q(
             } else if constexpr (type == GGML_TYPE_IQ3_S) {
                 src_lut = iq3s_grid;
             }
+            const int tid_lut = threadIdx.y*warp_size + threadIdx.x;
+            if ((((uintptr_t) src_lut) & 15) == 0 && (iq_lut_words % 4) == 0) {
+                const uint4 * src4 = (const uint4 *) src_lut;
+                uint4       * dst4 = (uint4 *) s_lut;
+                constexpr int iq_lut_vec4 = iq_lut_words / 4;
 #pragma unroll 4
-            for (int l = threadIdx.y*warp_size + threadIdx.x; l < iq_lut_words; l += nwarps*warp_size) {
-                s_lut[l] = src_lut[l];
+                for (int l = tid_lut; l < iq_lut_vec4; l += nwarps*warp_size) {
+                    dst4[l] = src4[l];
+                }
+            } else {
+#pragma unroll 4
+                for (int l = tid_lut; l < iq_lut_words; l += nwarps*warp_size) {
+                    s_lut[l] = src_lut[l];
+                }
             }
         }
     }
@@ -1569,7 +1586,7 @@ static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const i
     const size_t nbs_y = config.J * (sizeof(block_q8_1_mmq));
     const size_t nbs_lut = ampere_mma_available(ggml_cuda_highest_compiled_arch(cc)) ?
         ggml_cuda_mmq_get_iq_lut_words(config.type, config.J) * sizeof(uint32_t) : 0;
-    return nbs_ids + nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int)) + nbs_lut;
+    return nbs_ids + nbs_x + nbs_y + nbs_lut;
 }
 
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
