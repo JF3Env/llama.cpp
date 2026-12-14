@@ -129,6 +129,69 @@ static __global__ void k_get_rows_float_vec(
     }
 }
 
+// Vectorized F16/BF16 -> F32 row gather (LDG.E.64 uint2 -> 2x half2/bf162 -> STG.E.128 float4).
+// THREADS_PER_ROW == 16 or 32 packs 16 or 8 short rows per 256-thread CTA (e.g. Qwen 4 QSA
+// gather_pooled: ne00=64, ne10=4160 -> 260 full CTAs instead of 4160 75%-idle scalar CTAs).
+// THREADS_PER_ROW == 0 handles wider rows (ne00v > 32) with 1 row per CTA.
+template<typename src0_t, int THREADS_PER_ROW>
+static __global__ void k_get_rows_lowp_to_f32_vec4(
+        const src0_t * src0_ptr, const int32_t * src1_ptr, float * dst_ptr,
+        const int64_t ne00v, const int64_t ne10,
+        const int64_t ne11, const uint3 ne12_fdv,
+        const size_t s1, const size_t s2, const size_t s3,
+        const size_t nb01, const size_t nb02, const size_t nb03,
+        const size_t s10, const size_t s11, const size_t s12) {
+
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+
+    auto cvt_store = [](const uint2 * GGML_CUDA_RESTRICT src4, float4 * GGML_CUDA_RESTRICT dst4, const int64_t idx) {
+        const uint2 raw = src4[idx];
+        float2 f0, f1;
+        if constexpr (std::is_same<src0_t, half>::value) {
+            f0 = __half22float2(*reinterpret_cast<const half2 *>(&raw.x));
+            f1 = __half22float2(*reinterpret_cast<const half2 *>(&raw.y));
+        } else {
+            f0 = ggml_cuda_cast<float2>(*reinterpret_cast<const nv_bfloat162 *>(&raw.x));
+            f1 = ggml_cuda_cast<float2>(*reinterpret_cast<const nv_bfloat162 *>(&raw.y));
+        }
+        dst4[idx] = make_float4(f0.x, f0.y, f1.x, f1.y);
+    };
+
+    if constexpr (THREADS_PER_ROW > 0) {
+        constexpr int ROWS_PER_BLOCK = CUDA_GET_ROWS_BLOCK_SIZE / THREADS_PER_ROW;
+        const int64_t i10   = (int64_t) blockIdx.x * ROWS_PER_BLOCK + (threadIdx.x / THREADS_PER_ROW);
+        const int64_t col_v = threadIdx.x % THREADS_PER_ROW;
+        if (i10 >= ne10 || col_v >= ne00v) {
+            return;
+        }
+        for (int64_t z = blockIdx.z; z < ne11*(int64_t)ne12_fdv.z; z += gridDim.z) {
+            const uint2 dm  = fast_div_modulo((uint32_t) z, ne12_fdv);
+            const int   i11 = dm.x;
+            const int   i12 = dm.y;
+            const int   i01 = src1_ptr[i10*s10 + i11*s11 + i12*s12];
+
+            float4      * GGML_CUDA_RESTRICT dst_row  = (float4 *)      (dst_ptr + i10*s1 + i11*s2 + i12*s3);
+            const uint2 * GGML_CUDA_RESTRICT src0_row = (const uint2 *) ((const char *) src0_ptr + i01*nb01 + i11*nb02 + i12*nb03);
+            cvt_store(src0_row, dst_row, col_v);
+        }
+    } else {
+        for (int64_t z = blockIdx.z; z < ne11*(int64_t)ne12_fdv.z; z += gridDim.z) {
+            const int64_t i10 = blockIdx.x;
+            const uint2   dm  = fast_div_modulo((uint32_t) z, ne12_fdv);
+            const int     i11 = dm.x;
+            const int     i12 = dm.y;
+            const int     i01 = src1_ptr[i10*s10 + i11*s11 + i12*s12];
+
+            float4      * GGML_CUDA_RESTRICT dst_row  = (float4 *)      (dst_ptr + i10*s1 + i11*s2 + i12*s3);
+            const uint2 * GGML_CUDA_RESTRICT src0_row = (const uint2 *) ((const char *) src0_ptr + i01*nb01 + i11*nb02 + i12*nb03);
+            for (int64_t i = blockIdx.y*blockDim.x + threadIdx.x; i < ne00v; i += gridDim.y*blockDim.x) {
+                cvt_store(src0_row, dst_row, i);
+            }
+        }
+    }
+}
+
 template<typename grad_t, typename dst_t>
 static __global__ void k_get_rows_back_float(
         const grad_t * __restrict__ grad, const int32_t * __restrict__ rows, dst_t * __restrict__ dst,
@@ -276,6 +339,45 @@ static void get_rows_cuda_float(
                 nb01, nb02, nb03,
                 s10, s11, s12);
             return;
+        }
+    }
+
+    if constexpr (std::is_same<dst_t, float>::value &&
+                  (std::is_same<src0_t, half>::value || std::is_same<src0_t, nv_bfloat16>::value)) {
+        const bool can_vec4 = (ne00 > 0) && (ne00 % 4 == 0) &&
+            (nb01 % 8 == 0) && (nb02 % 8 == 0) && (nb03 % 8 == 0) &&
+            (nb1 % 16 == 0) && (nb2 % 16 == 0) && (nb3 % 16 == 0) &&
+            (((uintptr_t) src0_d) % 8 == 0) && (((uintptr_t) dst_d) % 16 == 0);
+        if (can_vec4) {
+            const int64_t ne00v = ne00 / 4;
+            const int64_t total_rows = ne10 * ne11 * ne12;
+            if (ne00v <= 16 && total_rows >= 256) {
+                constexpr int RPB = CUDA_GET_ROWS_BLOCK_SIZE / 16;
+                const dim3 block_nums((ne10 + RPB - 1) / RPB, 1, MIN(ne11*ne12, UINT16_MAX));
+                const ggml_cuda_kernel_launch_params launch_params{block_nums, block_dims, 0, stream};
+                ggml_cuda_kernel_launch(k_get_rows_lowp_to_f32_vec4<src0_t, 16>, launch_params,
+                    src0_d, src1_d, dst_d, ne00v, ne10, ne11, ne12_fdv,
+                    s1, s2, s3, nb01, nb02, nb03, s10, s11, s12);
+                return;
+            }
+            if (ne00v <= 32 && total_rows >= 256) {
+                constexpr int RPB = CUDA_GET_ROWS_BLOCK_SIZE / 32;
+                const dim3 block_nums((ne10 + RPB - 1) / RPB, 1, MIN(ne11*ne12, UINT16_MAX));
+                const ggml_cuda_kernel_launch_params launch_params{block_nums, block_dims, 0, stream};
+                ggml_cuda_kernel_launch(k_get_rows_lowp_to_f32_vec4<src0_t, 32>, launch_params,
+                    src0_d, src1_d, dst_d, ne00v, ne10, ne11, ne12_fdv,
+                    s1, s2, s3, nb01, nb02, nb03, s10, s11, s12);
+                return;
+            }
+            const int64_t vec_block_num_y = (ne00v + CUDA_GET_ROWS_BLOCK_SIZE - 1) / CUDA_GET_ROWS_BLOCK_SIZE;
+            if (vec_block_num_y * total_rows >= 128) {
+                const dim3 block_nums(ne10, MIN(vec_block_num_y, UINT16_MAX), MIN(ne11*ne12, UINT16_MAX));
+                const ggml_cuda_kernel_launch_params launch_params{block_nums, block_dims, 0, stream};
+                ggml_cuda_kernel_launch(k_get_rows_lowp_to_f32_vec4<src0_t, 0>, launch_params,
+                    src0_d, src1_d, dst_d, ne00v, ne10, ne11, ne12_fdv,
+                    s1, s2, s3, nb01, nb02, nb03, s10, s11, s12);
+                return;
+            }
         }
     }
 
