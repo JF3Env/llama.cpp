@@ -5,6 +5,7 @@
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
+#include "internal-ops.cuh"
 #include "mmq.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
@@ -16,6 +17,7 @@
 #include "softcap.cuh"
 #include "ssm-conv.cuh"
 #include "ssm-scan.cuh"
+#include "top-k-mask.cuh"
 #include "topk-moe.cuh"
 #include "unary.cuh"
 
@@ -3548,6 +3550,74 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 }
                 ggml_cuda_op_scale_silu_fused(*cuda_ctx, node, silu_node, /*write_scale_dst=*/false, q8_1_dst);
                 return 1;
+            }
+        }
+    }
+
+    // Fuse back-to-back ggml_internal_top_k_rows pairs emitting (mask F16/F32, indices I32) from identical inputs
+    // (100% paired in Qwen 4 QSA decode and prefill, separated only by a zero-cost RESHAPE of sel),
+    // cutting BlockRadixSort / grouped compaction work in half.
+    if (node->op == GGML_OP_CUSTOM) {
+        ggml_tensor * n0 = node;
+        const char * id0 = ggml_internal_op_id(n0);
+        if (id0 != nullptr && strcmp(id0, "ggml_internal_top_k_rows") == 0) {
+            int j = i + 1;
+            while (j < cgraph->n_nodes && j <= i + 4 && !ggml_cuda_internal_async_reads(*cuda_ctx, cgraph->nodes[j])) {
+                const enum ggml_op mop = cgraph->nodes[j]->op;
+                if (mop == GGML_OP_NONE || mop == GGML_OP_RESHAPE || mop == GGML_OP_VIEW ||
+                        mop == GGML_OP_PERMUTE || mop == GGML_OP_TRANSPOSE) {
+                    ++j;
+                    continue;
+                }
+                break;
+            }
+            if (j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_CUSTOM &&
+                    !ggml_cuda_internal_async_reads(*cuda_ctx, cgraph->nodes[j])) {
+                ggml_tensor * n1 = cgraph->nodes[j];
+                const char * id1 = ggml_internal_op_id(n1);
+                if (id1 != nullptr && strcmp(id1, "ggml_internal_top_k_rows") == 0 &&
+                        n0->src[0] != nullptr && n0->src[0]->type == GGML_TYPE_I32 &&
+                        n0->src[0] == n1->src[0] && n0->src[1] == n1->src[1] &&
+                        n0->src[2] == n1->src[2] && n0->src[3] == n1->src[3]) {
+                    const int32_t n_kv0 = ggml_get_op_params_i32(n0, GGML_INTERNAL_OP_PARAMS + 0);
+                    const int32_t n_kv1 = ggml_get_op_params_i32(n1, GGML_INTERNAL_OP_PARAMS + 0);
+                    const int32_t n_gr0 = ggml_get_op_params_i32(n0, GGML_INTERNAL_OP_PARAMS + 1);
+                    const int32_t n_gr1 = ggml_get_op_params_i32(n1, GGML_INTERNAL_OP_PARAMS + 1);
+                    ggml_tensor * dst_mask = nullptr;
+                    ggml_tensor * dst_i32  = nullptr;
+                    if (n0->type == GGML_TYPE_I32 && (n1->type == GGML_TYPE_F16 || n1->type == GGML_TYPE_F32)) {
+                        dst_i32  = n0;
+                        dst_mask = n1;
+                    } else if (n1->type == GGML_TYPE_I32 && (n0->type == GGML_TYPE_F16 || n0->type == GGML_TYPE_F32)) {
+                        dst_mask = n0;
+                        dst_i32  = n1;
+                    }
+                    if (dst_mask != nullptr && dst_i32 != nullptr && n_kv0 == n_kv1 && n_gr0 == n_gr1 &&
+                            dst_mask->nb[0] == ggml_type_size(dst_mask->type) && dst_i32->nb[0] == sizeof(int32_t) &&
+                            dst_mask->ne[0] == dst_i32->ne[0] &&
+                            dst_mask->ne[2] == dst_i32->ne[2] &&
+                            dst_mask->ne[3] == dst_i32->ne[3]) {
+                        const bool shape_ok = (n_gr0 <= 1)
+                            ? (dst_mask->ne[1] == dst_i32->ne[1] && n0->src[0]->ne[0] > 0 && n0->src[0]->ne[0] <= 2048)
+                            : (dst_i32->ne[1] == (n0->src[0]->ne[1] + n_gr0 - 1) / n_gr0 && dst_mask->ne[1] == dst_i32->ne[1] * n_gr0);
+                        auto is_disjoint = [](const ggml_tensor * a, const ggml_tensor * b) {
+                            if (b == nullptr) return true;
+                            uintptr_t a_lo = 0, a_hi = 0, b_lo = 0, b_hi = 0;
+                            ggml_cuda_q8_1_cache::tensor_byte_span(a, a_lo, a_hi);
+                            ggml_cuda_q8_1_cache::tensor_byte_span(b, b_lo, b_hi);
+                            return a_lo < a_hi && b_lo < b_hi && (a_hi <= b_lo || b_hi <= a_lo);
+                        };
+                        if (shape_ok &&
+                                is_disjoint(dst_mask, dst_i32) &&
+                                is_disjoint(dst_mask, n0->src[0]) && is_disjoint(dst_mask, n0->src[1]) &&
+                                is_disjoint(dst_mask, n0->src[2]) && is_disjoint(dst_mask, n0->src[3]) &&
+                                is_disjoint(dst_i32,  n0->src[0]) && is_disjoint(dst_i32,  n0->src[1]) &&
+                                is_disjoint(dst_i32,  n0->src[2]) && is_disjoint(dst_i32,  n0->src[3])) {
+                            ggml_cuda_op_top_k_rows_dual(*cuda_ctx, dst_mask, dst_i32);
+                            return j - i;
+                        }
+                    }
+                }
             }
         }
     }
