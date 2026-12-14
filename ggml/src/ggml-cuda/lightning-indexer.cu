@@ -356,12 +356,13 @@ static __global__ void lightning_indexer_kernel_vec(
 }
 
 // Tensor Core HMMA tile kernel for few-head indexers (N_HEAD == 4, N_EMBD == 128, e.g. Qwen4 QSA prefill):
-// Packs (TOKENS_PER_BLOCK) x (N_HEAD=4) query rows into (TOKENS_PER_BLOCK/4) 16x128 FP16 MMA tiles against four 16x128 key tiles
-// (K_VECS_PER_BLOCK=64). Using TOKENS_PER_BLOCK=16 halves L2 key-tile reloads vs 8 while staying at 34.9 KB smem (2 CTAs/SM on Ada).
-// Each of the 8 warps computes (TOKENS_PER_BLOCK/8) 16x16 FP32-accumulated tiles and reduces the 4 heads per token
-// directly in registers via two warp XOR shuffles (^4, ^8) matching NVIDIA m16n8k16 C-fragment lane mapping
-// (g = lane/4 holds head h = g&3 at identical j = get_j(l)), requiring only 1 __syncthreads() total.
+// Packs (TOKENS_PER_BLOCK) x (N_HEAD=4) query rows into (TOKENS_PER_BLOCK/4) 16x128 FP16 MMA tiles and keeps
+// the Q fragments and weights resident in registers across a grid-stride loop over K_VECS_PER_BLOCK=64 key tiles.
+// Reusing a 34.25 KB SMEM union (2 CTAs/SM on Ada) for Q staging in the prologue and a 2-slot k_shared ring in the
+// main loop amortizes Q across K tiles and (for TOKENS_PER_BLOCK=32) halves K L2 traffic vs 16 tokens/CTA,
+// using LDSM (load_ldmatrix) and vectorized half2/float2 output.
 template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K, int TOKENS_PER_BLOCK = LIGHTNING_INDEXER_TILE_TOKENS>
+__launch_bounds__(WARPS_PER_BLOCK * WARP_SIZE, 2)
 static __global__ void lightning_indexer_kernel_tile_mma(
         const float * Q, const char * K, const float * W, const half * M, float * dst,
         int64_t n_stream, int64_t n_batch, int64_t n_kv,
@@ -380,48 +381,31 @@ static __global__ void lightning_indexer_kernel_tile_mma(
     constexpr int N_Q_TILES         = N_Q_ROWS / MMA_DIM;
     constexpr int N_EMBD_TILES      = N_EMBD / MMA_DIM;
     constexpr int N_KV_TILES        = K_VECS_PER_BLOCK / MMA_DIM;
-    constexpr int Q_TILES_PER_WARP  = N_Q_TILES / (WARPS_PER_BLOCK / N_KV_TILES);
+    // For tok=8/16: 2 Q-groups x 4 KV-warps (1 KV-tile/warp). For tok=32: 4 Q-groups x 2 KV-warps (2 KV-tiles/warp).
+    constexpr int KV_WARP_GROUPS    = TOKENS_PER_BLOCK == 32 ? 2 : N_KV_TILES;
+    constexpr int KV_TILES_PER_WARP = N_KV_TILES / KV_WARP_GROUPS;
+    constexpr int Q_TILES_PER_WARP  = N_Q_TILES / (WARPS_PER_BLOCK / KV_WARP_GROUPS);
 
-    static_assert(N_HEAD == 4 && (TOKENS_PER_BLOCK == 8 || TOKENS_PER_BLOCK == 16), "expected 8 or 16 tokens x 4 heads");
+    static_assert(N_HEAD == 4 && (TOKENS_PER_BLOCK == 8 || TOKENS_PER_BLOCK == 16 || TOKENS_PER_BLOCK == 32), "expected 8, 16, or 32 tokens x 4 heads");
     static_assert(WARPS_PER_BLOCK == 8 && K_VECS_PER_BLOCK == 64 && N_KV_TILES == 4, "expected 8 warps covering 4 KV tiles");
     static_assert(N_EMBD % MMA_DIM == 0, "N_EMBD must be a multiple of 16");
+    static_assert(N_Q_ROWS <= 2 * K_VECS_PER_BLOCK, "q staging fits in 2-slot k_shared union");
 
     const int i_warp      = threadIdx.y;
     const int i_lane      = threadIdx.x;
     const int tid         = i_warp * WARP_SIZE + i_lane;
-    const int start_kv    = blockIdx.x * K_VECS_PER_BLOCK;
     const int start_batch = blockIdx.y * TOKENS_PER_BLOCK;
     const int i_stream    = blockIdx.z;
 
-    __shared__ half  k_shared[K_VECS_PER_BLOCK][N_EMBD_PADDED];
-    __shared__ half  q_shared[N_Q_ROWS][N_EMBD_PADDED];
+    // 34,816 B union + <= 512 B w_shared = 35,328 B (fits 2 CTAs/SM on Ada's 100 KiB SMEM).
+    __shared__ union {
+        __align__(16) half q_shared[N_Q_ROWS][N_EMBD_PADDED];
+        __align__(16) half k_shared[2][K_VECS_PER_BLOCK][N_EMBD_PADDED];
+    } smem;
     __shared__ float w_shared[TOKENS_PER_BLOCK][N_HEAD];
 
-    // Stage K tile [64, 128] in half
-#pragma unroll
-    for (int i = tid; i < K_VECS_PER_BLOCK * (N_EMBD / 4); i += THREADS_PER_BLOCK) {
-        const int r  = i / (N_EMBD / 4);
-        const int c4 = i % (N_EMBD / 4);
-        half2 h2[2] = { make_half2(0.0f, 0.0f), make_half2(0.0f, 0.0f) };
-        if (start_kv + r < n_kv) {
-            const char * k_row = K + (start_kv + r)*nbk2 + i_stream*nbk3;
-            if constexpr (TYPE_K == GGML_TYPE_F16) {
-                h2[0] = ((const half2 *) k_row)[2*c4 + 0];
-                h2[1] = ((const half2 *) k_row)[2*c4 + 1];
-            } else if constexpr (TYPE_K == GGML_TYPE_F32) {
-                const float4 v = ((const float4 *) k_row)[c4];
-                h2[0] = make_half2(v.x, v.y);
-                h2[1] = make_half2(v.z, v.w);
-            } else {
-                constexpr dequantize_V_t dequantize_k = get_dequantize_V<TYPE_K, half, 4>();
-                dequantize_k(k_row, (half *) h2, c4 * 4);
-            }
-        }
-        ggml_cuda_memcpy_1<sizeof(h2)>(&k_shared[r][c4 * 4], h2);
-    }
-
-    // Stage Q tile [N_Q_ROWS, 128] in half, packed as row = 4*tok + head
-#pragma unroll
+    // Stage Q tile [N_Q_ROWS, 128] in half into smem.q_shared, packed as row = 4*tok + head
+#pragma unroll 1
     for (int i = tid; i < N_Q_ROWS * (N_EMBD / 4); i += THREADS_PER_BLOCK) {
         const int row = i / (N_EMBD / 4);
         const int c4  = i % (N_EMBD / 4);
@@ -433,7 +417,7 @@ static __global__ void lightning_indexer_kernel_tile_mma(
             h2[0] = make_half2(v.x, v.y);
             h2[1] = make_half2(v.z, v.w);
         }
-        ggml_cuda_memcpy_1<sizeof(h2)>(&q_shared[row][c4 * 4], h2);
+        ggml_cuda_memcpy_1<sizeof(h2)>(&smem.q_shared[row][c4 * 4], h2);
     }
 
     if (tid < TOKENS_PER_BLOCK * N_HEAD) {
@@ -445,46 +429,114 @@ static __global__ void lightning_indexer_kernel_tile_mma(
 
     __syncthreads();
 
-    const int th0 = (i_warp / N_KV_TILES) * Q_TILES_PER_WARP;
-    const int kt  = i_warp % N_KV_TILES; // 0..3: KV 16-vector tile
+    const int th0 = (i_warp / KV_WARP_GROUPS) * Q_TILES_PER_WARP;
+    const int kt0 = (i_warp % KV_WARP_GROUPS) * KV_TILES_PER_WARP;
 
     using tile_qk = ggml_cuda_mma::tile<MMA_DIM, MMA_DIM, float>;
-    tile_qk Dqk[Q_TILES_PER_WARP];
     constexpr ggml_cuda_mma::data_layout input_layout = ggml_cuda_mma::get_input_data_layout();
 
-#pragma unroll
-    for (int et = 0; et < N_EMBD_TILES; ++et) {
-        ggml_cuda_mma::tile<MMA_DIM, MMA_DIM/2, half2, input_layout> Bk;
-        ggml_cuda_mma::load_generic(Bk, (const half2 *) &k_shared[kt * MMA_DIM][et * MMA_DIM], N_EMBD_PADDED / 2);
-#pragma unroll
-        for (int qt = 0; qt < Q_TILES_PER_WARP; ++qt) {
-            ggml_cuda_mma::tile<MMA_DIM, MMA_DIM/2, half2, input_layout> Aq;
-            ggml_cuda_mma::load_generic(Aq, (const half2 *) &q_shared[(th0 + qt) * MMA_DIM][et * MMA_DIM], N_EMBD_PADDED / 2);
-            ggml_cuda_mma::mma(Dqk[qt], Aq, Bk);
-        }
-    }
-
-    const uint32_t i_stream_m = fastmodulo(i_stream, nem3_fd);
-    const int g = i_lane / 4; // 0..7; g & 3 == head 0..3
-    const bool is_head0 = (g & 3) == 0;
-
+    // Keep Q fragments and weights resident in registers across all K tiles visited by this CTA.
+    ggml_cuda_mma::tile<MMA_DIM, MMA_DIM/2, half2, input_layout> Aq[Q_TILES_PER_WARP][N_EMBD_TILES];
 #pragma unroll
     for (int qt = 0; qt < Q_TILES_PER_WARP; ++qt) {
 #pragma unroll
-        for (int l = 0; l < tile_qk::ne; ++l) {
-            const int row_i    = tile_qk::get_i(l); // 0..15 == 4*tok_in_half + head
-            const int tok_loc  = (th0 + qt) * 4 + (row_i >> 2);
-            const int head_loc = row_i & 3;
-            float s = fmaxf(Dqk[qt].x[l], 0.0f) * w_shared[tok_loc][head_loc];
-            s += __shfl_xor_sync(0xffffffff, s, 4);
-            s += __shfl_xor_sync(0xffffffff, s, 8);
-            if (is_head0) {
-                const int i_batch = start_batch + tok_loc;
-                const int i_kv    = start_kv + kt * MMA_DIM + tile_qk::get_j(l);
-                if (i_batch < n_batch && i_kv < n_kv) {
-                    const half * m_base = (const half *) ((const char *) M + i_batch*nbm1 + i_stream_m*nbm3);
-                    float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
-                    dst_base[i_kv] = s + __half2float(m_base[i_kv]);
+        for (int et = 0; et < N_EMBD_TILES; ++et) {
+            ggml_cuda_mma::load_ldmatrix(Aq[qt][et], (const half2 *) &smem.q_shared[(th0 + qt) * MMA_DIM][et * MMA_DIM], N_EMBD_PADDED / 2);
+        }
+    }
+
+    const int g        = i_lane / 4; // 0..7; g & 3 == head 0..3
+    const int head_loc = g & 3;
+    const bool is_head0 = head_loc == 0;
+    float w_reg[Q_TILES_PER_WARP][2];
+#pragma unroll
+    for (int qt = 0; qt < Q_TILES_PER_WARP; ++qt) {
+        w_reg[qt][0] = w_shared[(th0 + qt) * 4 + (g >> 2)][head_loc];
+        w_reg[qt][1] = w_shared[(th0 + qt) * 4 + ((g + 8) >> 2)][head_loc];
+    }
+
+    if constexpr (N_Q_ROWS > K_VECS_PER_BLOCK) {
+        // q_shared overlaps both k_shared slots; ensure all warps finished LDSM before overwriting slot 0/1.
+        __syncthreads();
+    }
+
+    const uint32_t i_stream_m = fastmodulo(i_stream, nem3_fd);
+    const int num_kv_blocks = (int) ((n_kv + K_VECS_PER_BLOCK - 1) / K_VECS_PER_BLOCK);
+
+    // For N_Q_ROWS <= K_VECS_PER_BLOCK, start writing K into slot 1 to avoid a barrier after reading Q from slot 0.
+    int buf = (N_Q_ROWS > K_VECS_PER_BLOCK) ? 0 : 1;
+    for (int kv_blk = blockIdx.x; kv_blk < num_kv_blocks; kv_blk += gridDim.x, buf ^= 1) {
+        const int start_kv = kv_blk * K_VECS_PER_BLOCK;
+
+        // Stage K tile [64, 128] in half into smem.k_shared[buf]
+#pragma unroll
+        for (int i = tid; i < K_VECS_PER_BLOCK * (N_EMBD / 4); i += THREADS_PER_BLOCK) {
+            const int r  = i / (N_EMBD / 4);
+            const int c4 = i % (N_EMBD / 4);
+            half2 h2[2] = { make_half2(0.0f, 0.0f), make_half2(0.0f, 0.0f) };
+            if (start_kv + r < n_kv) {
+                const char * k_row = K + (start_kv + r)*nbk2 + i_stream*nbk3;
+                if constexpr (TYPE_K == GGML_TYPE_F16) {
+                    ggml_cuda_memcpy_1<sizeof(h2)>(h2, k_row + c4 * sizeof(h2));
+                } else if constexpr (TYPE_K == GGML_TYPE_F32) {
+                    const float4 v = ((const float4 *) k_row)[c4];
+                    h2[0] = make_half2(v.x, v.y);
+                    h2[1] = make_half2(v.z, v.w);
+                } else {
+                    constexpr dequantize_V_t dequantize_k = get_dequantize_V<TYPE_K, half, 4>();
+                    dequantize_k(k_row, (half *) h2, c4 * 4);
+                }
+            }
+            ggml_cuda_memcpy_1<sizeof(h2)>(&smem.k_shared[buf][r][c4 * 4], h2);
+        }
+
+        __syncthreads();
+
+#pragma unroll 1
+        for (int kw = 0; kw < KV_TILES_PER_WARP; ++kw) {
+            const int kt = kt0 + kw;
+            tile_qk Dqk[Q_TILES_PER_WARP];
+#pragma unroll
+            for (int et = 0; et < N_EMBD_TILES; ++et) {
+                ggml_cuda_mma::tile<MMA_DIM, MMA_DIM/2, half2, input_layout> Bk;
+                ggml_cuda_mma::load_ldmatrix(Bk, (const half2 *) &smem.k_shared[buf][kt * MMA_DIM][et * MMA_DIM], N_EMBD_PADDED / 2);
+#pragma unroll
+                for (int qt = 0; qt < Q_TILES_PER_WARP; ++qt) {
+                    ggml_cuda_mma::mma(Dqk[qt], Aq[qt][et], Bk);
+                }
+            }
+
+#pragma unroll
+            for (int qt = 0; qt < Q_TILES_PER_WARP; ++qt) {
+                // Pair adjacent columns (l0, l0+1): get_i(l0) == get_i(l0+1), get_j(l0+1) == get_j(l0) + 1 (even j0).
+#pragma unroll
+                for (int l0 = 0; l0 < tile_qk::ne; l0 += 2) {
+                    const int half_idx = (l0 >> 1) & 1; // 0 -> rows 0..7 (g), 1 -> rows 8..15 (g+8)
+                    const float wv = w_reg[qt][half_idx];
+                    float s0 = fmaxf(Dqk[qt].x[l0 + 0], 0.0f) * wv;
+                    float s1 = fmaxf(Dqk[qt].x[l0 + 1], 0.0f) * wv;
+                    s0 += __shfl_xor_sync(0xffffffff, s0, 4);
+                    s1 += __shfl_xor_sync(0xffffffff, s1, 4);
+                    s0 += __shfl_xor_sync(0xffffffff, s0, 8);
+                    s1 += __shfl_xor_sync(0xffffffff, s1, 8);
+                    if (is_head0) {
+                        const int tok_loc = (th0 + qt) * 4 + ((g + 8 * half_idx) >> 2);
+                        const int i_batch = start_batch + tok_loc;
+                        const int i_kv    = start_kv + kt * MMA_DIM + tile_qk::get_j(l0);
+                        if (i_batch < n_batch && i_kv < n_kv) {
+                            const half * m_base   = (const half *) ((const char *) M + i_batch*nbm1 + i_stream_m*nbm3);
+                            float      * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
+                            if (i_kv + 1 < n_kv && (((uintptr_t)(dst_base + i_kv) & 7u) == 0) && (((uintptr_t)(m_base + i_kv) & 3u) == 0)) {
+                                const float2 mv = __half22float2(*(const half2 *)(m_base + i_kv));
+                                *(float2 *)(dst_base + i_kv) = make_float2(s0 + mv.x, s1 + mv.y);
+                            } else {
+                                dst_base[i_kv] = s0 + __half2float(m_base[i_kv]);
+                                if (i_kv + 1 < n_kv) {
+                                    dst_base[i_kv + 1] = s1 + __half2float(m_base[i_kv + 1]);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -859,9 +911,28 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         dim3 grid(num_kv_blocks, num_batch_blocks, n_stream);
 
         if (turing_mma_available(cc) && k->type != GGML_TYPE_BF16) {
-            if (n_batch >= 16) {
+            const int nsm = ggml_cuda_info().devices[device].nsm;
+            if (n_batch >= 32) {
+                num_batch_blocks = (n_batch + 32 - 1) / 32;
+                // Keep Q resident across K tiles while targeting ~2 full waves (4 CTAs/SM -> 176 CTAs on 46 SMs)
+                // to balance Q and K L2 traffic (AM-GM optimum).
+                const int total_b = num_batch_blocks * n_stream;
+                const int grid_kv = std::min(num_kv_blocks, std::max(1, (4 * nsm) / total_b));
+                grid = dim3(grid_kv, num_batch_blocks, n_stream);
+                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_F16,     32)
+                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_Q4_0,    32)
+                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_Q4_1,    32)
+                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_Q5_0,    32)
+                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_Q5_1,    32)
+                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_Q8_0,    32)
+                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_F8_E4M3, 32)
+                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_F32,     32)
+                GGML_ABORT("fatal error");
+            } else if (n_batch >= 16) {
                 num_batch_blocks = (n_batch + 16 - 1) / 16;
-                grid = dim3(num_kv_blocks, num_batch_blocks, n_stream);
+                const int total_b = num_batch_blocks * n_stream;
+                const int grid_kv = std::min(num_kv_blocks, std::max(1, (6 * nsm) / total_b));
+                grid = dim3(grid_kv, num_batch_blocks, n_stream);
                 LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_F16,     16)
                 LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_Q4_0,    16)
                 LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_Q4_1,    16)
@@ -872,6 +943,9 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
                 LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_F32,     16)
                 GGML_ABORT("fatal error");
             } else {
+                const int total_b = num_batch_blocks * n_stream;
+                const int grid_kv = std::min(num_kv_blocks, std::max(1, (6 * nsm) / total_b));
+                grid = dim3(grid_kv, num_batch_blocks, n_stream);
                 LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_F16,     8)
                 LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_Q4_0,    8)
                 LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_Q4_1,    8)
