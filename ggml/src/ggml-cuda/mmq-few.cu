@@ -720,7 +720,6 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq2_xxs(const char * cons
     const int l_lo  = t / 2;
     const int l_hi  = 2 + t / 2;
     const int h     = t & 1;
-    const int smask = h ? 0x80402010 : 0x08040201;
 
     float d[2];
 #pragma unroll
@@ -741,12 +740,12 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq2_xxs(const char * cons
             const uint32_t aux32 = get_int_b2(bx->qs, 2*s + 1);
             const uint32_t grid_lo  = s_lut[2*aux8[l_lo] + h];
             const uint32_t grid_hi  = s_lut[2*aux8[l_hi] + h];
-            const uint32_t signs_lo = unpack_ksigns(aux32 >> (7*l_lo));
-            const uint32_t signs_hi = unpack_ksigns(aux32 >> (7*l_hi));
-            const int mask_lo = __vcmpne4(signs_lo & smask, 0);
-            const int mask_hi = __vcmpne4(signs_hi & smask, 0);
-            lo[r] = __vsub4(grid_lo ^ mask_lo, mask_lo);
-            hi[r] = __vsub4(grid_hi ^ mask_hi, mask_hi);
+            const uint32_t s_lo     = iq_unpack_ksigns_byte(aux32 >> (7*l_lo));
+            const uint32_t s_hi     = iq_unpack_ksigns_byte(aux32 >> (7*l_hi));
+            const uint32_t mask_lo  = iq_expand_signs4((s_lo >> (4*h)) & 0x0Fu);
+            const uint32_t mask_hi  = iq_expand_signs4((s_hi >> (4*h)) & 0x0Fu);
+            lo[r] = iq_apply_signs4(grid_lo, mask_lo);
+            hi[r] = iq_apply_signs4(grid_hi, mask_hi);
             ls[r] = (aux32 >> 27) | 1;
         }
         mmq_few_mma_add<GGML_TYPE_IQ2_XXS>(lo, hi, ls, yf, s, sum_d);
@@ -760,7 +759,6 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq2_xs(const char * const
     const int l_lo  = t / 2;
     const int l_hi  = 2 + t / 2;
     const int h     = t & 1;
-    const int smask = h ? 0x80402010 : 0x08040201;
 
     float d[2];
 #pragma unroll
@@ -777,14 +775,14 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq2_xs(const char * const
             const block_iq2_xs * bx = (const block_iq2_xs *) x[r];
             const uint16_t q2_lo = bx->qs[4*s + l_lo];
             const uint16_t q2_hi = bx->qs[4*s + l_hi];
-            const uint32_t grid_lo  = s_lut[2*(q2_lo & 0x1FF) + h];
-            const uint32_t grid_hi  = s_lut[2*(q2_hi & 0x1FF) + h];
-            const uint32_t signs_lo = unpack_ksigns(q2_lo >> 9);
-            const uint32_t signs_hi = unpack_ksigns(q2_hi >> 9);
-            const int mask_lo = __vcmpne4(signs_lo & smask, 0);
-            const int mask_hi = __vcmpne4(signs_hi & smask, 0);
-            lo[r] = __vsub4(grid_lo ^ mask_lo, mask_lo);
-            hi[r] = __vsub4(grid_hi ^ mask_hi, mask_hi);
+            const uint32_t grid_lo = s_lut[2*(q2_lo & 0x1FF) + h];
+            const uint32_t grid_hi = s_lut[2*(q2_hi & 0x1FF) + h];
+            const uint32_t s_lo    = iq_unpack_ksigns_byte(q2_lo >> 9);
+            const uint32_t s_hi    = iq_unpack_ksigns_byte(q2_hi >> 9);
+            const uint32_t mask_lo = iq_expand_signs4((s_lo >> (4*h)) & 0x0Fu);
+            const uint32_t mask_hi = iq_expand_signs4((s_hi >> (4*h)) & 0x0Fu);
+            lo[r] = iq_apply_signs4(grid_lo, mask_lo);
+            hi[r] = iq_apply_signs4(grid_hi, mask_hi);
             const int ls = bx->scales[s];
             sc_lo[r] = 2*(ls & 0x0F) + 1;
             sc_hi[r] = 2*(ls >> 4)   + 1;
@@ -819,12 +817,12 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq2_s(const char * const 
             const int idx_hi = bx->qs[4*s + l_hi] | ((qh << (8 - 2*l_hi)) & 0x300);
             const uint32_t grid_lo = s_lut[2*idx_lo + h];
             const uint32_t grid_hi = s_lut[2*idx_hi + h];
-            const int sign_lo = (bx->qs[32 + 4*s + l_lo] >> (4*h)) & 0x0F;
-            const int sign_hi = (bx->qs[32 + 4*s + l_hi] >> (4*h)) & 0x0F;
-            const int mask_lo = __vcmpne4(((sign_lo & 0x03) << 7) | ((sign_lo & 0x0C) << 21), 0x00000000);
-            const int mask_hi = __vcmpne4(((sign_hi & 0x03) << 7) | ((sign_hi & 0x0C) << 21), 0x00000000);
-            lo[r] = __vsub4(grid_lo ^ mask_lo, mask_lo);
-            hi[r] = __vsub4(grid_hi ^ mask_hi, mask_hi);
+            const uint32_t sign_lo = (bx->qs[32 + 4*s + l_lo] >> (4*h)) & 0x0Fu;
+            const uint32_t sign_hi = (bx->qs[32 + 4*s + l_hi] >> (4*h)) & 0x0Fu;
+            const uint32_t mask_lo = iq_expand_signs4(sign_lo);
+            const uint32_t mask_hi = iq_expand_signs4(sign_hi);
+            lo[r] = iq_apply_signs4(grid_lo, mask_lo);
+            hi[r] = iq_apply_signs4(grid_hi, mask_hi);
             const int ls = bx->scales[s];
             sc_lo[r] = 2*(ls & 0x0F) + 1;
             sc_hi[r] = 2*(ls >> 4)   + 1;
@@ -840,7 +838,6 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq3_xxs(const char * cons
     const int l_lo  = t / 2;
     const int l_hi  = 2 + t / 2;
     const int h     = t & 1;
-    const int smask = h ? 0x80402010 : 0x08040201;
 
     float d[2];
 #pragma unroll
@@ -855,15 +852,15 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq3_xxs(const char * cons
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
             const block_iq3_xxs * bx = (const block_iq3_xxs *) x[r];
-            const uint32_t aux32 = get_int_b2(bx->qs, QK_K/16 + s);
-            const int grid_lo = s_lut[bx->qs[8*s + t]];
-            const int grid_hi = s_lut[bx->qs[8*s + 4 + t]];
-            const uint32_t signs_lo = unpack_ksigns(aux32 >> (7*l_lo));
-            const uint32_t signs_hi = unpack_ksigns(aux32 >> (7*l_hi));
-            const int mask_lo = __vcmpne4(signs_lo & smask, 0);
-            const int mask_hi = __vcmpne4(signs_hi & smask, 0);
-            lo[r] = __vsub4(grid_lo ^ mask_lo, mask_lo);
-            hi[r] = __vsub4(grid_hi ^ mask_hi, mask_hi);
+            const uint32_t aux32   = get_int_b2(bx->qs, QK_K/16 + s);
+            const uint32_t grid_lo = s_lut[bx->qs[8*s + t]];
+            const uint32_t grid_hi = s_lut[bx->qs[8*s + 4 + t]];
+            const uint32_t s_lo    = iq_unpack_ksigns_byte(aux32 >> (7*l_lo));
+            const uint32_t s_hi    = iq_unpack_ksigns_byte(aux32 >> (7*l_hi));
+            const uint32_t mask_lo = iq_expand_signs4((s_lo >> (4*h)) & 0x0Fu);
+            const uint32_t mask_hi = iq_expand_signs4((s_hi >> (4*h)) & 0x0Fu);
+            lo[r] = iq_apply_signs4(grid_lo, mask_lo);
+            hi[r] = iq_apply_signs4(grid_hi, mask_hi);
             ls[r] = 2*(aux32 >> 28) + 1;
         }
         mmq_few_mma_add<GGML_TYPE_IQ3_XXS>(lo, hi, ls, yf, s, sum_d);
@@ -894,14 +891,14 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq3_s(const char * const 
             // the values [4k, 4k + 4) of a sub-block come from grid entry k, with the signs in bits 4*(k%2) of byte k/2
             const int k_lo = t;
             const int k_hi = 4 + t;
-            const int grid_lo = s_lut[bx->qs[8*s + k_lo] | (((qh >> k_lo) & 1) << 8)];
-            const int grid_hi = s_lut[bx->qs[8*s + k_hi] | (((qh >> k_hi) & 1) << 8)];
-            const int sign_lo = (bx->signs[4*s + k_lo/2] >> (4*(k_lo % 2))) & 0x0F;
-            const int sign_hi = (bx->signs[4*s + k_hi/2] >> (4*(k_hi % 2))) & 0x0F;
-            const int mask_lo = __vcmpne4(((sign_lo & 0x03) << 7) | ((sign_lo & 0x0C) << 21), 0x00000000);
-            const int mask_hi = __vcmpne4(((sign_hi & 0x03) << 7) | ((sign_hi & 0x0C) << 21), 0x00000000);
-            lo[r] = __vsub4(grid_lo ^ mask_lo, mask_lo);
-            hi[r] = __vsub4(grid_hi ^ mask_hi, mask_hi);
+            const uint32_t grid_lo = s_lut[bx->qs[8*s + k_lo] | (((qh >> k_lo) & 1) << 8)];
+            const uint32_t grid_hi = s_lut[bx->qs[8*s + k_hi] | (((qh >> k_hi) & 1) << 8)];
+            const uint32_t sign_lo = (bx->signs[4*s + k_lo/2] >> (4*(k_lo % 2))) & 0x0Fu;
+            const uint32_t sign_hi = (bx->signs[4*s + k_hi/2] >> (4*(k_hi % 2))) & 0x0Fu;
+            const uint32_t mask_lo = iq_expand_signs4(sign_lo);
+            const uint32_t mask_hi = iq_expand_signs4(sign_hi);
+            lo[r] = iq_apply_signs4(grid_lo, mask_lo);
+            hi[r] = iq_apply_signs4(grid_hi, mask_hi);
             ls[r] = 1 + 2*((bx->scales[s/2] >> (4*(s % 2))) & 0x0F);
         }
         mmq_few_mma_add<GGML_TYPE_IQ3_S>(lo, hi, ls, yf, s, sum_d);
