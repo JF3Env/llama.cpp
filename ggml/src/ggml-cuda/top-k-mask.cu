@@ -273,27 +273,38 @@ static __global__ void top_k_rows_kernel_cub_sort(
     }
     const bool fast_bits = __syncthreads_and(all_in_range) && n_pick > 0 && n_pick < INT_MAX;
 
-    int32_t keys[ITEMS_PER_THREAD];
+    bool local_sorted = true;
 #pragma unroll
     for (int i = 0; i < ITEMS_PER_THREAD; ++i) {
-        const int idx = threadIdx.x * ITEMS_PER_THREAD + i;
-        keys[i] = (fast_bits && idx >= n_top) ? (int32_t) n_pick : smem.picks[idx];
+        const int idx = threadIdx.x + i * BLOCK_SIZE;
+        if (idx + 1 < n_top && smem.picks[idx] > smem.picks[idx + 1]) {
+            local_sorted = false;
+        }
     }
-    __syncthreads();
 
-    if (fast_bits) {
-        const int end_bit = 32 - __clz((unsigned int) n_pick);
-        BlockSort(smem.sort_storage).Sort(keys, 0, end_bit);
-    } else {
-        BlockSort(smem.sort_storage).Sort(keys);
-    }
-    __syncthreads();
+    if (!__syncthreads_and(local_sorted)) {
+        int32_t keys[ITEMS_PER_THREAD];
+#pragma unroll
+        for (int i = 0; i < ITEMS_PER_THREAD; ++i) {
+            const int idx = threadIdx.x * ITEMS_PER_THREAD + i;
+            keys[i] = (fast_bits && idx >= n_top) ? (int32_t) n_pick : smem.picks[idx];
+        }
+        __syncthreads();
+
+        if (fast_bits) {
+            const int end_bit = 32 - __clz((unsigned int) n_pick);
+            BlockSort(smem.sort_storage).Sort(keys, 0, end_bit);
+        } else {
+            BlockSort(smem.sort_storage).Sort(keys);
+        }
+        __syncthreads();
 
 #pragma unroll
-    for (int i = 0; i < ITEMS_PER_THREAD; ++i) {
-        smem.picks[threadIdx.x * ITEMS_PER_THREAD + i] = keys[i];
+        for (int i = 0; i < ITEMS_PER_THREAD; ++i) {
+            smem.picks[threadIdx.x * ITEMS_PER_THREAD + i] = keys[i];
+        }
+        __syncthreads();
     }
-    __syncthreads();
 
     const int64_t n_top_blk = n_top * n_blk;
     const int64_t n_end_ext = n_top_blk + n_extra;
