@@ -755,26 +755,42 @@ static constexpr __host__ __device__ int mmvq_iq_smem_lut_words() {
 }
 
 template <ggml_type type>
+static __device__ __forceinline__ const uint32_t * mmvq_iq_global_lut() {
+    if constexpr (type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M) {
+        return iq1s_grid_gpu;
+    } else if constexpr (type == GGML_TYPE_IQ2_XXS) {
+        return (const uint32_t *) iq2xxs_grid;
+    } else if constexpr (type == GGML_TYPE_IQ2_XS) {
+        return (const uint32_t *) iq2xs_grid;
+    } else if constexpr (type == GGML_TYPE_IQ2_S) {
+        return (const uint32_t *) iq2s_grid;
+    } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
+        return iq3xxs_grid;
+    } else if constexpr (type == GGML_TYPE_IQ3_S) {
+        return iq3s_grid;
+    } else {
+        return nullptr;
+    }
+}
+
+template <ggml_type type>
 static __device__ __forceinline__ void mmvq_load_iq_smem_lut(uint32_t * __restrict__ s_lut, int tid, int nthreads) {
     constexpr int smem_lut_words = mmvq_iq_smem_lut_words<type>();
     if constexpr (smem_lut_words > 0) {
-        const uint32_t * src_lut = nullptr;
-        if constexpr (type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M) {
-            src_lut = iq1s_grid_gpu;
-        } else if constexpr (type == GGML_TYPE_IQ2_XXS) {
-            src_lut = (const uint32_t *) iq2xxs_grid;
-        } else if constexpr (type == GGML_TYPE_IQ2_XS) {
-            src_lut = (const uint32_t *) iq2xs_grid;
-        } else if constexpr (type == GGML_TYPE_IQ2_S) {
-            src_lut = (const uint32_t *) iq2s_grid;
-        } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
-            src_lut = iq3xxs_grid;
-        } else if constexpr (type == GGML_TYPE_IQ3_S) {
-            src_lut = iq3s_grid;
-        }
+        const uint32_t * src_lut = mmvq_iq_global_lut<type>();
+        if ((((uintptr_t) src_lut) & 15) == 0 && (smem_lut_words % 4) == 0) {
+            const uint4 * src4 = (const uint4 *) src_lut;
+            uint4       * dst4 = (uint4 *) s_lut;
+            constexpr int smem_lut_vec4 = smem_lut_words / 4;
 #pragma unroll 4
-        for (int i = tid; i < smem_lut_words; i += nthreads) {
-            s_lut[i] = src_lut[i];
+            for (int i = tid; i < smem_lut_vec4; i += nthreads) {
+                dst4[i] = src4[i];
+            }
+        } else {
+#pragma unroll 4
+            for (int i = tid; i < smem_lut_words; i += nthreads) {
+                s_lut[i] = src_lut[i];
+            }
         }
         __syncthreads();
     }
@@ -1215,7 +1231,7 @@ static __global__ void mul_mat_vec_q(
                                       type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
                                       type == GGML_TYPE_Q6_K))) {
         constexpr int smem_lut_words = smem_lut ? mmvq_iq_smem_lut_words<type>() : 0;
-        [[maybe_unused]] __shared__ alignas(8) uint32_t s_lut[smem_lut_words > 0 ? smem_lut_words : 1];
+        [[maybe_unused]] __shared__ alignas(16) uint32_t s_lut[smem_lut_words > 0 ? smem_lut_words : 1];
         if constexpr (smem_lut_words > 0) {
             mmvq_load_iq_smem_lut<type>(s_lut, tid, nwarps * warp_size);
         }
@@ -1514,8 +1530,8 @@ static __global__ void mul_mat_vec_q(
 // Block: (warp_size, ncols_dst) - each warp handles one token independently.
 // Half-warp-per-row fires when blocks_per_row_x * (qi/vdr) <= 16 (2 rows in parallel per warp),
 // and smem_lut stages IQ1/IQ2/IQ3 grids once per CTA for K >= 2048 with hoisted Q8_1 loads.
-template <ggml_type type, int c_rows_per_block, bool has_fusion = false, bool smem_lut = false, bool half_warp = false>
-__launch_bounds__(get_mmvq_mmid_max_batch_for_device<type>()*ggml_cuda_get_physical_warp_size(), 1)
+template <ggml_type type, int c_rows_per_block, bool has_fusion = false, bool smem_lut = false, bool half_warp = false, int min_blocks_per_sm = 1>
+__launch_bounds__(get_mmvq_mmid_max_batch_for_device<type>()*ggml_cuda_get_physical_warp_size(), min_blocks_per_sm)
 static __global__ void mul_mat_vec_q_moe(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
         float * dst_ptr,
@@ -1536,7 +1552,7 @@ static __global__ void mul_mat_vec_q_moe(
 
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
 
-    [[maybe_unused]] __shared__ alignas(8) uint32_t s_lut[smem_lut_words > 0 ? smem_lut_words : 1];
+    [[maybe_unused]] __shared__ alignas(16) uint32_t s_lut[smem_lut_words > 0 ? smem_lut_words : 1];
     if constexpr (smem_lut_words > 0) {
         const int tid = threadIdx.y * warp_size + threadIdx.x;
         mmvq_load_iq_smem_lut<type>(s_lut, tid, blockDim.y * warp_size);
@@ -1599,77 +1615,113 @@ static __global__ void mul_mat_vec_q_moe(
 
     // Short-K half-warp-per-row fast path (16 lanes/row -> 2 rows computed in parallel per warp)
     constexpr int k_threads = qi / vdr;
-    if constexpr (half_warp && !smem_lut && c_rows_per_block == 2 && warp_size == 32 && k_threads <= 16) {
+    if constexpr (half_warp && (c_rows_per_block % 2 == 0) && warp_size == 32 && k_threads <= 16) {
+        constexpr int pairs = c_rows_per_block / 2;
         const int sub_warp = threadIdx.x >> 4;
         const int sub_lane = threadIdx.x & 15;
-        const int row = row0 + sub_warp;
         const int kbx = sub_lane / k_threads;
         const int kqs = vdr * (sub_lane % k_threads);
 
-        float acc = 0.0f;
-        float acc_gate = 0.0f;
-        if (uint32_t(row) < nrows_x && kbx < blocks_per_row_x) {
+        float acc[pairs] = {0.0f};
+        float acc_gate[pairs] = {0.0f};
+        if (kbx < blocks_per_row_x) {
             const int kby = kbx * (qk/QK8_1);
-            const int kbx_row = channel_x*stride_channel_x + row*stride_row_x;
-            acc = vec_dot_q_cuda(vx, &y[kby], kbx_row + kbx, kqs);
-            if constexpr (has_fusion) {
-                if (use_gate) {
-                    acc_gate = vec_dot_q_cuda(vgate, &y[kby], kbx_row + kbx, kqs);
+            if constexpr (mmvq_iq_smem_lut_words<type>() > 0) {
+                const uint32_t * lut_ptr = smem_lut_words > 0 ? s_lut : mmvq_iq_global_lut<type>();
+                int u[8];
+                float2 ds;
+                int sumy_iq1m[4];
+                mmvq_load_q8_1_for_iq<type>(y, kby, kqs, u, ds, sumy_iq1m);
+#pragma unroll
+                for (int p = 0; p < pairs; ++p) {
+                    const int row = row0 + p * 2 + sub_warp;
+                    if (uint32_t(row) < nrows_x) {
+                        const int kbx_row = channel_x*stride_channel_x + row*stride_row_x;
+                        acc[p] = mmvq_vec_dot_iq_smem_u<type>(vx, u, ds, sumy_iq1m, kbx_row + kbx, kqs, lut_ptr);
+                        if constexpr (has_fusion) {
+                            if (use_gate) {
+                                acc_gate[p] = mmvq_vec_dot_iq_smem_u<type>(vgate, u, ds, sumy_iq1m, kbx_row + kbx, kqs, lut_ptr);
+                            }
+                        }
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int p = 0; p < pairs; ++p) {
+                    const int row = row0 + p * 2 + sub_warp;
+                    if (uint32_t(row) < nrows_x) {
+                        const int kbx_row = channel_x*stride_channel_x + row*stride_row_x;
+                        acc[p] = vec_dot_q_cuda(vx, &y[kby], kbx_row + kbx, kqs);
+                        if constexpr (has_fusion) {
+                            if (use_gate) {
+                                acc_gate[p] = vec_dot_q_cuda(vgate, &y[kby], kbx_row + kbx, kqs);
+                            }
+                        }
+                    }
                 }
             }
         }
 
         ggml_cuda_pdl_lc();
 
-        acc = warp_reduce_sum<16, true>(acc);
-        if constexpr (has_fusion) {
-            if (use_gate) {
-                acc_gate = warp_reduce_sum<16, true>(acc_gate);
+#pragma unroll
+        for (int p = 0; p < pairs; ++p) {
+            acc[p] = warp_reduce_sum<16, true>(acc[p]);
+            if constexpr (has_fusion) {
+                if (use_gate) {
+                    acc_gate[p] = warp_reduce_sum<16, true>(acc_gate[p]);
+                }
             }
         }
 
-        if (sub_lane == 0 && uint32_t(row) < nrows_x) {
-            float result = acc;
-            if constexpr (has_fusion) {
-                const uint32_t bias_idx = channel_x*stride_channel_dst + row;
-                if constexpr (type == GGML_TYPE_NVFP4) {
-                    if (x_scale) {
-                        result *= x_scale[channel_x];
-                    }
-                }
-                if (x_bias) {
-                    result += x_bias[bias_idx];
-                }
-                if (use_gate) {
-                    float gate_value = acc_gate;
-                    if constexpr (type == GGML_TYPE_NVFP4) {
-                        if (gate_scale) {
-                            gate_value *= gate_scale[channel_x];
+        if (sub_lane == 0) {
+#pragma unroll
+            for (int p = 0; p < pairs; ++p) {
+                const int row = row0 + p * 2 + sub_warp;
+                if (uint32_t(row) < nrows_x) {
+                    float result = acc[p];
+                    if constexpr (has_fusion) {
+                        const uint32_t bias_idx = channel_x*stride_channel_dst + row;
+                        if constexpr (type == GGML_TYPE_NVFP4) {
+                            if (x_scale) {
+                                result *= x_scale[channel_x];
+                            }
+                        }
+                        if (x_bias) {
+                            result += x_bias[bias_idx];
+                        }
+                        if (use_gate) {
+                            float gate_value = acc_gate[p];
+                            if constexpr (type == GGML_TYPE_NVFP4) {
+                                if (gate_scale) {
+                                    gate_value *= gate_scale[channel_x];
+                                }
+                            }
+                            if (gate_bias) {
+                                gate_value += gate_bias[bias_idx];
+                            }
+                            switch (active_glu) {
+                                case GGML_GLU_OP_SWIGLU:
+                                    result *= ggml_cuda_op_silu_single(gate_value);
+                                    break;
+                                case GGML_GLU_OP_GEGLU:
+                                    result *= ggml_cuda_op_gelu_single(gate_value);
+                                    break;
+                                case GGML_GLU_OP_SWIGLU_OAI:
+                                    result = ggml_cuda_op_swiglu_oai_single(gate_value, result);
+                                    break;
+                                case GGML_GLU_OP_SWIGLU_CLAMP:
+                                    result = ggml_cuda_op_swiglu_clamp_single(gate_value, result, glu_limit);
+                                    break;
+                                default:
+                                    result = result * gate_value;
+                                    break;
+                            }
                         }
                     }
-                    if (gate_bias) {
-                        gate_value += gate_bias[bias_idx];
-                    }
-                    switch (active_glu) {
-                        case GGML_GLU_OP_SWIGLU:
-                            result *= ggml_cuda_op_silu_single(gate_value);
-                            break;
-                        case GGML_GLU_OP_GEGLU:
-                            result *= ggml_cuda_op_gelu_single(gate_value);
-                            break;
-                        case GGML_GLU_OP_SWIGLU_OAI:
-                            result = ggml_cuda_op_swiglu_oai_single(gate_value, result);
-                            break;
-                        case GGML_GLU_OP_SWIGLU_CLAMP:
-                            result = ggml_cuda_op_swiglu_clamp_single(gate_value, result, glu_limit);
-                            break;
-                        default:
-                            result = result * gate_value;
-                            break;
-                    }
+                    dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row] = result;
                 }
             }
-            dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row] = result;
         }
         if constexpr (!has_fusion) {
             GGML_UNUSED_VARS(use_gate, vgate, x_bias, gate_bias, active_glu, glu_limit, x_scale, gate_scale);
@@ -1690,17 +1742,18 @@ static __global__ void mul_mat_vec_q_moe(
         const int kby = kbx * (qk/QK8_1);
         const int kqs = vdr * (threadIdx.x % (qi/vdr));
 
-        if constexpr (smem_lut_words > 0) {
+        if constexpr (mmvq_iq_smem_lut_words<type>() > 0) {
+            const uint32_t * lut_ptr = smem_lut_words > 0 ? s_lut : mmvq_iq_global_lut<type>();
             int u[8];
             float2 ds;
             int sumy_iq1m[4];
             mmvq_load_q8_1_for_iq<type>(y, kby, kqs, u, ds, sumy_iq1m);
 #pragma unroll
             for (int i = 0; i < c_rows_per_block; ++i) {
-                tmp[i] += mmvq_vec_dot_iq_smem_u<type>(vx, u, ds, sumy_iq1m, kbx_offset + i*stride_row_x + kbx, kqs, s_lut);
+                tmp[i] += mmvq_vec_dot_iq_smem_u<type>(vx, u, ds, sumy_iq1m, kbx_offset + i*stride_row_x + kbx, kqs, lut_ptr);
                 if constexpr (has_fusion) {
                     if (use_gate) {
-                        tmp_gate[i] += mmvq_vec_dot_iq_smem_u<type>(vgate, u, ds, sumy_iq1m, kbx_offset + i*stride_row_x + kbx, kqs, s_lut);
+                        tmp_gate[i] += mmvq_vec_dot_iq_smem_u<type>(vgate, u, ds, sumy_iq1m, kbx_offset + i*stride_row_x + kbx, kqs, lut_ptr);
                     }
                 }
             }
@@ -1730,9 +1783,19 @@ static __global__ void mul_mat_vec_q_moe(
         }
     }
 
-    // Write results
+    // Write results (compile-time index selection avoids register-array local spills for c_rows_per_block > 2)
     if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
-        float result = tmp[threadIdx.x];
+        float result = 0.0f;
+        float gate_value = 0.0f;
+#pragma unroll
+        for (int i = 0; i < c_rows_per_block; ++i) {
+            if (threadIdx.x == i) {
+                result = tmp[i];
+                if constexpr (has_fusion) {
+                    gate_value = tmp_gate[i];
+                }
+            }
+        }
         if constexpr (has_fusion) {
             const uint32_t bias_idx = channel_x*stride_channel_dst + row0 + threadIdx.x;
 
@@ -1745,7 +1808,6 @@ static __global__ void mul_mat_vec_q_moe(
                 result += x_bias[bias_idx];
             }
             if (use_gate) {
-                float gate_value = tmp_gate[threadIdx.x];
                 if constexpr (type == GGML_TYPE_NVFP4) {
                     if (gate_scale) {
                         gate_value *= gate_scale[channel_x];
@@ -1837,11 +1899,7 @@ static void mul_mat_vec_q_moe_launch(
         const uint32_t ncols_dst, const uint32_t ids_stride,
         const int warp_size, const int nchannels_dst, const int cc, cudaStream_t stream) {
 
-    constexpr int rows_per_block = 2; // 2 gives best perf based on tuning
-    const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
-    const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
     const dim3 block_dims(warp_size, ncols_dst);
-    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
@@ -1853,61 +1911,54 @@ static void mul_mat_vec_q_moe_launch(
     constexpr bool can_half_warp = k_threads <= 16;
     const int blocks_per_row_x = ncols_x / qk;
 
+    constexpr int smem_lut_words = mmvq_iq_smem_lut_words<type>();
+    constexpr bool has_iq_lut = smem_lut_words > 0 && smem_lut_words <= 2048;
+
+    auto launch_moe = [&]<int RPB, bool LUT, bool HW, int MIN_BLK = 1>() {
+        const dim3 g((nrows_x + RPB - 1) / RPB, nchannels_dst + (fusion.shared_up != nullptr));
+        const ggml_cuda_kernel_launch_params lp(g, block_dims, 0, stream);
+        if (has_fusion) {
+            ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, RPB, true, LUT, HW, MIN_BLK>, lp,
+                vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
+                stride_row_x, stride_col_y, stride_col_dst,
+                stride_channel_x, stride_channel_y, stride_channel_dst,
+                ncols_dst, ids_stride);
+        } else {
+            ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, RPB, false, LUT, HW, MIN_BLK>, lp,
+                vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
+                stride_row_x, stride_col_y, stride_col_dst,
+                stride_channel_x, stride_channel_y, stride_channel_dst,
+                ncols_dst, ids_stride);
+        }
+    };
+
     if constexpr (can_half_warp) {
         if (warp_size == 32 && blocks_per_row_x * k_threads <= 16) {
-            if (has_fusion) {
-                ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, true, false, true>, launch_params,
-                    vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
-                    stride_row_x, stride_col_y, stride_col_dst,
-                    stride_channel_x, stride_channel_y, stride_channel_dst,
-                    ncols_dst, ids_stride);
-            } else {
-                ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, false, false, true>, launch_params,
-                    vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
-                    stride_row_x, stride_col_y, stride_col_dst,
-                    stride_channel_x, stride_channel_y, stride_channel_dst,
-                    ncols_dst, ids_stride);
+            if constexpr (has_iq_lut) {
+                if (cc == GGML_CUDA_CC_ADA_LOVELACE && (nrows_x % 8 == 0) && nrows_x >= 512) {
+                    launch_moe.template operator()<8, false, true, 1>();
+                    return;
+                }
             }
+            launch_moe.template operator()<2, false, true, 1>();
             return;
         }
     }
 
-    constexpr int smem_lut_words = mmvq_iq_smem_lut_words<type>();
-    constexpr bool has_compact_iq_lut = smem_lut_words > 0 && smem_lut_words <= 1024;
-    const bool use_smem_lut = has_compact_iq_lut && cc == GGML_CUDA_CC_ADA_LOVELACE && blocks_per_row_x >= 8;
+    const bool use_smem_lut = has_iq_lut && cc == GGML_CUDA_CC_ADA_LOVELACE && blocks_per_row_x >= 8;
 
-    if constexpr (has_compact_iq_lut) {
+    if constexpr (has_iq_lut) {
         if (use_smem_lut) {
-            if (has_fusion) {
-                ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, true, true, false>, launch_params,
-                    vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
-                    stride_row_x, stride_col_y, stride_col_dst,
-                    stride_channel_x, stride_channel_y, stride_channel_dst,
-                    ncols_dst, ids_stride);
-            } else {
-                ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, false, true, false>, launch_params,
-                    vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
-                    stride_row_x, stride_col_y, stride_col_dst,
-                    stride_channel_x, stride_channel_y, stride_channel_dst,
-                    ncols_dst, ids_stride);
+            if ((nrows_x % 4 == 0) && nrows_x >= 256) {
+                launch_moe.template operator()<4, true, false, 4>();
+                return;
             }
+            launch_moe.template operator()<2, true, false, 1>();
             return;
         }
     }
 
-    if (has_fusion) {
-        ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, true, false, false>, launch_params,
-            vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
-            stride_row_x, stride_col_y, stride_col_dst,
-            stride_channel_x, stride_channel_y, stride_channel_dst,
-            ncols_dst, ids_stride);
-    } else {
-        ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, false, false, false>, launch_params,
-            vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
-            stride_row_x, stride_col_y, stride_col_dst,
-            stride_channel_x, stride_channel_y, stride_channel_dst,
-            ncols_dst, ids_stride);
-    }
+    launch_moe.template operator()<2, false, false, 1>();
 }
 
 template <ggml_type type>
