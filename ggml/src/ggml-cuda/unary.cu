@@ -842,6 +842,168 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
     }
 }
 
+/* fused scale + [slice view] + silu (+ optional bit-exact Q8_1 emission) */
+
+template <bool write_scale_dst, bool write_q8_1>
+static __global__ void scale_silu_fused_kernel(
+        const float * __restrict__ x,
+        float * __restrict__ scale_dst,
+        float * __restrict__ silu_dst,
+        block_q8_1 * __restrict__ q8_1_dst,
+        const float scale,
+        const float bias,
+        const int64_t ne_scale,
+        const int64_t ne_silu,
+        const int64_t ne_silu_padded,
+        const int64_t nrows) {
+    ggml_cuda_pdl_lc();
+    const int64_t i0  = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t row = blockIdx.y;
+    if (row >= nrows) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+    float v = 0.0f;
+    if (i0 < ne_scale) {
+        const float s = scale * x[row * ne_scale + i0] + bias;
+        if constexpr (write_scale_dst) {
+            scale_dst[row * ne_scale + i0] = s;
+        }
+        if (i0 < ne_silu) {
+            v = op_silu(s);
+            silu_dst[row * ne_silu + i0] = v;
+        }
+    }
+    if constexpr (write_q8_1) {
+        if (i0 < ne_silu_padded) {
+            const int64_t ib = row * (ne_silu_padded / QK8_1) + (i0 >> 5);
+            ggml_cuda_store_q8_1_warp32(q8_1_dst, ib, threadIdx.x & 31, v);
+        }
+    }
+}
+
+void ggml_cuda_op_scale_silu_fused(
+        ggml_backend_cuda_context & ctx, ggml_tensor * scale_node, ggml_tensor * silu_node,
+        bool write_scale_dst, void * q8_1_dst) {
+    const ggml_tensor * src = scale_node->src[0];
+    GGML_ASSERT(src->type == GGML_TYPE_F32 && scale_node->type == GGML_TYPE_F32 && silu_node->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(src) && ggml_is_contiguous(scale_node) && ggml_is_contiguous(silu_node));
+
+    float scale = 1.0f;
+    float bias  = 0.0f;
+    memcpy(&scale, (const float *) scale_node->op_params + 0, sizeof(float));
+    memcpy(&bias,  (const float *) scale_node->op_params + 1, sizeof(float));
+
+    const int64_t ne_scale       = scale_node->ne[0];
+    const int64_t ne_silu        = silu_node->ne[0];
+    const int64_t nrows          = ggml_nrows(scale_node);
+    const int64_t ne_silu_padded = GGML_PAD(ne_silu, MATRIX_ROW_PADDING);
+    GGML_ASSERT(ne_silu <= ne_scale && nrows == ggml_nrows(silu_node) && nrows <= 65535);
+    GGML_ASSERT(q8_1_dst == nullptr || ne_silu % QK8_1 == 0);
+
+    const int64_t max_cols = q8_1_dst != nullptr ? std::max(ne_scale, ne_silu_padded) : ne_scale;
+    const dim3 block_dims(CUDA_SILU_BLOCK_SIZE, 1, 1);
+    const dim3 grid_dims((unsigned int) ((max_cols + CUDA_SILU_BLOCK_SIZE - 1) / CUDA_SILU_BLOCK_SIZE), (unsigned int) nrows, 1);
+    const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
+
+    const float * x_d    = (const float *) src->data;
+    float * scale_d      = (float *) scale_node->data;
+    float * silu_d       = (float *) silu_node->data;
+    block_q8_1 * q8_1_d  = (block_q8_1 *) q8_1_dst;
+
+    if (write_scale_dst) {
+        if (q8_1_dst != nullptr) {
+            ggml_cuda_kernel_launch(scale_silu_fused_kernel<true, true>, launch_params,
+                x_d, scale_d, silu_d, q8_1_d, scale, bias, ne_scale, ne_silu, ne_silu_padded, nrows);
+        } else {
+            ggml_cuda_kernel_launch(scale_silu_fused_kernel<true, false>, launch_params,
+                x_d, scale_d, silu_d, q8_1_d, scale, bias, ne_scale, ne_silu, ne_silu_padded, nrows);
+        }
+    } else {
+        if (q8_1_dst != nullptr) {
+            ggml_cuda_kernel_launch(scale_silu_fused_kernel<false, true>, launch_params,
+                x_d, scale_d, silu_d, q8_1_d, scale, bias, ne_scale, ne_silu, ne_silu_padded, nrows);
+        } else {
+            ggml_cuda_kernel_launch(scale_silu_fused_kernel<false, false>, launch_params,
+                x_d, scale_d, silu_d, q8_1_d, scale, bias, ne_scale, ne_silu, ne_silu_padded, nrows);
+        }
+    }
+}
+
+/* fused sigmoid(scalar_gate) * shexp + moe_out (MoE shared-expert gated add) */
+
+static __global__ void sigmoid_bcast_mul_add_f32_vec4(
+        const float * __restrict__ gate_in,
+        const float4 * __restrict__ shexp4,
+        const float4 * __restrict__ moe4,
+        float4 * __restrict__ dst4,
+        const int64_t ne04,
+        const int64_t nrows) {
+    ggml_cuda_pdl_lc();
+    const int64_t i4  = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t row = blockIdx.y;
+    if (i4 >= ne04 || row >= nrows) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+    const float g   = op_sigmoid(gate_in[row]);
+    const int64_t o = row * ne04 + i4;
+    const float4 s  = shexp4[o];
+    const float4 m  = moe4[o];
+    dst4[o] = make_float4(m.x + s.x * g, m.y + s.y * g, m.z + s.z * g, m.w + s.w * g);
+}
+
+static __global__ void sigmoid_bcast_mul_add_f32(
+        const float * __restrict__ gate_in,
+        const float * __restrict__ shexp,
+        const float * __restrict__ moe,
+        float * __restrict__ dst,
+        const int64_t ne0,
+        const int64_t nrows) {
+    ggml_cuda_pdl_lc();
+    const int64_t i0  = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t row = blockIdx.y;
+    if (i0 >= ne0 || row >= nrows) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+    const float g   = op_sigmoid(gate_in[row]);
+    const int64_t o = row * ne0 + i0;
+    dst[o] = moe[o] + shexp[o] * g;
+}
+
+void ggml_cuda_op_sigmoid_bcast_mul_add(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * gate_in,
+        const ggml_tensor * shexp, const ggml_tensor * moe_out, ggml_tensor * dst) {
+    GGML_ASSERT(gate_in->type == GGML_TYPE_F32 && shexp->type == GGML_TYPE_F32 &&
+                moe_out->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(gate_in) && ggml_is_contiguous(shexp) &&
+                ggml_is_contiguous(moe_out) && ggml_is_contiguous(dst));
+    const int64_t ne0   = dst->ne[0];
+    const int64_t nrows = ggml_nrows(dst);
+    GGML_ASSERT(gate_in->ne[0] == 1 && ggml_nrows(gate_in) == nrows && nrows <= 65535);
+
+    const bool can_vec4 = (ne0 % 4 == 0) &&
+        (((uintptr_t) shexp->data   & 15) == 0) &&
+        (((uintptr_t) moe_out->data & 15) == 0) &&
+        (((uintptr_t) dst->data     & 15) == 0);
+    const dim3 block_dims(CUDA_SIGMOID_BLOCK_SIZE, 1, 1);
+    if (can_vec4) {
+        const int64_t ne04 = ne0 / 4;
+        const dim3 grid_dims((unsigned int) ((ne04 + CUDA_SIGMOID_BLOCK_SIZE - 1) / CUDA_SIGMOID_BLOCK_SIZE), (unsigned int) nrows, 1);
+        const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
+        ggml_cuda_kernel_launch(sigmoid_bcast_mul_add_f32_vec4, launch_params,
+            (const float *) gate_in->data, (const float4 *) shexp->data,
+            (const float4 *) moe_out->data, (float4 *) dst->data, ne04, nrows);
+    } else {
+        const dim3 grid_dims((unsigned int) ((ne0 + CUDA_SIGMOID_BLOCK_SIZE - 1) / CUDA_SIGMOID_BLOCK_SIZE), (unsigned int) nrows, 1);
+        const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
+        ggml_cuda_kernel_launch(sigmoid_bcast_mul_add_f32, launch_params,
+            (const float *) gate_in->data, (const float *) shexp->data,
+            (const float *) moe_out->data, (float *) dst->data, ne0, nrows);
+    }
+}
+
 /* fused relu + sqr */
 
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node) {
