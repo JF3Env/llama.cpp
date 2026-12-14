@@ -60,16 +60,28 @@ static constexpr __host__ __device__ mmq_q8_1_ds_layout mmq_few_ds_layout(const 
 }
 
 // Units of 256 values per ring stage: 1 for fused gate/up (loads 1 unit of up + 1 unit of gate per stage),
-// Q6_K, 3 column groups (fewer free registers) and 32-row tiles (2 blocks per SM), else 2.
+// Q6_K, Q8_0 (halves smem 69.6->34.8 KB for 2 CTAs/SM on Ada), Q4_K ncg=1 (drops 244->167 regs & enables
+// cp.async pipelining at K=2048), Q3_K ncg=2 (eliminates 40B local spill), MUL_MAT_ID (enables cp.async
+// overlap on short-K MoE), F8_E4M3, 3 column groups (fewer free registers) and 32-row tiles (2 blocks per SM), else 2.
 // fp4: NVFP4 with 4-bit src1, which has enough free registers for 2 units with 3 column groups.
-// F8_E4M3: 1 unit, else a block needs 72 KB of shared memory and only one fits into an SM.
-static constexpr __host__ __device__ int mmq_few_nunits_stage(const ggml_type type, const int ncg, const int nmt, const bool fp4, const bool has_fusion = false) {
-    return has_fusion || type == GGML_TYPE_Q6_K || type == GGML_TYPE_F8_E4M3 || (ncg > 2 && !fp4) || nmt > 1 ? 1 : 2;
+static constexpr __host__ __device__ int mmq_few_nunits_stage(
+        const ggml_type type, const int ncg, const int nmt, const bool fp4, const bool has_fusion = false, const bool has_ids = false) {
+    return has_fusion || has_ids || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_F8_E4M3 ||
+           (type == GGML_TYPE_Q4_K && ncg == 1) || (type == GGML_TYPE_Q3_K && ncg == 2) ||
+           (ncg > 2 && !fp4) || nmt > 1 ? 1 : 2;
 }
 
-// A third ring stage only makes unfused Q6_K faster; fused gate/up always uses 2 stages to bound shared memory.
-static constexpr __host__ __device__ int mmq_few_nstages(const ggml_type type, const bool has_fusion = false) {
-    return !has_fusion && type == GGML_TYPE_Q6_K ? 3 : 2;
+// A third ring stage keeps 2 full stages in flight for unfused Q6_K and Q4_K (ncg=1, nmt=1, 27.6 KB -> 3 CTAs/SM);
+// fused gate/up, MUL_MAT_ID (K=512 = 2 units), tall tiles, and Q8_0 stay at 2 stages to preserve occupancy.
+static constexpr __host__ __device__ int mmq_few_nstages(
+        const ggml_type type, const int ncg = 1, const int nmt = 1, const bool has_fusion = false, const bool has_ids = false) {
+    if (has_fusion || has_ids || nmt > 1) {
+        return 2;
+    }
+    if (type == GGML_TYPE_Q6_K || (type == GGML_TYPE_Q4_K && ncg == 1)) {
+        return 3;
+    }
+    return 2;
 }
 
 // The src0 data of a ring stage does not fill whole 16 byte chunks, it is copied from the preceding 16 byte boundary.
@@ -106,9 +118,11 @@ static constexpr __host__ __device__ int mmq_few_iq_lut_words(const ggml_type ty
     }
 }
 
-static constexpr __host__ __device__ int mmq_few_nbytes_shared(const ggml_type type, const int ncg, const int nmt, const bool fp4, const bool has_fusion = false) {
+static constexpr __host__ __device__ int mmq_few_nbytes_shared(
+        const ggml_type type, const int ncg, const int nmt, const bool fp4, const bool has_fusion = false, const bool has_ids = false) {
     const int nmatrices  = has_fusion ? 2 : 1;
-    const int ring_bytes = MMQ_FEW_NWARPS*mmq_few_nstages(type, has_fusion)*nmatrices*nmt*MMQ_FEW_NROWS*mmq_few_sram_stride(type, mmq_few_nunits_stage(type, ncg, nmt, fp4, has_fusion));
+    const int ring_bytes = MMQ_FEW_NWARPS*mmq_few_nstages(type, ncg, nmt, has_fusion, has_ids)*nmatrices*nmt*MMQ_FEW_NROWS*
+                           mmq_few_sram_stride(type, mmq_few_nunits_stage(type, ncg, nmt, fp4, has_fusion, has_ids));
     return ring_bytes + mmq_few_iq_lut_words(type)*int(sizeof(uint32_t));
 }
 
@@ -310,7 +324,6 @@ static __device__ __forceinline__ void mmq_few_vec_dot_q45_K(const char * const 
     using block_t = std::conditional_t<type == GGML_TYPE_Q4_K, block_q4_K, block_q5_K>;
     const int t = threadIdx.x % 4;
 
-    int   qs[2][4][2];
     [[maybe_unused]] int qh[2][2]; // Q5_K: bit s holds the high bit of sub-block s
     int   sc[2][2];
     int   mn[2][2];
@@ -319,11 +332,6 @@ static __device__ __forceinline__ void mmq_few_vec_dot_q45_K(const char * const 
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
         const block_t * bx = (const block_t *) x[r];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            qs[r][j][0] = get_int_b4(bx->qs + 32*j,      t);
-            qs[r][j][1] = get_int_b4(bx->qs + 32*j + 16, t);
-        }
         if constexpr (type == GGML_TYPE_Q5_K) {
             qh[r][0] = get_int_b4(bx->qh,      t);
             qh[r][1] = get_int_b4(bx->qh + 16, t);
@@ -342,31 +350,41 @@ static __device__ __forceinline__ void mmq_few_vec_dot_q45_K(const char * const 
     float sum_d[ncg][4] = {{0.0f}};
     float sum_m[ncg][4] = {{0.0f}};
 #pragma unroll
-    for (int s = 0; s < 8; ++s) {
-        const int j     = s/2;
-        const int shift = 4*(s % 2);
-        int lo[2];
-        int hi[2];
+    for (int j = 0; j < 4; ++j) {
+        int qs[2][2];
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
-            lo[r] = (qs[r][j][0] >> shift) & 0x0F0F0F0F;
-            hi[r] = (qs[r][j][1] >> shift) & 0x0F0F0F0F;
-            if constexpr (type == GGML_TYPE_Q5_K) {
-                lo[r] |= ((qh[r][0] >> s) & 0x01010101) << 4;
-                hi[r] |= ((qh[r][1] >> s) & 0x01010101) << 4;
-            }
+            const block_t * bx = (const block_t *) x[r];
+            qs[r][0] = get_int_b4(bx->qs + 32*j,      t);
+            qs[r][1] = get_int_b4(bx->qs + 32*j + 16, t);
         }
-        const int   ls[2] = {(sc[0][s/4] >> (8*(s % 4))) & 0xFF, (sc[1][s/4] >> (8*(s % 4))) & 0xFF};
-        const float m0    = (mn[0][s/4] >> (8*(s % 4))) & 0xFF;
-        const float m1    = (mn[1][s/4] >> (8*(s % 4))) & 0xFF;
-        mmq_few_mma_add<type>(lo, hi, ls, yf, s, sum_d);
 #pragma unroll
-        for (int c = 0; c < ncg; ++c) {
-            const float2 sm = mmq_few_get_sum(yf[c], s);
-            sum_m[c][0] += m0 * sm.x;
-            sum_m[c][1] += m0 * sm.y;
-            sum_m[c][2] += m1 * sm.x;
-            sum_m[c][3] += m1 * sm.y;
+        for (int p = 0; p < 2; ++p) {
+            const int s     = 2*j + p;
+            const int shift = 4*p;
+            int lo[2];
+            int hi[2];
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                lo[r] = (qs[r][0] >> shift) & 0x0F0F0F0F;
+                hi[r] = (qs[r][1] >> shift) & 0x0F0F0F0F;
+                if constexpr (type == GGML_TYPE_Q5_K) {
+                    lo[r] |= ((qh[r][0] >> s) & 0x01010101) << 4;
+                    hi[r] |= ((qh[r][1] >> s) & 0x01010101) << 4;
+                }
+            }
+            const int   ls[2] = {(sc[0][s/4] >> (8*(s % 4))) & 0xFF, (sc[1][s/4] >> (8*(s % 4))) & 0xFF};
+            const float m0    = (mn[0][s/4] >> (8*(s % 4))) & 0xFF;
+            const float m1    = (mn[1][s/4] >> (8*(s % 4))) & 0xFF;
+            mmq_few_mma_add<type>(lo, hi, ls, yf, s, sum_d);
+#pragma unroll
+            for (int c = 0; c < ncg; ++c) {
+                const float2 sm = mmq_few_get_sum(yf[c], s);
+                sum_m[c][0] += m0 * sm.x;
+                sum_m[c][1] += m0 * sm.y;
+                sum_m[c][2] += m1 * sm.x;
+                sum_m[c][3] += m1 * sm.y;
+            }
         }
     }
 #pragma unroll
@@ -1094,8 +1112,8 @@ static __global__ void mul_mat_q_few(
 
     constexpr int  unit_size    = mmq_few_unit_size(type);
     constexpr int  nrows        = nmt*MMQ_FEW_NROWS;
-    constexpr int  nunits_stage = mmq_few_nunits_stage(type, ncg, nmt, fp4, has_fusion);
-    constexpr int  nstages      = mmq_few_nstages(type, has_fusion);
+    constexpr int  nunits_stage = mmq_few_nunits_stage(type, ncg, nmt, fp4, has_fusion, has_ids);
+    constexpr int  nstages      = mmq_few_nstages(type, ncg, nmt, has_fusion, has_ids);
     constexpr int  nmatrices    = has_fusion ? 2 : 1;
     constexpr bool unaligned    = mmq_few_unaligned(type, nunits_stage);
     constexpr int  nchunks      = mmq_few_nchunks(type, nunits_stage);
@@ -1749,10 +1767,10 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
     GGML_TENSOR_BINARY_OP_LOCALS;
 
     const int nunits = ne00 / QK_K;
-    GGML_ASSERT(nunits % mmq_few_nunits_stage(type, ncg, nmt, fp4, has_fusion) == 0);
+    GGML_ASSERT(nunits % mmq_few_nunits_stage(type, ncg, nmt, fp4, has_fusion, has_ids) == 0);
 
     const int warp_size     = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
-    const int nbytes_shared = mmq_few_nbytes_shared(type, ncg, nmt, fp4, has_fusion);
+    const int nbytes_shared = mmq_few_nbytes_shared(type, ncg, nmt, fp4, has_fusion, has_ids);
     CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_few<type, ncg, nmt, has_ids, fp4, has_fusion>), nbytes_shared);
 
     const bool x_is_constant = mmq_few_is_constant(src0) && (!gate || mmq_few_is_constant(gate));
@@ -2231,10 +2249,14 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
         const int x_alignment = mmq_few_unaligned(src0->type, 1) ? 2 : 16;
         return ggml_cuda_is_aligned(src0, x_alignment) && ggml_cuda_is_aligned(src1, 16);
     }
+    // MUL_MAT_ID needs >= 2 units for cp.async overlap (k=256 also keeps upstream MMQ dispatch for dup expert IDs)
+    if (ids && src0->ne[0] < 2*QK_K) {
+        return false;
+    }
     // the row must hold a whole number of ring stages of the launched kernel
     const int ncg          = ids ? 1 : mmq_few_ncg(ncols);
     const int nmt          = ids ? 1 : mmq_few_nmt(src0->type, ncg, src0->ne[1], fp4);
-    const int nunits_stage = mmq_few_nunits_stage(src0->type, ncg, nmt, fp4);
+    const int nunits_stage = mmq_few_nunits_stage(src0->type, ncg, nmt, fp4, /*has_fusion=*/false, ids != nullptr);
     if (src0->ne[0] % (nunits_stage*QK_K) != 0) {
         return false;
     }
