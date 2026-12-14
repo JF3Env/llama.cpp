@@ -5,11 +5,131 @@
 #include "ggml-musa/mudnn.cuh"
 #endif // GGML_USE_MUSA && GGML_MUSA_MUDNN_COPY
 
+#include <cstdint>
+#include <type_traits>
+
 typedef void (*cpy_kernel_t)(const char * cx, char * cdst);
 
 const int CUDA_CPY_TILE_DIM_2D = 32; // 2D tile dimension for transposed blocks
 const int CUDA_CPY_BLOCK_NM = 8;     // block size of 3rd dimension if available
 const int CUDA_CPY_BLOCK_ROWS = 8;   // block dimension for marching through rows
+const int CUDA_CPY_VEC_BLOCK_SIZE = 128;
+
+struct cpy_collapsed_dims {
+    int64_t ne[4];
+    int64_t nb[4];
+    int     ndims;
+};
+
+static cpy_collapsed_dims cpy_collapse_dims(
+        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3,
+        const int64_t nb0, const int64_t nb1, const int64_t nb2, const int64_t nb3) {
+    const int64_t in_ne[4] = { ne0, ne1, ne2, ne3 };
+    const int64_t in_nb[4] = { nb0, nb1, nb2, nb3 };
+    cpy_collapsed_dims out = { { 1, 1, 1, 1 }, { 0, 0, 0, 0 }, 0 };
+
+    for (int d = 0; d < 4; ++d) {
+        if (in_ne[d] <= 1) {
+            continue;
+        }
+        if (out.ndims > 0 && in_nb[d] == out.ne[out.ndims - 1] * out.nb[out.ndims - 1]) {
+            out.ne[out.ndims - 1] *= in_ne[d];
+        } else {
+            out.ne[out.ndims] = in_ne[d];
+            out.nb[out.ndims] = in_nb[d];
+            out.ndims++;
+        }
+    }
+    if (out.ndims == 0) {
+        out.ndims = 1;
+        out.ne[0] = 1;
+        out.nb[0] = nb0;
+    }
+    return out;
+}
+
+static __device__ __forceinline__ int64_t cpy_offset_fastdiv(
+        const uint32_t idx,
+        const uint3 fd_ne0, const uint3 fd_ne1, const uint3 fd_ne2,
+        const int64_t nb0, const int64_t nb1, const int64_t nb2, const int64_t nb3) {
+    const uint2 d0 = fast_div_modulo(idx,  fd_ne0);
+    const uint2 d1 = fast_div_modulo(d0.x, fd_ne1);
+    const uint2 d2 = fast_div_modulo(d1.x, fd_ne2);
+    return (int64_t) d0.y * nb0 + (int64_t) d1.y * nb1 + (int64_t) d2.y * nb2 + (int64_t) d2.x * nb3;
+}
+
+static __global__ void cpy_vec4_2d_to_1d(
+        const char * cx, char * cdst, const uint32_t n_vec,
+        const uint3 fd_ne00, const int64_t nb01) {
+    ggml_cuda_pdl_lc();
+    const uint32_t idx = blockDim.x * blockIdx.x + threadIdx.x;
+    if (idx >= n_vec) {
+        return;
+    }
+
+    const uint2 d0 = fast_div_modulo(idx, fd_ne00);
+    const uint4 * src = (const uint4 *) (cx + (int64_t) d0.x * nb01) + d0.y;
+    uint4 * dst = (uint4 *) cdst + idx;
+
+    ggml_cuda_pdl_sync();
+    *dst = *src;
+}
+
+static __global__ void cpy_vec4_1d_to_2d(
+        const char * cx, char * cdst, const uint32_t n_vec,
+        const uint3 fd_ne10, const int64_t nb11) {
+    ggml_cuda_pdl_lc();
+    const uint32_t idx = blockDim.x * blockIdx.x + threadIdx.x;
+    if (idx >= n_vec) {
+        return;
+    }
+
+    const uint2 d1 = fast_div_modulo(idx, fd_ne10);
+    const uint4 * src = (const uint4 *) cx + idx;
+    uint4 * dst = (uint4 *) (cdst + (int64_t) d1.x * nb11) + d1.y;
+
+    ggml_cuda_pdl_sync();
+    *dst = *src;
+}
+
+static __global__ void cpy_vec4_4d(
+        const char * cx, char * cdst, const uint32_t n_vec,
+        const uint3 fd_ne00, const uint3 fd_ne01, const uint3 fd_ne02,
+        const int64_t nb01, const int64_t nb02, const int64_t nb03,
+        const uint3 fd_ne10, const uint3 fd_ne11, const uint3 fd_ne12,
+        const int64_t nb11, const int64_t nb12, const int64_t nb13) {
+    ggml_cuda_pdl_lc();
+    const uint32_t idx = blockDim.x * blockIdx.x + threadIdx.x;
+    if (idx >= n_vec) {
+        return;
+    }
+
+    const int64_t x_offset   = cpy_offset_fastdiv(idx, fd_ne00, fd_ne01, fd_ne02, 16, nb01, nb02, nb03);
+    const int64_t dst_offset = cpy_offset_fastdiv(idx, fd_ne10, fd_ne11, fd_ne12, 16, nb11, nb12, nb13);
+
+    ggml_cuda_pdl_sync();
+    *(uint4 *) (cdst + dst_offset) = *(const uint4 *) (cx + x_offset);
+}
+
+template <cpy_kernel_t cpy_1>
+static __global__ void cpy_scalar_fastdiv(
+        const char * cx, char * cdst, const uint32_t ne,
+        const uint3 fd_ne00, const uint3 fd_ne01, const uint3 fd_ne02,
+        const int64_t nb00, const int64_t nb01, const int64_t nb02, const int64_t nb03,
+        const uint3 fd_ne10, const uint3 fd_ne11, const uint3 fd_ne12,
+        const int64_t nb10, const int64_t nb11, const int64_t nb12, const int64_t nb13) {
+    ggml_cuda_pdl_lc();
+    const uint32_t idx = blockDim.x * blockIdx.x + threadIdx.x;
+    if (idx >= ne) {
+        return;
+    }
+
+    const int64_t x_offset   = cpy_offset_fastdiv(idx, fd_ne00, fd_ne01, fd_ne02, nb00, nb01, nb02, nb03);
+    const int64_t dst_offset = cpy_offset_fastdiv(idx, fd_ne10, fd_ne11, fd_ne12, nb10, nb11, nb12, nb13);
+
+    ggml_cuda_pdl_sync();
+    cpy_1(cx + x_offset, cdst + dst_offset);
+}
 
 template <cpy_kernel_t cpy_1>
 static __global__ void cpy_scalar(const char * cx, char * cdst, const int64_t ne,
@@ -42,7 +162,7 @@ static __global__ void cpy_scalar(const char * cx, char * cdst, const int64_t ne
 }
 
 template <typename T>
-static __global__ void cpy_scalar_transpose(const char * cx, char * cdst, const int64_t ne,
+static __global__ void cpy_scalar_transpose(const char * cx, char * cdst, const int64_t nmat,
                                const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t nb00, const int64_t nb01, const int64_t nb02,
                                const int64_t nb03, const int64_t ne10, const int64_t ne11, const int64_t ne12, const int64_t nb10, const int64_t nb11,
                                const int64_t nb12, const int64_t nb13) {
@@ -50,7 +170,6 @@ static __global__ void cpy_scalar_transpose(const char * cx, char * cdst, const 
     const T* src = reinterpret_cast<const T*>(cx);
     T* dst = reinterpret_cast<T*>(cdst);
 
-    const int64_t nmat = ne / (ne00 * ne01);
     const int64_t n = ne00 * ne01;
 
     const int64_t x  = (int64_t) blockIdx.x * CUDA_CPY_TILE_DIM_2D + threadIdx.x;
@@ -208,7 +327,70 @@ static void ggml_cpy_scalar_cuda(
     const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t nb00, const int64_t nb01, const int64_t nb02,
     const int64_t nb03, const int64_t ne10, const int64_t ne11, const int64_t ne12, const int64_t nb10, const int64_t nb11, const int64_t nb12, const int64_t nb13, cudaStream_t stream) {
 
+    if (ne == 0) {
+        return;
+    }
+
     const auto launch_scalar_generic = [&]() {
+        const int64_t ne03 = ne / (ne00 * ne01 * ne02);
+        const int64_t ne13 = ne / (ne10 * ne11 * ne12);
+        const cpy_collapsed_dims s0 = cpy_collapse_dims(ne00, ne01, ne02, ne03, nb00, nb01, nb02, nb03);
+        const cpy_collapsed_dims s1 = cpy_collapse_dims(ne10, ne11, ne12, ne13, nb10, nb11, nb12, nb13);
+
+        if constexpr (std::is_same_v<src_t, dst_t> && (sizeof(src_t) == 1 || sizeof(src_t) == 2 || sizeof(src_t) == 4)) {
+            constexpr int64_t elem_sz = sizeof(src_t);
+            const bool ptrs_aligned = (((uintptr_t) cx | (uintptr_t) cdst) & 15u) == 0;
+            if (ptrs_aligned &&
+                s0.nb[0] == elem_sz && s1.nb[0] == elem_sz &&
+                (s0.ne[0] * elem_sz) % 16 == 0 && (s1.ne[0] * elem_sz) % 16 == 0) {
+                bool strides_aligned = true;
+                for (int d = 1; d < s0.ndims; ++d) {
+                    if ((s0.nb[d] & 15) != 0) {
+                        strides_aligned = false;
+                    }
+                }
+                for (int d = 1; d < s1.ndims; ++d) {
+                    if ((s1.nb[d] & 15) != 0) {
+                        strides_aligned = false;
+                    }
+                }
+                const int64_t n_vec = (ne * elem_sz) / 16;
+                if (strides_aligned && n_vec > 0 && n_vec <= INT32_MAX) {
+                    const int64_t s0_ne0_vec = (s0.ne[0] * elem_sz) / 16;
+                    const int64_t s1_ne0_vec = (s1.ne[0] * elem_sz) / 16;
+                    const int64_t num_blocks = (n_vec + CUDA_CPY_VEC_BLOCK_SIZE - 1) / CUDA_CPY_VEC_BLOCK_SIZE;
+                    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3) num_blocks, CUDA_CPY_VEC_BLOCK_SIZE, 0, stream);
+                    if (s0.ndims <= 2 && s1.ndims == 1) {
+                        ggml_cuda_kernel_launch(cpy_vec4_2d_to_1d, launch_params,
+                            cx, cdst, (uint32_t) n_vec, init_fastdiv_values(s0_ne0_vec), s0.nb[1]);
+                    } else if (s0.ndims == 1 && s1.ndims <= 2) {
+                        ggml_cuda_kernel_launch(cpy_vec4_1d_to_2d, launch_params,
+                            cx, cdst, (uint32_t) n_vec, init_fastdiv_values(s1_ne0_vec), s1.nb[1]);
+                    } else {
+                        ggml_cuda_kernel_launch(cpy_vec4_4d, launch_params,
+                            cx, cdst, (uint32_t) n_vec,
+                            init_fastdiv_values(s0_ne0_vec), init_fastdiv_values(s0.ne[1]), init_fastdiv_values(s0.ne[2]),
+                            s0.nb[1], s0.nb[2], s0.nb[3],
+                            init_fastdiv_values(s1_ne0_vec), init_fastdiv_values(s1.ne[1]), init_fastdiv_values(s1.ne[2]),
+                            s1.nb[1], s1.nb[2], s1.nb[3]);
+                    }
+                    return;
+                }
+            }
+        }
+
+        if (ne <= INT32_MAX) {
+            const int64_t num_blocks = (ne + CUDA_CPY_VEC_BLOCK_SIZE - 1) / CUDA_CPY_VEC_BLOCK_SIZE;
+            const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3) num_blocks, CUDA_CPY_VEC_BLOCK_SIZE, 0, stream);
+            ggml_cuda_kernel_launch(cpy_scalar_fastdiv<cpy_1_scalar<src_t, dst_t>>, launch_params,
+                cx, cdst, (uint32_t) ne,
+                init_fastdiv_values(s0.ne[0]), init_fastdiv_values(s0.ne[1]), init_fastdiv_values(s0.ne[2]),
+                s0.nb[0], s0.nb[1], s0.nb[2], s0.nb[3],
+                init_fastdiv_values(s1.ne[0]), init_fastdiv_values(s1.ne[1]), init_fastdiv_values(s1.ne[2]),
+                s1.nb[0], s1.nb[1], s1.nb[2], s1.nb[3]);
+            return;
+        }
+
         const int64_t num_blocks = (ne + CUDA_CPY_BLOCK_SIZE - 1) / CUDA_CPY_BLOCK_SIZE;
         GGML_ASSERT(num_blocks <= INT_MAX);
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_CPY_BLOCK_SIZE, 0, stream);
@@ -229,9 +411,10 @@ static void ggml_cpy_scalar_cuda(
             ne02n = 1;
         }
 
+        const int64_t nmat = ne / (ne01n * ne00n);
         int64_t grid_x = (ne01n + CUDA_CPY_TILE_DIM_2D - 1) / CUDA_CPY_TILE_DIM_2D;
         int64_t grid_y = (ne00n + CUDA_CPY_TILE_DIM_2D - 1) / CUDA_CPY_TILE_DIM_2D;
-        int64_t grid_z = (ne/(ne01n*ne00n) + CUDA_CPY_BLOCK_NM - 1) / CUDA_CPY_BLOCK_NM;
+        int64_t grid_z = (nmat + CUDA_CPY_BLOCK_NM - 1) / CUDA_CPY_BLOCK_NM;
         GGML_ASSERT(grid_x <= INT_MAX);
         if (grid_y > USHRT_MAX || grid_z > USHRT_MAX) {
             launch_scalar_generic();
@@ -240,7 +423,7 @@ static void ggml_cpy_scalar_cuda(
             dim3 dimBlock(CUDA_CPY_TILE_DIM_2D, CUDA_CPY_BLOCK_ROWS, 1);
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(dimGrid, dimBlock, 0, stream);
             ggml_cuda_kernel_launch(cpy_scalar_transpose<dst_t>, launch_params,
-                cx, cdst, ne, ne00n, ne01n, ne02n, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13);
+                cx, cdst, nmat, ne00n, ne01n, ne02n, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13);
         }
     } else {
         launch_scalar_generic();
