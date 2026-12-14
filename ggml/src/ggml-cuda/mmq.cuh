@@ -1095,7 +1095,7 @@ static __global__ void mul_mat_q(
         const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst, const int stride_row_x, const int ncols_y, const int stride_col_dst,
         const uint3 channel_ratio, const uint3 nchannels_y, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const uint3 sample_ratio, const uint3 nsamples_y, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
-        const uint3 ntj, const uint3 ntizw) {
+        const uint3 ntj, const uint3 ntizw, const uint32_t kbc_q, const uint32_t kbc_r, const uint3 sk_grid_fd) {
 
 #ifdef TURING_MMA_AVAILABLE
     constexpr bool fusion_available = true;
@@ -1264,8 +1264,10 @@ static __global__ void mul_mat_q(
     constexpr int blocks_per_iter = ITER_K / qk;
 
     // kbc == k block continuous, current index in continuous ijk space.
-    int kbc      = int64_t(blockIdx.x)    *(nsamples_y.z*nchannels_y.z*ntj.z*nti*blocks_per_ne00.z) / gridDim.x;
-    int kbc_stop = int64_t(blockIdx.x + 1)*(nsamples_y.z*nchannels_y.z*ntj.z*nti*blocks_per_ne00.z) / gridDim.x;
+    // Exact 32-bit identity: floor(b * total_kbc / G) == b * kbc_q + floor(b * kbc_r / G),
+    // avoiding 64-bit integer division CALLs (__cuda_sm20_div_s64) and ABI stack spills.
+    int kbc      = (int) (blockIdx.x       * kbc_q + fastdiv(blockIdx.x       * kbc_r, sk_grid_fd));
+    int kbc_stop = (int) ((blockIdx.x + 1) * kbc_q + fastdiv((blockIdx.x + 1) * kbc_r, sk_grid_fd));
 
     kbc      -= fastmodulo(kbc,      blocks_per_ne00) % blocks_per_iter;
     kbc_stop -= fastmodulo(kbc_stop, blocks_per_ne00) % blocks_per_iter;
@@ -1428,7 +1430,8 @@ static __global__ void mul_mat_q_stream_k_fixup(
         const int32_t * __restrict__ ids_dst, const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, float * __restrict__ dst,
         float * __restrict__ tmp_last_tile, const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst,
         const int stride_col_dst, const uint3 nchannels_y, const int stride_channel_dst, const uint3 nsamples_y,
-        const int stride_sample_dst, const uint3 ntj, const uint3 ntizw) {
+        const int stride_sample_dst, const uint3 ntj, const uint3 ntizw,
+        const uint32_t kbc_q, const uint32_t kbc_r, const uint3 sk_grid_fd) {
     constexpr int warp_size       = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps          = mul_mat_q_stream_k_fixup_nthreads<type, J, fallback, prec_src1>() / warp_size;
     constexpr int I               = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);
@@ -1439,13 +1442,11 @@ static __global__ void mul_mat_q_stream_k_fixup(
     float sum[J / nwarps] = {0.0f};
     const int i = blockIdx.y*warp_size + threadIdx.x;
 
-    const int nti = (nrows_x + I - 1) / I;
-
     const int bidx0 = blockIdx.x;
 
     // kbc == k block continuous, current index in continuous ijk space.
-    int kbc0      = int64_t(blockIdx.x)    *(nsamples_y.z*nchannels_y.z*ntj.z*nti*blocks_per_ne00.z) / gridDim.x;
-    int kbc0_stop = int64_t(blockIdx.x + 1)*(nsamples_y.z*nchannels_y.z*ntj.z*nti*blocks_per_ne00.z) / gridDim.x;
+    int kbc0      = (int) (blockIdx.x       * kbc_q + fastdiv(blockIdx.x       * kbc_r, sk_grid_fd));
+    int kbc0_stop = (int) ((blockIdx.x + 1) * kbc_q + fastdiv((blockIdx.x + 1) * kbc_r, sk_grid_fd));
 
     kbc0      -= fastmodulo(kbc0,      blocks_per_ne00) % blocks_per_iter;
     kbc0_stop -= fastmodulo(kbc0_stop, blocks_per_ne00) % blocks_per_iter;
@@ -1497,7 +1498,7 @@ static __global__ void mul_mat_q_stream_k_fixup(
     int bidx = bidx0 - 1;
     int kbc_stop = kbc0;
     while(true) {
-        int kbc = int64_t(bidx)*(nsamples_y.z*nchannels_y.z*ntj.z*nti*blocks_per_ne00.z) / gridDim.x;
+        int kbc = (int) ((uint32_t) bidx * kbc_q + fastdiv((uint32_t) bidx * kbc_r, sk_grid_fd));
         kbc -= fastmodulo(kbc, blocks_per_ne00) % blocks_per_iter;
 
         if (kbc == kbc_stop) { // Did not have any data.
@@ -1638,7 +1639,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-             ntj_fd, make_uint3(0, 0, 0));
+             ntj_fd, make_uint3(0, 0, 0), 0u, 0u, make_uint3(1, 0, 1));
         return;
     }
 
@@ -1667,7 +1668,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-             ntj_fd, make_uint3(0, 0, 0));
+             ntj_fd, make_uint3(0, 0, 0), 0u, 0u, make_uint3(1, 0, 1));
         return;
     }
 
@@ -1680,6 +1681,12 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
         nblocks_stream_k = std::min(nwork, nsm * std::max(1, 512 / config.nthreads));
     }
     const dim3 block_nums_stream_k(nblocks_stream_k, 1, 1);
+
+    const uint32_t total_kbc  = (uint32_t) ntiles_dst * blocks_per_ne00_fd.z;
+    const uint32_t kbc_q      = total_kbc / (uint32_t) nblocks_stream_k;
+    const uint32_t kbc_r      = total_kbc % (uint32_t) nblocks_stream_k;
+    const uint3    sk_grid_fd = init_fastdiv_values((uint32_t) nblocks_stream_k);
+    GGML_ASSERT((uint64_t) nblocks_stream_k * (uint64_t) kbc_r < (1ULL << 31));
 
     // If a block works on several tiles, the column tiles go outermost.
     // Then the blocks that work on the same rows of x run at the same time and share x in L2.
@@ -1721,7 +1728,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
          blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
          channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
          sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-         ntj_fd, ntizw_fd);
+         ntj_fd, ntizw_fd, kbc_q, kbc_r, sk_grid_fd);
 
     if (!fixup_needed) {
         return;
@@ -1731,7 +1738,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     mul_mat_q_stream_k_fixup<type, J, fallback, prec_src1><<<block_nums_fixup, block_dims_fixup, 0, stream>>>
         (args.ids_dst, args.tile_spec, args.dst, tmp_fixup.ptr, blocks_per_ne00_fd, args.nrows_x, args.ncols_dst,
          args.nrows_dst, nchannels_y_fd, args.stride_channel_dst, nsamples_y_fd, args.stride_sample_dst,
-         ntj_fd, ntizw_fd);
+         ntj_fd, ntizw_fd, kbc_q, kbc_r, sk_grid_fd);
 }
 
 template <ggml_type type, bool fallback, ggml_prec prec_src1, bool has_fusion>
