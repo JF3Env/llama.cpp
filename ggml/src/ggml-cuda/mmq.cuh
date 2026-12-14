@@ -87,6 +87,7 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
         case GGML_TYPE_Q5_K:
             return MMQ_Q8_1_DS_LAYOUT_DS4;
         case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ1_M:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ2_S:
@@ -418,6 +419,7 @@ static constexpr __host__ __device__ tile_x_sizes mmq_get_dp4a_tile_x_sizes(ggml
         case GGML_TYPE_IQ3_XXS: return MMQ_DP4A_TXS_Q8_0;
         case GGML_TYPE_IQ3_S:   return MMQ_DP4A_TXS_Q8_0;
         case GGML_TYPE_IQ1_S:   return MMQ_DP4A_TXS_Q8_0;
+        case GGML_TYPE_IQ1_M:   return MMQ_DP4A_TXS_Q8_0_16;
         case GGML_TYPE_IQ4_XS:  return MMQ_DP4A_TXS_Q8_0;
         case GGML_TYPE_IQ4_NL:  return MMQ_DP4A_TXS_Q8_0;
         default:                return tile_x_sizes{0, 0, 0};
@@ -434,18 +436,16 @@ static __host__ int ggml_cuda_mmq_get_nbytes_shared_x(const ggml_cuda_mmq_config
 }
 
 static constexpr __host__ __device__ int ggml_cuda_mmq_get_iq_lut_words(const ggml_type type, const int J) {
-    // Only stage the 1-8 KB IQ LUT into shared memory for wide-J tiles (J >= 64), where
-    // the one-time load is well-amortized and avoids redundant copies across thousands of small-J MoE CTAs.
-    if (J < 64) {
-        return 0;
-    }
+    // Stage compact <= 2 KB IQ LUTs into shared memory from J >= 16 (keeps total smem <= 44 KiB
+    // so 2 CTAs/SM still fit in Ada 100 KB smem for MoE J=16), and larger 4-8 KB LUTs from J >= 64.
     switch (type) {
-        case GGML_TYPE_IQ1_S:   return NGRID_IQ1S;
-        case GGML_TYPE_IQ2_XXS: return 256 * 2;
-        case GGML_TYPE_IQ2_XS:  return 512 * 2;
-        case GGML_TYPE_IQ2_S:   return 1024 * 2;
-        case GGML_TYPE_IQ3_XXS: return 256;
-        case GGML_TYPE_IQ3_S:   return 512;
+        case GGML_TYPE_IQ2_XXS: return J >= 16 ? 256 * 2 : 0;
+        case GGML_TYPE_IQ3_XXS: return J >= 16 ? 256     : 0;
+        case GGML_TYPE_IQ3_S:   return J >= 16 ? 512     : 0;
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:   return J >= 64 ? NGRID_IQ1S : 0;
+        case GGML_TYPE_IQ2_XS:  return J >= 64 ? 512 * 2    : 0;
+        case GGML_TYPE_IQ2_S:   return J >= 64 ? 1024 * 2   : 0;
         default:                return 0;
     }
 }
@@ -457,7 +457,7 @@ static constexpr __host__ __device__ bool ggml_cuda_mmq_fusion_supported(const g
     return type == GGML_TYPE_Q2_0    || type == GGML_TYPE_Q8_0    ||
            type == GGML_TYPE_Q2_K    || type == GGML_TYPE_Q3_K    ||
            type == GGML_TYPE_Q4_K    || type == GGML_TYPE_Q5_K    || type == GGML_TYPE_Q6_K    ||
-           type == GGML_TYPE_IQ1_S   || type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS  ||
+           type == GGML_TYPE_IQ1_S   || type == GGML_TYPE_IQ1_M   || type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS  ||
            type == GGML_TYPE_IQ2_S   || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S   ||
            type == GGML_TYPE_IQ4_XS  || type == GGML_TYPE_IQ4_NL  ||
            type == GGML_TYPE_MXFP4   || type == GGML_TYPE_NVFP4;
@@ -703,6 +703,12 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
                     ggml_cuda_mmq_load_tiles_iq1_s<type, J, fallback, false>,
                     ggml_cuda_mmq_vec_dot_q8_1_q8_1_dp4a<type, J, fallback>,
                     ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1>);
+            case GGML_TYPE_IQ1_M:
+                return ggml_cuda_mmq_util_funcs(
+                    VDR_IQ1_M_Q8_1_MMQ,
+                    ggml_cuda_mmq_load_tiles_iq1_m<type, J, fallback, false>,
+                    ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_dp4a<type, J, fallback>,
+                    ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1>);
             case GGML_TYPE_IQ2_XXS:
                 return ggml_cuda_mmq_util_funcs(
                     VDR_IQ2_XXS_Q8_1_MMQ,
@@ -872,6 +878,12 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
                 -1,
                 ggml_cuda_mmq_load_tiles_iq1_s<type, J, fallback, has_fusion>,
                 ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma<type, J, fallback>,
+                ggml_cuda_mmq_write_back_mma<type, J, fallback, prec_src1, has_fusion>);
+        case GGML_TYPE_IQ1_M:
+            return ggml_cuda_mmq_util_funcs(
+                -1,
+                ggml_cuda_mmq_load_tiles_iq1_m<type, J, fallback, has_fusion>,
+                ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback, prec_src1>,
                 ggml_cuda_mmq_write_back_mma<type, J, fallback, prec_src1, has_fusion>);
         case GGML_TYPE_IQ2_XXS:
             return ggml_cuda_mmq_util_funcs(
@@ -1135,7 +1147,7 @@ static __global__ void mul_mat_q(
             int * tile_x_init = tile_y_init + GGML_PAD(J*MMQ_TILE_Y_K, nwarps*warp_size);
             uint32_t * s_lut  = (uint32_t *) (tile_x_init + I*sram_stride);
             const uint32_t * src_lut = nullptr;
-            if constexpr (type == GGML_TYPE_IQ1_S) {
+            if constexpr (type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M) {
                 src_lut = iq1s_grid_gpu;
             } else if constexpr (type == GGML_TYPE_IQ2_XXS) {
                 src_lut = (const uint32_t *) iq2xxs_grid;
@@ -1807,6 +1819,7 @@ extern DECL_MMQ_CASE(GGML_TYPE_Q5_K);
 extern DECL_MMQ_CASE(GGML_TYPE_Q6_K);
 // -----------------------------------------
 extern DECL_MMQ_CASE(GGML_TYPE_IQ1_S);
+extern DECL_MMQ_CASE(GGML_TYPE_IQ1_M);
 extern DECL_MMQ_CASE(GGML_TYPE_IQ2_XXS);
 extern DECL_MMQ_CASE(GGML_TYPE_IQ2_XS);
 extern DECL_MMQ_CASE(GGML_TYPE_IQ2_S);
