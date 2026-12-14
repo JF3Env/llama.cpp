@@ -128,19 +128,7 @@ static __global__ void mul_mat_vec_f(
     float * buf_iw = (float *) data_mmv;
     [[maybe_unused]] float * buf_iw_gate = nullptr;
     if constexpr (has_fusion) {
-        buf_iw_gate = (float *) (data_mmv + warp_size*sizeof(float));
-    }
-
-    if (block_size > warp_size) {
-        if (tid < warp_size) {
-            buf_iw[tid] = 0.0f;
-            if constexpr (has_fusion) {
-                if (use_gate) {
-                    buf_iw_gate[tid] = 0.0f;
-                }
-            }
-        }
-        __syncthreads();
+        buf_iw_gate = (float *) (data_mmv + (block_size / warp_size)*sizeof(float));
     }
 
     float sumf[ncols_dst] = {0.0f};
@@ -358,69 +346,104 @@ static __global__ void mul_mat_vec_f(
     }
 
     ggml_cuda_pdl_lc();
+    constexpr int nwarps_blk = block_size / warp_size;
+    constexpr int red_width  = nwarps_blk <= 2 ? 2 : (nwarps_blk <= 4 ? 4 : (nwarps_blk <= 8 ? 8 : (nwarps_blk <= 16 ? 16 : 32)));
+    const int wid  = tid / warp_size;
+    const int lane = tid % warp_size;
+
 #pragma unroll
     for (int j = 0; j < ncols_dst; ++j) {
-        sumf[j] = warp_reduce_sum<warp_size, (block_size > warp_size || ncols_dst == 1)>(sumf[j]);
+        sumf[j] = warp_reduce_sum<warp_size, true>(sumf[j]);
 
         if constexpr (has_fusion) {
             if (use_gate) {
-                sumf_gate[j] = warp_reduce_sum<warp_size, (block_size > warp_size || ncols_dst == 1)>(sumf_gate[j]);
-            }
-        }
-
-        if (block_size > warp_size) {
-            // one write per warp
-            if (tid % warp_size == 0) {
-                buf_iw[tid/warp_size] = sumf[j];
-                if constexpr (has_fusion) {
-                    if (use_gate) {
-                        buf_iw_gate[tid/warp_size] = sumf_gate[j];
-                    }
-                }
-            }
-            __syncthreads();
-            if (tid < warp_size) {
-                sumf[j] = buf_iw[tid];
-                sumf[j] = warp_reduce_sum<warp_size, ncols_dst == 1>(sumf[j]);
-                if constexpr (has_fusion) {
-                    if (use_gate) {
-                        sumf_gate[j] = buf_iw_gate[tid];
-                        sumf_gate[j] = warp_reduce_sum<warp_size, ncols_dst == 1>(sumf_gate[j]);
-                    }
-                }
-            }
-
-            if (j < ncols_dst) {
-                __syncthreads();
+                sumf_gate[j] = warp_reduce_sum<warp_size, true>(sumf_gate[j]);
             }
         }
     }
 
-    if (tid >= ncols_dst) {
+    if constexpr (block_size > warp_size) {
+        if (lane == 0) {
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                buf_iw[j * nwarps_blk + wid] = sumf[j];
+            }
+            if constexpr (has_fusion) {
+                if (use_gate) {
+                    buf_iw_gate[wid] = sumf_gate[0];
+                }
+            }
+        }
+        __syncthreads();
+
+        if constexpr (ncols_dst == 1) {
+            if (wid == 0) {
+                float val = lane < nwarps_blk ? buf_iw[lane] : 0.0f;
+                sumf[0] = warp_reduce_sum<red_width, true>(val);
+                if constexpr (has_fusion) {
+                    if (use_gate) {
+                        float gval = lane < nwarps_blk ? buf_iw_gate[lane] : 0.0f;
+                        sumf_gate[0] = warp_reduce_sum<red_width, true>(gval);
+                    }
+                }
+            }
+        } else {
+            // !has_fusion is guaranteed for ncols_dst > 1; reduce all columns in parallel across warps with 1 total barrier.
+            if constexpr (ncols_dst <= nwarps_blk) {
+                if (wid < ncols_dst) {
+                    float val = lane < nwarps_blk ? buf_iw[wid * nwarps_blk + lane] : 0.0f;
+                    val = warp_reduce_sum<red_width, true>(val);
+                    if (lane == 0) {
+                        dst[wid * stride_col_dst + row] = val;
+                    }
+                }
+            } else {
+#pragma unroll 1
+                for (int j = wid; j < ncols_dst; j += nwarps_blk) {
+                    float val = lane < nwarps_blk ? buf_iw[j * nwarps_blk + lane] : 0.0f;
+                    val = warp_reduce_sum<red_width, true>(val);
+                    if (lane == 0) {
+                        dst[j * stride_col_dst + row] = val;
+                    }
+                }
+            }
+            return;
+        }
+    } else if constexpr (ncols_dst > 1) {
+        if (tid == 0) {
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                dst[j * stride_col_dst + row] = sumf[j];
+            }
+        }
         return;
     }
 
-    float value = sumf[tid];
+    if (tid != 0) {
+        return;
+    }
+
+    float value = sumf[0];
 
     if constexpr (has_fusion) {
         if (ids && channel_x < 0) {
-            dst[tid*stride_col_dst + row] = 0.0f;
+            dst[row] = 0.0f;
             return;
         }
         if (use_scale) {
             value *= x_scale[ids ? channel_x : 0];
         }
         if (use_bias) {
-            value += x_bias[tid*stride_col_dst + row];
+            value += x_bias[row];
         }
 
         if (use_gate) {
-            float gate_value = sumf_gate[tid];
+            float gate_value = sumf_gate[0];
             if (use_gate_scale) {
                 gate_value *= gate_scale[ids ? channel_x : 0];
             }
             if (use_gate_bias) {
-                gate_value += gate_bias[tid*stride_col_dst + row];
+                gate_value += gate_bias[row];
             }
             switch (glu_op) {
                 case GGML_GLU_OP_SWIGLU:
@@ -442,7 +465,7 @@ static __global__ void mul_mat_vec_f(
         }
     }
 
-    dst[tid*stride_col_dst + row] = value;
+    dst[row] = value;
 
     if constexpr (!has_fusion) {
         GGML_UNUSED_VARS(use_gate, use_bias, use_gate_bias, use_scale, use_gate_scale, glu_op, glu_limit, gate_x, x_bias, gate_bias,
@@ -485,6 +508,163 @@ static void mul_mat_vec_f_switch_fusion(
 
 }
 
+// 128-bit vectorized full-occupancy CTA-per-row MMVF kernel for aligned F32 and BF16 weights on Ada (sm_89).
+// Uses LDG.E.128 (float4 for F32, uint4=8xBF16 for BF16) and a single-barrier parallel multi-column warp reduction.
+template <typename T, int ncols_dst, int block_size, typename T_y = float>
+static __global__ __launch_bounds__(block_size, ncols_dst <= 2 ? (1536 / block_size) : (ncols_dst <= 6 ? (1024 / block_size) : (768 / block_size)))
+void mul_mat_vec_f_vec4(
+        const T * __restrict__ x, const T_y * __restrict__ y, float * __restrict__ dst,
+        const int ncols, const int stride_row, const int stride_col_y, const int stride_col_dst,
+        const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
+        const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst) {
+    constexpr int warp_size  = 32;
+    constexpr int nwarps_blk = block_size / warp_size;
+    constexpr int red_width  = nwarps_blk <= 2 ? 2 : (nwarps_blk <= 4 ? 4 : (nwarps_blk <= 8 ? 8 : 16));
+
+    const int row         = blockIdx.x;
+    const int channel_dst = blockIdx.y;
+    const int sample_dst  = blockIdx.z;
+    const int tid         = threadIdx.x;
+    const int wid         = tid >> 5;
+    const int lane        = tid & 31;
+
+    ggml_cuda_pdl_sync();
+
+    const int channel_x = fastdiv((uint32_t) channel_dst, channel_ratio);
+    const int sample_x  = fastdiv((uint32_t) sample_dst,  sample_ratio);
+
+    x   += int64_t(sample_x)  *stride_sample_x   + int64_t(channel_x)  *stride_channel_x   + int64_t(row)*stride_row;
+    y   += int64_t(sample_dst)*stride_sample_y   + int64_t(channel_dst)*stride_channel_y;
+    dst += int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
+
+    float sumf[ncols_dst] = { 0.0f };
+
+    if constexpr (std::is_same_v<T, float> && std::is_same_v<T_y, float>) {
+        const float4 * x4 = (const float4 *) x;
+        const float4 * y4 = (const float4 *) y;
+        const int ncols4        = ncols >> 2;
+        const int stride_col_y4 = stride_col_y >> 2;
+        if constexpr (ncols_dst > 2) {
+#pragma unroll 1
+            for (int col4 = tid; col4 < ncols4; col4 += block_size) {
+                const float4 tx = x4[col4];
+#pragma unroll
+                for (int j = 0; j < ncols_dst; ++j) {
+                    const float4 ty = y4[j * stride_col_y4 + col4];
+                    sumf[j] = fmaf(tx.x, ty.x, sumf[j]);
+                    sumf[j] = fmaf(tx.y, ty.y, sumf[j]);
+                    sumf[j] = fmaf(tx.z, ty.z, sumf[j]);
+                    sumf[j] = fmaf(tx.w, ty.w, sumf[j]);
+                }
+            }
+        } else {
+#pragma unroll 2
+            for (int col4 = tid; col4 < ncols4; col4 += block_size) {
+                const float4 tx = x4[col4];
+#pragma unroll
+                for (int j = 0; j < ncols_dst; ++j) {
+                    const float4 ty = y4[j * stride_col_y4 + col4];
+                    sumf[j] = fmaf(tx.x, ty.x, sumf[j]);
+                    sumf[j] = fmaf(tx.y, ty.y, sumf[j]);
+                    sumf[j] = fmaf(tx.z, ty.z, sumf[j]);
+                    sumf[j] = fmaf(tx.w, ty.w, sumf[j]);
+                }
+            }
+        }
+    } else if constexpr (std::is_same_v<T, nv_bfloat16> && std::is_same_v<T_y, float>) {
+        const uint4  * x8 = (const uint4 *) x;
+        const float4 * y4 = (const float4 *) y;
+        const int ncols8        = ncols >> 3;
+        const int stride_col_y4 = stride_col_y >> 2;
+#pragma unroll 1
+        for (int col8 = tid; col8 < ncols8; col8 += block_size) {
+            const uint4 bx = x8[col8];
+            const nv_bfloat162 * x2 = (const nv_bfloat162 *) &bx;
+            const float2 fx0 = __bfloat1622float2(x2[0]);
+            const float2 fx1 = __bfloat1622float2(x2[1]);
+            const float2 fx2 = __bfloat1622float2(x2[2]);
+            const float2 fx3 = __bfloat1622float2(x2[3]);
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                const float4 ty0 = y4[j * stride_col_y4 + 2*col8 + 0];
+                const float4 ty1 = y4[j * stride_col_y4 + 2*col8 + 1];
+                sumf[j] = fmaf(fx0.x, ty0.x, sumf[j]);
+                sumf[j] = fmaf(fx0.y, ty0.y, sumf[j]);
+                sumf[j] = fmaf(fx1.x, ty0.z, sumf[j]);
+                sumf[j] = fmaf(fx1.y, ty0.w, sumf[j]);
+                sumf[j] = fmaf(fx2.x, ty1.x, sumf[j]);
+                sumf[j] = fmaf(fx2.y, ty1.y, sumf[j]);
+                sumf[j] = fmaf(fx3.x, ty1.z, sumf[j]);
+                sumf[j] = fmaf(fx3.y, ty1.w, sumf[j]);
+            }
+        }
+    } else if constexpr (std::is_same_v<T, nv_bfloat16> && std::is_same_v<T_y, nv_bfloat16>) {
+        const uint4 * x8 = (const uint4 *) x;
+        const uint4 * y8 = (const uint4 *) y;
+        const int ncols8        = ncols >> 3;
+        const int stride_col_y8 = stride_col_y >> 3;
+#pragma unroll 1
+        for (int col8 = tid; col8 < ncols8; col8 += block_size) {
+            const uint4 bx = x8[col8];
+            const nv_bfloat162 * x2 = (const nv_bfloat162 *) &bx;
+            const float2 fx0 = __bfloat1622float2(x2[0]);
+            const float2 fx1 = __bfloat1622float2(x2[1]);
+            const float2 fx2 = __bfloat1622float2(x2[2]);
+            const float2 fx3 = __bfloat1622float2(x2[3]);
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                const uint4 by = y8[j * stride_col_y8 + col8];
+                const nv_bfloat162 * y2 = (const nv_bfloat162 *) &by;
+                const float2 fy0 = __bfloat1622float2(y2[0]);
+                const float2 fy1 = __bfloat1622float2(y2[1]);
+                const float2 fy2 = __bfloat1622float2(y2[2]);
+                const float2 fy3 = __bfloat1622float2(y2[3]);
+                sumf[j] = fmaf(fx0.x, fy0.x, sumf[j]);
+                sumf[j] = fmaf(fx0.y, fy0.y, sumf[j]);
+                sumf[j] = fmaf(fx1.x, fy1.x, sumf[j]);
+                sumf[j] = fmaf(fx1.y, fy1.y, sumf[j]);
+                sumf[j] = fmaf(fx2.x, fy2.x, sumf[j]);
+                sumf[j] = fmaf(fx2.y, fy2.y, sumf[j]);
+                sumf[j] = fmaf(fx3.x, fy3.x, sumf[j]);
+                sumf[j] = fmaf(fx3.y, fy3.y, sumf[j]);
+            }
+        }
+    }
+
+    ggml_cuda_pdl_lc();
+    __shared__ float buf_iw[ncols_dst * nwarps_blk];
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        sumf[j] = warp_reduce_sum<warp_size, true>(sumf[j]);
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            buf_iw[j * nwarps_blk + wid] = sumf[j];
+        }
+    }
+    __syncthreads();
+
+    if constexpr (ncols_dst <= nwarps_blk) {
+        if (wid < ncols_dst) {
+            float val = lane < nwarps_blk ? buf_iw[wid * nwarps_blk + lane] : 0.0f;
+            val = warp_reduce_sum<red_width, true>(val);
+            if (lane == 0) {
+                dst[wid * stride_col_dst + row] = val;
+            }
+        }
+    } else {
+#pragma unroll 1
+        for (int j = wid; j < ncols_dst; j += nwarps_blk) {
+            float val = lane < nwarps_blk ? buf_iw[j * nwarps_blk + lane] : 0.0f;
+            val = warp_reduce_sum<red_width, true>(val);
+            if (lane == 0) {
+                dst[j * stride_col_dst + row] = val;
+            }
+        }
+    }
+}
+
 template <typename T, typename type_acc, int ncols_dst, bool is_multi_token_id = false, typename T_y = float>
 void launch_mul_mat_vec_f_cuda(
         const T * x, const T_y * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
@@ -520,9 +700,41 @@ void launch_mul_mat_vec_f_cuda(
         }
     }
 
-    const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
+    const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+        fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
 
-    const int nbytes_shared = warp_size*sizeof(float) + (has_fusion ? warp_size*sizeof(float) : 0);
+    if constexpr (!is_multi_token_id && (std::is_same_v<T, float> || std::is_same_v<T, nv_bfloat16>)) {
+        const int cc = ggml_cuda_info().devices[device].cc;
+        constexpr int align_elems = std::is_same_v<T, float> ? 4 : 8;
+        constexpr int align_y     = std::is_same_v<T_y, float> ? 4 : 8;
+        if (cc == GGML_CUDA_CC_ADA_LOVELACE && warp_size == 32 && !ids && !has_fusion &&
+            ncols >= 128 * align_elems &&
+            (ncols % align_elems == 0) && (stride_row % align_elems == 0) &&
+            (stride_col_y % align_y == 0) &&
+            (stride_channel_x % align_elems == 0) && (stride_channel_y % align_y == 0) &&
+            (stride_sample_x  % align_elems == 0) && (stride_sample_y  % align_y == 0) &&
+            (((uintptr_t) x & 15) == 0) && (((uintptr_t) y & 15) == 0)) {
+            const dim3 gdims(nrows, nchannels_dst, nsamples_or_ntokens);
+            const bool use_bs128 = (ncols < 256 * align_elems) || (std::is_same_v<T, float> && nrows <= 256 && ncols <= 2048);
+            if (!use_bs128) {
+                const ggml_cuda_kernel_launch_params lp(gdims, dim3(256, 1, 1), 0, stream);
+                ggml_cuda_kernel_launch(mul_mat_vec_f_vec4<T, ncols_dst, 256, T_y>, lp,
+                    x, y, dst, (int) ncols, (int) stride_row, (int) stride_col_y, (int) stride_col_dst,
+                    channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
+                    sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
+            } else {
+                const ggml_cuda_kernel_launch_params lp(gdims, dim3(128, 1, 1), 0, stream);
+                ggml_cuda_kernel_launch(mul_mat_vec_f_vec4<T, ncols_dst, 128, T_y>, lp,
+                    x, y, dst, (int) ncols, (int) stride_row, (int) stride_col_y, (int) stride_col_dst,
+                    channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
+                    sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
+            }
+            return;
+        }
+    }
+
+    const int nwarps_best   = block_size_best / warp_size;
+    const int nbytes_shared = nwarps_best > 1 ? (has_fusion ? 2 : ncols_dst) * nwarps_best * sizeof(float) : 0;
     const dim3 block_nums(nrows, nchannels_dst, nsamples_or_ntokens);
     const dim3 block_dims(block_size_best, 1, 1);
     switch (block_size_best) {
