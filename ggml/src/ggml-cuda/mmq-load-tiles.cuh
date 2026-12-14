@@ -1389,13 +1389,13 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
 #else
             const uint2 grid_pos = ((const uint2*)iq2xxs_grid)[aux8[l]];
 #endif
-            const uint32_t signs = unpack_ksigns(aux32 >> (7 * l));
+            const uint32_t s8 = iq_unpack_ksigns_byte(aux32 >> (7 * l));
 
-            const int signs0 = __vcmpne4(signs & 0x08040201, 0);
-            const int grid0 = __vsub4(grid_pos.x ^ signs0, signs0);
+            const uint32_t signs0 = iq_expand_signs4(s8 & 0x0Fu);
+            const int grid0 = iq_apply_signs4(grid_pos.x, signs0);
 
-            const int signs1 = __vcmpne4(signs & 0x80402010, 0);
-            const int grid1 = __vsub4(grid_pos.y ^ signs1, signs1);
+            const uint32_t signs1 = iq_expand_signs4(s8 >> 4);
+            const int grid1 = iq_apply_signs4(grid_pos.y, signs1);
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
             x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid0;
@@ -1463,13 +1463,13 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
 #else
             const uint2 grid_pos = ((const uint2*)iq2xs_grid)[q2[l] & 0x1FF];
 #endif
-            const uint32_t signs = unpack_ksigns(q2[l] >> 9);
+            const uint32_t s8 = iq_unpack_ksigns_byte(q2[l] >> 9);
 
-            const int signs0 = __vcmpne4(signs & 0x08040201, 0);
-            const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
+            const uint32_t signs0 = iq_expand_signs4(s8 & 0x0Fu);
+            const int grid_l = iq_apply_signs4(grid_pos.x, signs0);
 
-            const int signs1 = __vcmpne4(signs & 0x80402010, 0);
-            const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+            const uint32_t signs1 = iq_expand_signs4(s8 >> 4);
+            const int grid_h = iq_apply_signs4(grid_pos.y, signs1);
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
             x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid_l;
@@ -1527,8 +1527,7 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
 
         const int qh = bxi->qh[kqsx];
 
-        const int       signs_packed_32 = get_int_b2(bxi->qs, QK_K/32 + kqsx);
-        const uint8_t * signs_packed_8  = (const uint8_t *) &signs_packed_32;
+        const uint32_t signs_packed_32 = (uint32_t) get_int_b2(bxi->qs, QK_K/32 + kqsx);
 
 #pragma unroll
         for (int l = 0; l < QR2_S; ++l) {
@@ -1540,18 +1539,18 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
                     return ((const uint2 *) iq2s_grid)[qs[l] | ((qh << (8-2*l)) & 0x300)];
                 }
             }();
-            const int signs0 = __vcmpne4(((signs_packed_8[l] & 0x03) << 7) | ((signs_packed_8[l] & 0x0C) << 21), 0x00000000);
-            const int signs1 = __vcmpne4(((signs_packed_8[l] & 0x30) << 3) | ((signs_packed_8[l] & 0xC0) << 17), 0x00000000);
-            const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
-            const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+            const uint32_t signs0 = iq_expand_signs4((signs_packed_32 >> (8 * l + 0)) & 0x0Fu);
+            const uint32_t signs1 = iq_expand_signs4((signs_packed_32 >> (8 * l + 4)) & 0x0Fu);
+            const int grid_l = iq_apply_signs4(grid_pos.x, signs0);
+            const int grid_h = iq_apply_signs4(grid_pos.y, signs1);
 #else
-            const int * grid_pos = (const int *)(iq2s_grid + (qs[l] | ((qh << (8-2*l)) & 0x300)));
+            const uint2 grid_pos = ((const uint2 *) iq2s_grid)[qs[l] | ((qh << (8-2*l)) & 0x300)];
 
-            const int signs0 = __vcmpne4(((signs_packed_8[l] & 0x03) << 7) | ((signs_packed_8[l] & 0x0C) << 21), 0x00000000);
-            const int signs1 = __vcmpne4(((signs_packed_8[l] & 0x30) << 3) | ((signs_packed_8[l] & 0xC0) << 17), 0x00000000);
+            const uint32_t signs0 = iq_expand_signs4((signs_packed_32 >> (8 * l + 0)) & 0x0Fu);
+            const uint32_t signs1 = iq_expand_signs4((signs_packed_32 >> (8 * l + 4)) & 0x0Fu);
 
-            const int grid_l = __vsub4(grid_pos[0] ^ signs0, signs0);
-            const int grid_h = __vsub4(grid_pos[1] ^ signs1, signs1);
+            const int grid_l = iq_apply_signs4(grid_pos.x, signs0);
+            const int grid_h = iq_apply_signs4(grid_pos.y, signs1);
 #endif
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
@@ -1624,13 +1623,13 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
 #else
             const int2 grid_pos = make_int2(iq3xxs_grid[q3[2*l+0]], iq3xxs_grid[q3[2*l+1]]);
 #endif
-            const uint32_t signs = unpack_ksigns(aux32 >> (7*l));
+            const uint32_t s8 = iq_unpack_ksigns_byte(aux32 >> (7*l));
 
-            const int signs0 = __vcmpne4(signs & 0x08040201, 0);
-            const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
+            const uint32_t signs0 = iq_expand_signs4(s8 & 0x0Fu);
+            const int grid_l = iq_apply_signs4((uint32_t) grid_pos.x, signs0);
 
-            const int signs1 = __vcmpne4(signs & 0x80402010, 0);
-            const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+            const uint32_t signs1 = iq_expand_signs4(s8 >> 4);
+            const int grid_h = iq_apply_signs4((uint32_t) grid_pos.y, signs1);
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
             x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid_l;
@@ -1687,35 +1686,34 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
 
         const int qh = bxi->qh[kqsx];
 
-        const int       signs_packed_32 = get_int_b2(bxi->signs, kqsx);
-        const uint8_t * signs_packed_8  = (const uint8_t *) &signs_packed_32;
+        const uint32_t signs_packed_32 = (uint32_t) get_int_b2(bxi->signs, kqsx);
 
 #pragma unroll
         for (int l = 0; l < QR3_S; ++l) {
 #if defined(AMPERE_MMA_AVAILABLE)
-            const int2 grid_pos = [&]() {
+            const uint2 grid_pos = [&]() {
                 if constexpr (ggml_cuda_mmq_get_iq_lut_words(type, J) > 0) {
                     const uint32_t * lut = (const uint32_t *) (x_tile + I*sram_stride);
-                    return make_int2(
+                    return make_uint2(
                         lut[qs[2*l+0] | ((qh << (8 - 2*l)) & 0x100)],
                         lut[qs[2*l+1] | ((qh << (7 - 2*l)) & 0x100)]);
                 } else {
-                    return make_int2(
+                    return make_uint2(
                         iq3s_grid[qs[2*l+0] | ((qh << (8 - 2*l)) & 0x100)],
                         iq3s_grid[qs[2*l+1] | ((qh << (7 - 2*l)) & 0x100)]);
                 }
             }();
 #else
-            const int2 grid_pos = make_int2(
+            const uint2 grid_pos = make_uint2(
                 iq3s_grid[qs[2*l+0] | ((qh << (8 - 2*l)) & 0x100)],
                 iq3s_grid[qs[2*l+1] | ((qh << (7 - 2*l)) & 0x100)]);
 #endif
 
-            const int signs0 = __vcmpne4(((signs_packed_8[l] & 0x03) << 7) | ((signs_packed_8[l] & 0x0C) << 21), 0x00000000);
-            const int signs1 = __vcmpne4(((signs_packed_8[l] & 0x30) << 3) | ((signs_packed_8[l] & 0xC0) << 17), 0x00000000);
+            const uint32_t signs0 = iq_expand_signs4((signs_packed_32 >> (8 * l + 0)) & 0x0Fu);
+            const uint32_t signs1 = iq_expand_signs4((signs_packed_32 >> (8 * l + 4)) & 0x0Fu);
 
-            const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
-            const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+            const int grid_l = iq_apply_signs4(grid_pos.x, signs0);
+            const int grid_h = iq_apply_signs4(grid_pos.y, signs1);
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
             x_qs[i*sram_stride + 8*kqsx + (2*l+0)] = grid_l;

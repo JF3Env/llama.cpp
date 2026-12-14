@@ -853,12 +853,12 @@ static __device__ __forceinline__ float mmvq_vec_dot_iq_smem_u(
 #pragma unroll
         for (int k0 = 0; k0 < 8; k0 += 2) {
             const uint2 grid_pos = s_lut2[aux8[k0/2]];
-            const uint32_t signs = unpack_ksigns(aux32 >> (7 * k0 / 2));
-            const int signs0 = __vcmpne4(signs & 0x08040201, 0);
-            const int grid0 = __vsub4(grid_pos.x ^ signs0, signs0);
+            const uint32_t s8 = iq_unpack_ksigns_byte(aux32 >> (7 * k0 / 2));
+            const uint32_t signs0 = iq_expand_signs4(s8 & 0x0Fu);
+            const int grid0 = iq_apply_signs4(grid_pos.x, signs0);
             sumi = ggml_cuda_dp4a(grid0, u[k0 + 0], sumi);
-            const int signs1 = __vcmpne4(signs & 0x80402010, 0);
-            const int grid1 = __vsub4(grid_pos.y ^ signs1, signs1);
+            const uint32_t signs1 = iq_expand_signs4(s8 >> 4);
+            const int grid1 = iq_apply_signs4(grid_pos.y, signs1);
             sumi = ggml_cuda_dp4a(grid1, u[k0 + 1], sumi);
         }
         const int ls = aux32 >> 27 | 1;
@@ -876,11 +876,11 @@ static __device__ __forceinline__ float mmvq_vec_dot_iq_smem_u(
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
             const uint2 grid_pos = s_lut2[q2[l0/2] & 0x1FF];
-            const uint32_t signs = unpack_ksigns(q2[l0/2] >> 9);
-            const int signs0 = __vcmpne4(signs & 0x08040201, 0);
-            const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
-            const int signs1 = __vcmpne4(signs & 0x80402010, 0);
-            const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+            const uint32_t s8 = iq_unpack_ksigns_byte(q2[l0/2] >> 9);
+            const uint32_t signs0 = iq_expand_signs4(s8 & 0x0Fu);
+            const int grid_l = iq_apply_signs4(grid_pos.x, signs0);
+            const uint32_t signs1 = iq_expand_signs4(s8 >> 4);
+            const int grid_h = iq_apply_signs4(grid_pos.y, signs1);
             if (l0 < 4) {
                 sumi0 = ggml_cuda_dp4a(grid_l, u[l0 + 0], sumi0);
                 sumi0 = ggml_cuda_dp4a(grid_h, u[l0 + 1], sumi0);
@@ -897,8 +897,7 @@ static __device__ __forceinline__ float mmvq_vec_dot_iq_smem_u(
         const int qs_packed = get_int_b2(bq2->qs, kqs/2);
         const uint8_t * qs = (const uint8_t *) &qs_packed;
         const int qh = bq2->qh[kqs/2];
-        const int signs_packed_32 = get_int_b2(bq2->qs, QK_K/32 + kqs/2);
-        const uint8_t * signs_packed_8 = (const uint8_t *) &signs_packed_32;
+        const uint32_t signs_packed_32 = (uint32_t) get_int_b2(bq2->qs, QK_K/32 + kqs/2);
         const int ls0 = bq2->scales[kqs/2] & 0x0F;
         const int ls1 = bq2->scales[kqs/2] >> 4;
         int sumi0 = 0;
@@ -906,10 +905,10 @@ static __device__ __forceinline__ float mmvq_vec_dot_iq_smem_u(
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
             const uint2 grid_pos = s_lut2[qs[l0/2] | ((qh << (8 - l0)) & 0x300)];
-            const int signs0 = __vcmpne4(((signs_packed_8[l0/2] & 0x03) << 7) | ((signs_packed_8[l0/2] & 0x0C) << 21), 0x00000000);
-            const int signs1 = __vcmpne4(((signs_packed_8[l0/2] & 0x30) << 3) | ((signs_packed_8[l0/2] & 0xC0) << 17), 0x00000000);
-            const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
-            const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+            const uint32_t signs0 = iq_expand_signs4((signs_packed_32 >> (4 * l0 + 0)) & 0x0Fu);
+            const uint32_t signs1 = iq_expand_signs4((signs_packed_32 >> (4 * l0 + 4)) & 0x0Fu);
+            const int grid_l = iq_apply_signs4(grid_pos.x, signs0);
+            const int grid_h = iq_apply_signs4(grid_pos.y, signs1);
             if (l0 < 4) {
                 sumi0 = ggml_cuda_dp4a(grid_l, u[l0 + 0], sumi0);
                 sumi0 = ggml_cuda_dp4a(grid_h, u[l0 + 1], sumi0);
@@ -928,13 +927,13 @@ static __device__ __forceinline__ float mmvq_vec_dot_iq_smem_u(
         int sumi = 0;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
-            const int grid_l0 = s_lut[q3[l0 + 0]];
-            const int grid_h0 = s_lut[q3[l0 + 1]];
-            const uint32_t signs = unpack_ksigns(aux32 >> (7*l0/2));
-            const int signs0 = __vcmpne4(signs & 0x08040201, 0);
-            const int grid_l = __vsub4(grid_l0 ^ signs0, signs0);
-            const int signs1 = __vcmpne4(signs & 0x80402010, 0);
-            const int grid_h = __vsub4(grid_h0 ^ signs1, signs1);
+            const uint32_t grid_l0 = s_lut[q3[l0 + 0]];
+            const uint32_t grid_h0 = s_lut[q3[l0 + 1]];
+            const uint32_t s8 = iq_unpack_ksigns_byte(aux32 >> (7*l0/2));
+            const uint32_t signs0 = iq_expand_signs4(s8 & 0x0Fu);
+            const int grid_l = iq_apply_signs4(grid_l0, signs0);
+            const uint32_t signs1 = iq_expand_signs4(s8 >> 4);
+            const int grid_h = iq_apply_signs4(grid_h0, signs1);
             sumi = ggml_cuda_dp4a(grid_l, u[l0 + 0], sumi);
             sumi = ggml_cuda_dp4a(grid_h, u[l0 + 1], sumi);
         }
@@ -946,17 +945,16 @@ static __device__ __forceinline__ float mmvq_vec_dot_iq_smem_u(
         const int2 qs_packed = make_int2(get_int_b2(bq3->qs, kqs + 0), get_int_b2(bq3->qs, kqs + 1));
         const uint8_t * qs = (const uint8_t *) &qs_packed;
         const int qh = bq3->qh[kqs/2];
-        const int signs_packed_32 = get_int_b2(bq3->signs, kqs/2);
-        const uint8_t * signs_packed_8 = (const uint8_t *) &signs_packed_32;
+        const uint32_t signs_packed_32 = (uint32_t) get_int_b2(bq3->signs, kqs/2);
         int sumi = 0;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
-            const int grid_l0 = s_lut[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)];
-            const int grid_h0 = s_lut[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)];
-            const int signs0 = __vcmpne4(((signs_packed_8[l0/2] & 0x03) << 7) | ((signs_packed_8[l0/2] & 0x0C) << 21), 0x00000000);
-            const int signs1 = __vcmpne4(((signs_packed_8[l0/2] & 0x30) << 3) | ((signs_packed_8[l0/2] & 0xC0) << 17), 0x00000000);
-            const int grid_l = __vsub4(grid_l0 ^ signs0, signs0);
-            const int grid_h = __vsub4(grid_h0 ^ signs1, signs1);
+            const uint32_t grid_l0 = s_lut[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)];
+            const uint32_t grid_h0 = s_lut[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)];
+            const uint32_t signs0 = iq_expand_signs4((signs_packed_32 >> (4 * l0 + 0)) & 0x0Fu);
+            const uint32_t signs1 = iq_expand_signs4((signs_packed_32 >> (4 * l0 + 4)) & 0x0Fu);
+            const int grid_l = iq_apply_signs4(grid_l0, signs0);
+            const int grid_h = iq_apply_signs4(grid_h0, signs1);
             sumi = ggml_cuda_dp4a(grid_l, u[l0 + 0], sumi);
             sumi = ggml_cuda_dp4a(grid_h, u[l0 + 1], sumi);
         }
