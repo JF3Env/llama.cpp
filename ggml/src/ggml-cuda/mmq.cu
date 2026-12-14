@@ -143,7 +143,7 @@ ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_prec prec
 // Tile width in ne11 (dense) / ne12 (MoE) direction with the fewest tiles that fits into shared memory, 0 if there is none.
 static int ggml_cuda_mmq_get_J_best(
         const ggml_type type, const int64_t ncols, const bool fallback, const int cc, const size_t smpbo, const ggml_prec prec_src1,
-        int * nthreads_best = nullptr) {
+        int * nthreads_best = nullptr, const int64_t nrows_x = 0, const int64_t nchannels = 1, const int nsm = 0, const bool is_fusion = false) {
     int J_best        = 0;
     int ntiles_J_best = INT_MAX;
 
@@ -165,6 +165,47 @@ static int ggml_cuda_mmq_get_J_best(
                 *nthreads_best = config.nthreads;
             }
             ntiles_J_best = ntiles_x;
+        }
+    }
+
+    // On Ada Lovelace (sm_89), when a dense matrix produces very few output tiles at J_best
+    // (ntiles * 2 < nsm), large J forces heavy Stream-K splitting, tmp_fixup traffic, or idle SMs.
+    // - Unfused: step J=128 -> J=64 (e.g. Qwen4 Q8_0 [260,8192] / [64,2048], pp128 small dense projections).
+    // - Fused gate+up+GLU (no Stream-K): step J down (down to 32) until ntiles * 2 >= nsm so a single
+    //   fused wave (32..46 CTAs) replaces 2x Stream-K + 2x fixup + GLU (e.g. Qwen4 Q5_K shexp pp128/256/512).
+    if (cc == GGML_CUDA_CC_ADA_LOVELACE && nrows_x > 0 && nsm > 0 && J_best > 0) {
+        if (is_fusion) {
+            while (J_best >= 64) {
+                const ggml_cuda_mmq_config cfg = ggml_cuda_mmq_get_config(type, J_best, fallback, cc, prec_src1);
+                const int64_t nrows_tile = cfg.I / 2;
+                const int64_t nti = (nrows_x + nrows_tile - 1) / nrows_tile;
+                const int64_t ntj = (ncols + cfg.J - 1) / cfg.J;
+                if (nti * ntj * nchannels * 2 >= nsm) {
+                    break;
+                }
+                const int next_j = J_best / 2;
+                const ggml_cuda_mmq_config cfg_next = ggml_cuda_mmq_get_config(type, next_j, fallback, cc, prec_src1);
+                if (cfg_next.type == GGML_TYPE_COUNT || mmq_get_nbytes_shared(cfg_next, cc) > smpbo) {
+                    break;
+                }
+                J_best = next_j;
+                if (nthreads_best) {
+                    *nthreads_best = cfg_next.nthreads;
+                }
+            }
+        } else if (J_best == 128) {
+            const ggml_cuda_mmq_config cfg128 = ggml_cuda_mmq_get_config(type, 128, fallback, cc, prec_src1);
+            const int64_t nti = (nrows_x + cfg128.I - 1) / cfg128.I;
+            const int64_t ntiles_128 = nti * ntiles_J_best * nchannels;
+            if (ntiles_128 * 2 < nsm) {
+                const ggml_cuda_mmq_config cfg64 = ggml_cuda_mmq_get_config(type, 64, fallback, cc, prec_src1);
+                if (cfg64.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(cfg64, cc) <= smpbo) {
+                    J_best = 64;
+                    if (nthreads_best) {
+                        *nthreads_best = cfg64.nthreads;
+                    }
+                }
+            }
         }
     }
     return J_best;
@@ -264,7 +305,9 @@ void ggml_cuda_mul_mat_q(
             ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
         }
 
-        J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
+        const int nsm = ggml_cuda_info().devices[id].nsm;
+        J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best,
+            ids ? 0 : ne01, ids ? 1 : (ne12 * ne13), nsm, !ids && gate != nullptr);
     }
     GGML_ASSERT(J_best > 0);
 
@@ -575,14 +618,19 @@ bool ggml_cuda_mmq_fusion_is_efficient(
     // Same tile width as ggml_cuda_mul_mat_q; the fused kernel has no fallback and writes I/2 output rows per tile.
     const bool      fallback  = false;
     const ggml_prec prec_src1 = ggml_cuda_mmq_get_prec_src1(type, prec_requested, cc);
-    const int       J_best    = ggml_cuda_mmq_get_J_best(type, ncols, fallback, cc, smpbo, prec_src1);
+    const int       J_best    = ggml_cuda_mmq_get_J_best(type, ncols, fallback, cc, smpbo, prec_src1, nullptr, nrows_x, nchannels, nsm, true);
     if (J_best == 0) {
         return false;
     }
     const int64_t nrows_tile = ggml_cuda_mmq_get_config(type, J_best, fallback, cc, prec_src1).I / 2;
     const int64_t ntiles     = (ncols + J_best - 1)/J_best * ((nrows_x + nrows_tile - 1)/nrows_tile) * nchannels;
     // Same condition as launch_mul_mat_q uses to run the stream-k kernel with one block per tile.
+    // On Ada Lovelace (sm_89), a single fused wave (>= 65% of SMs, e.g. 32 CTAs on 46 SMs) still
+    // beats 2x Stream-K + 2x fixup + standalone GLU by eliminating fixup traffic, 2nd Y read, and GLU launches.
     const int64_t tiles_nwaves             = (ntiles + nsm - 1) / nsm;
     const int64_t tiles_efficiency_percent = 100 * ntiles / (nsm*tiles_nwaves);
+    if (cc == GGML_CUDA_CC_ADA_LOVELACE && tiles_nwaves == 1 && tiles_efficiency_percent >= 65) {
+        return true;
+    }
     return tiles_efficiency_percent >= 90;
 }
