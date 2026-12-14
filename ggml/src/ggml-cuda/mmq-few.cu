@@ -105,13 +105,22 @@ static constexpr __host__ __device__ int mmq_few_sram_stride(const ggml_type typ
     return mmq_few_unaligned(type, nunits_stage) && nchunks % 2 == 0 ? 16*(nchunks + 1) : 16*nchunks;
 }
 
+static constexpr __host__ __device__ int mmq_few_iq2_lut_stride(const ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_IQ2_XXS: return 256 + 16;
+        case GGML_TYPE_IQ2_XS:  return 512 + 16;
+        case GGML_TYPE_IQ2_S:   return 1024 + 16;
+        default:                return 0;
+    }
+}
+
 static constexpr __host__ __device__ int mmq_few_iq_lut_words(const ggml_type type) {
     switch (type) {
         case GGML_TYPE_IQ1_S:
         case GGML_TYPE_IQ1_M:   return NGRID_IQ1S;
-        case GGML_TYPE_IQ2_XXS: return 256 * 2;
-        case GGML_TYPE_IQ2_XS:  return 512 * 2;
-        case GGML_TYPE_IQ2_S:   return 1024 * 2;
+        case GGML_TYPE_IQ2_XXS: return 256 * 2 + 16;
+        case GGML_TYPE_IQ2_XS:  return 512 * 2 + 16;
+        case GGML_TYPE_IQ2_S:   return 1024 * 2 + 16;
         case GGML_TYPE_IQ3_XXS: return 256;
         case GGML_TYPE_IQ3_S:   return 512;
         default:                return 0;
@@ -623,10 +632,12 @@ static __device__ __forceinline__ void mmq_few_vec_dot_q8_0_iq4_nl(const char * 
 
 template <int ncg>
 static __device__ __forceinline__ void mmq_few_vec_dot_iq1_s(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4], const uint32_t * __restrict__ s_lut) {
-    const int t     = threadIdx.x % 4;
-    const int l_lo  = t / 2;
-    const int l_hi  = 2 + t / 2;
-    const int shift = 4 * (t & 1);
+    const int t      = threadIdx.x % 4;
+    const int l_lo   = t / 2;
+    const int l_hi   = 2 + t / 2;
+    const int shift  = 4 * (t & 1);
+    const int l_lo_3 = 3 * l_lo;
+    const int l_hi_3 = 3 * l_hi;
 
     float d[2];
 #pragma unroll
@@ -644,14 +655,14 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq1_s(const char * const 
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
             const block_iq1_s * bx = (const block_iq1_s *) x[r];
-            const int qh = bx->qh[s];
-            const int grid_lo = s_lut[bx->qs[4*s + l_lo] | (((qh >> (3*l_lo)) & 0x07) << 8)];
-            const int grid_hi = s_lut[bx->qs[4*s + l_hi] | (((qh >> (3*l_hi)) & 0x07) << 8)];
+            const uint32_t qh     = bx->qh[s];
+            const uint32_t qh_sh8 = qh << 8;
+            const int grid_lo = s_lut[bx->qs[4*s + l_lo] | ((qh_sh8 >> l_lo_3) & 0x700u)];
+            const int grid_hi = s_lut[bx->qs[4*s + l_hi] | ((qh_sh8 >> l_hi_3) & 0x700u)];
             lo[r] = (grid_lo >> shift) & 0x0F0F0F0F;
             hi[r] = (grid_hi >> shift) & 0x0F0F0F0F;
             ls[r] = ((qh >> 11) & 0x0E) + 1;
-            const float delta = -1.0f + IQ1S_DELTA - (qh & 0x8000) * (2.0f*IQ1S_DELTA/0x8000);
-            ls_delta[r] = float(ls[r]) * delta;
+            ls_delta[r] = float(ls[r]) * ((qh & 0x8000u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA));
         }
         mmq_few_mma_add<GGML_TYPE_IQ1_S>(lo, hi, ls, yf, s, sum_d);
 #pragma unroll
@@ -669,14 +680,18 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq1_s(const char * const 
 // IQ1_M: same exact int8 folding 8*(grid - 1 +- 1/8) in [-9, +9] with per-8-element shift bit and per-16-element scales.
 template <int ncg>
 static __device__ __forceinline__ void mmq_few_vec_dot_iq1_m(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4], const uint32_t * __restrict__ s_lut) {
-    const int t     = threadIdx.x % 4;
-    const int l_lo  = t / 2;
-    const int l_hi  = 2 + t / 2;
-    const int shift = 4 * (t & 1);
+    const int t      = threadIdx.x % 4;
+    const int l_lo   = t / 2;
+    const int l_hi   = 2 + t / 2;
+    const int shift  = 4 * (t & 1);
+    const int l_lo_8 = 8 * l_lo;
+    const int l_hi_8 = 8 * l_hi;
+    const int l_lo_4 = 4 * l_lo;
 
-    float d[2];
-    int   sc_lo_w[2];
-    int   sc_hi_w[2];
+    float    d[2];
+    int      sc_lo_w[2];
+    int      sc_hi_w[2];
+    uint32_t qh_pair[2];
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
         const block_iq1_m * bx = (const block_iq1_m *) x[r];
@@ -696,12 +711,18 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq1_m(const char * const 
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
             const block_iq1_m * bx = (const block_iq1_m *) x[r];
-            const int qh_lo   = bx->qh[2*s + 0] >> (4 * l_lo);
-            const int qh_hi   = bx->qh[2*s + 1] >> (4 * l_lo);
-            const int grid_lo = s_lut[bx->qs[4*s + l_lo] | ((qh_lo & 0x07) << 8)];
-            const int grid_hi = s_lut[bx->qs[4*s + l_hi] | ((qh_hi & 0x07) << 8)];
-            const int bias_lo = (qh_lo & 0x08) ? 0x09090909 : 0x07070707;
-            const int bias_hi = (qh_hi & 0x08) ? 0x09090909 : 0x07070707;
+            // block_iq1_m is 56B (4B-aligned) and mmq-few guarantees 4B alignment for IQ1_M.
+            const uint32_t qs32 = ((const uint32_t *) bx->qs)[s];
+            if ((s & 1) == 0) {
+                qh_pair[r] = ((const uint32_t *) bx->qh)[s >> 1];
+            }
+            const uint32_t qh16  = (s & 1) == 0 ? qh_pair[r] : (qh_pair[r] >> 16);
+            const uint32_t qh_lo = (qh16 >> l_lo_4) & 0x0Fu;
+            const uint32_t qh_hi = (qh16 >> (8 + l_lo_4)) & 0x0Fu;
+            const int grid_lo = s_lut[((qs32 >> l_lo_8) & 0xFFu) | ((qh_lo & 0x07u) << 8)];
+            const int grid_hi = s_lut[((qs32 >> l_hi_8) & 0xFFu) | ((qh_hi & 0x07u) << 8)];
+            const int bias_lo = (qh_lo & 0x08u) ? 0x09090909 : 0x07070707;
+            const int bias_hi = (qh_hi & 0x08u) ? 0x09090909 : 0x07070707;
             lo[r] = __vsub4(((grid_lo >> shift) & 0x0F0F0F0F) << 3, bias_lo);
             hi[r] = __vsub4(((grid_hi >> shift) & 0x0F0F0F0F) << 3, bias_hi);
             const uint32_t sc_word = (uint32_t) (s < 4 ? sc_lo_w[r] : sc_hi_w[r]);
@@ -720,6 +741,7 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq2_xxs(const char * cons
     const int l_lo  = t / 2;
     const int l_hi  = 2 + t / 2;
     const int h     = t & 1;
+    const int h_off = h * mmq_few_iq2_lut_stride(GGML_TYPE_IQ2_XXS);
 
     float d[2];
 #pragma unroll
@@ -738,8 +760,8 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq2_xxs(const char * cons
             const block_iq2_xxs * bx = (const block_iq2_xxs *) x[r];
             const uint8_t * aux8 = (const uint8_t *) bx->qs + 8*s;
             const uint32_t aux32 = get_int_b2(bx->qs, 2*s + 1);
-            const uint32_t grid_lo  = s_lut[2*aux8[l_lo] + h];
-            const uint32_t grid_hi  = s_lut[2*aux8[l_hi] + h];
+            const uint32_t grid_lo  = s_lut[aux8[l_lo] + h_off];
+            const uint32_t grid_hi  = s_lut[aux8[l_hi] + h_off];
             const uint32_t s_lo     = iq_unpack_ksigns_byte(aux32 >> (7*l_lo));
             const uint32_t s_hi     = iq_unpack_ksigns_byte(aux32 >> (7*l_hi));
             const uint32_t mask_lo  = iq_expand_signs4((s_lo >> (4*h)) & 0x0Fu);
@@ -759,6 +781,7 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq2_xs(const char * const
     const int l_lo  = t / 2;
     const int l_hi  = 2 + t / 2;
     const int h     = t & 1;
+    const int h_off = h * mmq_few_iq2_lut_stride(GGML_TYPE_IQ2_XS);
 
     float d[2];
 #pragma unroll
@@ -775,8 +798,8 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq2_xs(const char * const
             const block_iq2_xs * bx = (const block_iq2_xs *) x[r];
             const uint16_t q2_lo = bx->qs[4*s + l_lo];
             const uint16_t q2_hi = bx->qs[4*s + l_hi];
-            const uint32_t grid_lo = s_lut[2*(q2_lo & 0x1FF) + h];
-            const uint32_t grid_hi = s_lut[2*(q2_hi & 0x1FF) + h];
+            const uint32_t grid_lo = s_lut[(q2_lo & 0x1FF) + h_off];
+            const uint32_t grid_hi = s_lut[(q2_hi & 0x1FF) + h_off];
             const uint32_t s_lo    = iq_unpack_ksigns_byte(q2_lo >> 9);
             const uint32_t s_hi    = iq_unpack_ksigns_byte(q2_hi >> 9);
             const uint32_t mask_lo = iq_expand_signs4((s_lo >> (4*h)) & 0x0Fu);
@@ -794,15 +817,32 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq2_xs(const char * const
 
 template <int ncg>
 static __device__ __forceinline__ void mmq_few_vec_dot_iq2_s(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4], const uint32_t * __restrict__ s_lut) {
-    const int t    = threadIdx.x % 4;
-    const int l_lo = t / 2;
-    const int l_hi = 2 + t / 2;
-    const int h    = t & 1;
+    const int t      = threadIdx.x % 4;
+    const int l_lo   = t / 2;
+    const int l_hi   = 2 + t / 2;
+    const int h      = t & 1;
+    const int l_lo_8 = 8 * l_lo;
+    const int l_hi_8 = 8 * l_hi;
+    const int s_lo_sh = l_lo_8 + 4 * h;
+    const int s_hi_sh = l_hi_8 + 4 * h;
+    const int h_off   = h * mmq_few_iq2_lut_stride(GGML_TYPE_IQ2_S);
 
-    float d[2];
+    float            d[2];
+    const uint32_t * base[2];
+    uint32_t         sh[2];
+    uint32_t         w_q0[2];
+    uint32_t         w_s0[2];
+    uint32_t         qh4[2];
+    uint32_t         sc4[2];
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
-        d[r] = 0.125f * __half2float(((const block_iq2_s *) x[r])->d);
+        const block_iq2_s * bx = (const block_iq2_s *) x[r];
+        d[r] = 0.125f * __half2float(bx->d);
+        const int mis = int(uintptr_t(bx->qs)) & 2;
+        base[r] = (const uint32_t *) ((const char *) bx->qs - mis);
+        sh[r]   = (uint32_t) (mis << 3);
+        w_q0[r] = base[r][0];
+        w_s0[r] = base[r][8];
     }
 
     float sum_d[ncg][4] = {{0.0f}};
@@ -811,19 +851,31 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq2_s(const char * const 
         int lo[2], hi[2], sc_lo[2], sc_hi[2];
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
-            const block_iq2_s * bx = (const block_iq2_s *) x[r];
-            const int qh = bx->qh[s];
-            const int idx_lo = bx->qs[4*s + l_lo] | ((qh << (8 - 2*l_lo)) & 0x300);
-            const int idx_hi = bx->qs[4*s + l_hi] | ((qh << (8 - 2*l_hi)) & 0x300);
-            const uint32_t grid_lo = s_lut[2*idx_lo + h];
-            const uint32_t grid_hi = s_lut[2*idx_hi + h];
-            const uint32_t sign_lo = (bx->qs[32 + 4*s + l_lo] >> (4*h)) & 0x0Fu;
-            const uint32_t sign_hi = (bx->qs[32 + 4*s + l_hi] >> (4*h)) & 0x0Fu;
-            const uint32_t mask_lo = iq_expand_signs4(sign_lo);
-            const uint32_t mask_hi = iq_expand_signs4(sign_hi);
+            if ((s & 3) == 0) {
+                const int half = s >> 2;
+                const uint32_t q0 = base[r][16 + half];
+                const uint32_t q1 = base[r][17 + half];
+                const uint32_t s0 = base[r][18 + half];
+                const uint32_t s1 = (half == 0 || sh[r] != 0u) ? base[r][19 + half] : 0u;
+                qh4[r] = __funnelshift_r(q0, q1, sh[r]);
+                sc4[r] = __funnelshift_r(s0, s1, sh[r]);
+            }
+            const uint32_t w_q1 = base[r][s + 1];
+            const uint32_t qs32 = __funnelshift_r(w_q0[r], w_q1, sh[r]);
+            w_q0[r] = w_q1;
+            const uint32_t w_s1 = base[r][9 + s];
+            const uint32_t sg32 = __funnelshift_r(w_s0[r], w_s1, sh[r]);
+            w_s0[r] = w_s1;
+            const uint32_t qh = (qh4[r] >> (8 * (s & 3))) & 0xFFu;
+            const uint32_t idx_lo  = ((qs32 >> l_lo_8) & 0xFFu) | ((qh << (8 - 2*l_lo)) & 0x300u);
+            const uint32_t idx_hi  = ((qs32 >> l_hi_8) & 0xFFu) | ((qh << (8 - 2*l_hi)) & 0x300u);
+            const uint32_t grid_lo = s_lut[idx_lo + h_off];
+            const uint32_t grid_hi = s_lut[idx_hi + h_off];
+            const uint32_t mask_lo = iq_expand_signs4((sg32 >> s_lo_sh) & 0x0Fu);
+            const uint32_t mask_hi = iq_expand_signs4((sg32 >> s_hi_sh) & 0x0Fu);
             lo[r] = iq_apply_signs4(grid_lo, mask_lo);
             hi[r] = iq_apply_signs4(grid_hi, mask_hi);
-            const int ls = bx->scales[s];
+            const uint32_t ls = (sc4[r] >> (8 * (s & 3))) & 0xFFu;
             sc_lo[r] = 2*(ls & 0x0F) + 1;
             sc_hi[r] = 2*(ls >> 4)   + 1;
         }
@@ -897,8 +949,9 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq3_s(const char * const 
             const uint32_t sign_hi = (bx->signs[4*s + k_hi/2] >> (4*(k_hi % 2))) & 0x0Fu;
             const uint32_t mask_lo = iq_expand_signs4(sign_lo);
             const uint32_t mask_hi = iq_expand_signs4(sign_hi);
-            lo[r] = iq_apply_signs4(grid_lo, mask_lo);
-            hi[r] = iq_apply_signs4(grid_hi, mask_hi);
+            // All iq3s_grid bytes are odd ({1,3,5,7,9,11,13,15}), so -g == g ^ 0xFE (exact single LOP3.LUT).
+            lo[r] = (int) (grid_lo ^ (mask_lo & 0xFEFEFEFEu));
+            hi[r] = (int) (grid_hi ^ (mask_hi & 0xFEFEFEFEu));
             ls[r] = 1 + 2*((bx->scales[s/2] >> (4*(s % 2))) & 0x0F);
         }
         mmq_few_mma_add<GGML_TYPE_IQ3_S>(lo, hi, ls, yf, s, sum_d);
@@ -1170,9 +1223,21 @@ static __global__ void mul_mat_q_few(
         } else if constexpr (type == GGML_TYPE_IQ3_S) {
             src_lut = iq3s_grid;
         }
+        constexpr int iq2_stride = mmq_few_iq2_lut_stride(type);
+        if constexpr (iq2_stride > 0) {
+            constexpr int lut_n = iq2_stride - 16;
+            const uint2 * src_lut2 = (const uint2 *) src_lut;
 #pragma unroll 4
-        for (int l = threadIdx.y*warp_size + threadIdx.x; l < iq_lut_words; l += nwarps*warp_size) {
-            s_lut[l] = src_lut[l];
+            for (int l = threadIdx.y*warp_size + threadIdx.x; l < lut_n; l += nwarps*warp_size) {
+                const uint2 v = src_lut2[l];
+                s_lut[l]              = v.x;
+                s_lut[iq2_stride + l] = v.y;
+            }
+        } else {
+#pragma unroll 4
+            for (int l = threadIdx.y*warp_size + threadIdx.x; l < iq_lut_words; l += nwarps*warp_size) {
+                s_lut[l] = src_lut[l];
+            }
         }
         __syncthreads();
     }
