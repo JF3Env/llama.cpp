@@ -93,6 +93,11 @@ void ggml_cuda_op_xielu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node, void * q8_1_dst = nullptr);
 
+void ggml_cuda_op_unary_mul_strided_cont(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * cont_src,
+        ggml_tensor * unary_node, ggml_tensor * mul_node,
+        int64_t ne0_2d, int64_t nb01_2d, void * q8_1_dst = nullptr);
+
 void ggml_cuda_op_scale_silu_fused(ggml_backend_cuda_context & ctx, ggml_tensor * scale_node, ggml_tensor * silu_node, bool write_scale_dst, void * q8_1_dst = nullptr);
 
 void ggml_cuda_op_sigmoid_bcast_mul_add(ggml_backend_cuda_context & ctx, const ggml_tensor * gate_in, const ggml_tensor * shexp, const ggml_tensor * moe_out, ggml_tensor * dst);
