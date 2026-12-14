@@ -320,18 +320,25 @@ static void get_rows_cuda_float(
     if constexpr (std::is_same<src0_t, dst_t>::value) {
         constexpr int VEC = 16 / sizeof(dst_t);
         const int64_t ne00v = ne00 / VEC;
-        const int64_t vec_block_num_y = (ne00v + CUDA_GET_ROWS_BLOCK_SIZE - 1) / CUDA_GET_ROWS_BLOCK_SIZE;
-        const bool enough_blocks = vec_block_num_y * ne10 * ne11 * ne12 >= 128;
-        const bool can_vec = VEC > 1 && enough_blocks &&
+        const bool can_vec = VEC > 1 && ne00v > 0 &&
             (ne00 % VEC == 0) &&
             (nb01 % 16 == 0) && (nb02 % 16 == 0) && (nb03 % 16 == 0) &&
             (nb1  % 16 == 0) && (nb2  % 16 == 0) && (nb3  % 16 == 0) &&
             (((uintptr_t) src0_d) % 16 == 0) && (((uintptr_t) dst_d) % 16 == 0);
 
         if (can_vec) {
-            const int block_num_y = vec_block_num_y;
+            int vec_bs = CUDA_GET_ROWS_BLOCK_SIZE;
+            if (ne10 * ne11 * ne12 < 16) {
+                if (ne00v <= 1024) {
+                    vec_bs = 64;
+                } else if (ne00v <= 16384) {
+                    vec_bs = 128;
+                }
+            }
+            const int block_num_y = (int) ((ne00v + vec_bs - 1) / vec_bs);
+            const dim3 vec_block_dims(vec_bs, 1, 1);
             const dim3 block_nums(ne10, MIN(block_num_y, UINT16_MAX), MIN(ne11*ne12, UINT16_MAX));
-            const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{block_nums, block_dims, 0, stream};
+            const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{block_nums, vec_block_dims, 0, stream};
             ggml_cuda_kernel_launch(k_get_rows_float_vec<dst_t>, launch_params,
                 (const dst_t *) src0_d, src1_d, dst_d,
                 ne00v, ne11, ne12_fdv,

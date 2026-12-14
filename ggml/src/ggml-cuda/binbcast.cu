@@ -27,6 +27,35 @@ static __device__ __forceinline__ float op_div(const float a, const float b) {
     return a / b;
 }
 
+template <float (*bin_op)(const float, const float), typename... src1_ptrs>
+static __global__ void k_bin_contig_f32_vec4(
+        const float4 * src0, const float4 * src1, float4 * dst, const uint32_t ne04, src1_ptrs... src1s) {
+    ggml_cuda_pdl_lc();
+    const uint32_t i = blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= ne04) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+    float4 r = src0[i];
+    if constexpr (sizeof...(src1_ptrs) > 0) {
+        auto apply = [&](const float * p) {
+            const float4 b = ((const float4 *) p)[i];
+            r.x = bin_op(r.x, b.x);
+            r.y = bin_op(r.y, b.y);
+            r.z = bin_op(r.z, b.z);
+            r.w = bin_op(r.w, b.w);
+        };
+        (..., apply(src1s));
+    } else {
+        const float4 b = src1[i];
+        r.x = bin_op(r.x, b.x);
+        r.y = bin_op(r.y, b.y);
+        r.z = bin_op(r.z, b.z);
+        r.w = bin_op(r.w, b.w);
+    }
+    dst[i] = r;
+}
+
 template <float (*bin_op)(const float, const float),
           typename src0_t,
           typename src1_t,
@@ -309,6 +338,24 @@ static void launch_bin_bcast_pack(const ggml_tensor * src0, const ggml_tensor * 
         GGML_ASSERT(nb13 % sizeof(src1_t) == 0);
 
         GGML_ASSERT(ne2 * ne3 <= std::numeric_limits<unsigned int>::max());
+
+        if constexpr (std::is_same_v<src0_t, float> && std::is_same_v<src1_t, float> && std::is_same_v<dst_t, float>) {
+            const bool all_extra_aligned = (((((uintptr_t) dst->src[I + 1]->data) & 15) == 0) && ...);
+            if (src0_dd != nullptr && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) &&
+                    ne1 == 1 && ne2 == 1 && ne3 == 1 && cne1[0] == ne0 &&
+                    s00 == 1 && s10 == 1 && ne0 > 0 && (ne0 % 4) == 0 &&
+                    (((uintptr_t) src0_dd) & 15) == 0 && (((uintptr_t) src1_dd) & 15) == 0 &&
+                    (((uintptr_t) dst_dd) & 15) == 0 && all_extra_aligned) {
+                const uint32_t ne04 = (uint32_t) (ne0 / 4);
+                const uint32_t bs = ne04 <= 1024 ? 64 : (ne04 <= 16384 ? 128 : 256);
+                const uint32_t nb = (ne04 + bs - 1) / bs;
+                const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(dim3(nb, 1, 1), dim3(bs, 1, 1), 0, stream);
+                ggml_cuda_kernel_launch(k_bin_contig_f32_vec4<bin_op, type_for_index<const float *, I>...>, launch_params,
+                    (const float4 *) src0_dd, (const float4 *) src1_dd, (float4 *) dst_dd, ne04,
+                    (const float *) dst->src[I + 1]->data...);
+                return;
+            }
+        }
 
         const int block_size = 128;
 
