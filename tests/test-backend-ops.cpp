@@ -15294,6 +15294,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // For issue 27873
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 1, 1, false, 1, 8192, 4096));
 
+    // Multi-column short-K MMVQ coverage (nrows >= 256, ncols = 2..8, K = 256/512) exercising half_warp and 1-warp-per-row paths
+    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q6_K,
+                           GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ4_XS}) {
+        for (int n : {2, 3, 4, 5, 8}) {
+            for (int k : {256, 512}) {
+                test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 256, n, k, {1, 1}, {1, 1}));
+            }
+        }
+    }
+
     for (int k : {1, 63, 65}) {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 1, 1, false, 8, 16, k));
     }
