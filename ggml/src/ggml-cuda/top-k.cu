@@ -248,6 +248,202 @@ static __global__ void top_k_radix_gather(
     }
 }
 
+static __global__ void top_k_iota_kernel(int * __restrict__ dst, const int k, const int64_t nrows) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+    const int64_t row_stride = (int64_t) gridDim.y;
+    for (int64_t row = blockIdx.y; row < nrows; row += row_stride) {
+        int * row_dst = dst + row * k;
+        for (int col = blockIdx.x * blockDim.x + threadIdx.x; col < k; col += gridDim.x * blockDim.x) {
+            row_dst[col] = col;
+        }
+    }
+}
+
+// Single-block in-register 4-pass 8-bit MSB radix Top-K for ncols <= BLOCK_SIZE * IPT.
+// Eliminates multi-kernel CUB DeviceTopK / global radix histogram traffic and emits
+// the k selected column indices in strictly ascending column order (lowest index wins ties),
+// allowing downstream top_k_rows_kernel_cub_sort to bypass its BlockRadixSort pass.
+template <int BLOCK_SIZE, int IPT>
+static __global__ void top_k_block_radix_kernel(
+        const float * __restrict__ src,
+        int * __restrict__ dst,
+        const int     ncols,
+        const int64_t nrows,
+        const int     k) {
+    constexpr int NBINS      = 256;
+    constexpr int NWARPS     = BLOCK_SIZE / 32;
+    constexpr int BIN_WARPS  = NBINS / 32;
+    static_assert(BLOCK_SIZE >= NBINS && BLOCK_SIZE % 32 == 0, "BLOCK_SIZE must be a multiple of 32 and >= 256");
+
+    ggml_cuda_pdl_lc();
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    __shared__ int s_hist[NBINS];
+    __shared__ int s_warp[BIN_WARPS];
+    __shared__ int s_sel_bin;
+    __shared__ int s_sel_excl;
+    __shared__ int s_gt[2][NWARPS];
+    __shared__ int s_eq[2][NWARPS];
+
+    ggml_cuda_pdl_sync();
+
+    for (int64_t row = blockIdx.x; row < nrows; row += gridDim.x) {
+        const float * row_src = src + row * ncols;
+        int         * row_dst = dst + row * k;
+
+        uint32_t keys[IPT];
+#pragma unroll
+        for (int i = 0; i < IPT; ++i) {
+            if (i * BLOCK_SIZE >= ncols) {
+                break;
+            }
+            const int col = tid + i * BLOCK_SIZE;
+            keys[i] = (col < ncols) ? top_k_float_to_ordered(row_src[col]) : 0u;
+        }
+
+        uint32_t prefix      = 0u;
+        uint32_t prefix_mask = 0u;
+        int      rem_k       = k;
+
+#pragma unroll
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            if (tid < NBINS) {
+                s_hist[tid] = 0;
+            }
+            __syncthreads();
+
+#pragma unroll
+            for (int i = 0; i < IPT; ++i) {
+                if (i * BLOCK_SIZE >= ncols) {
+                    break;
+                }
+                const int col = tid + i * BLOCK_SIZE;
+                if (col < ncols && (keys[i] & prefix_mask) == prefix) {
+                    const uint32_t bin = (keys[i] >> shift) & 255u;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+                    const uint32_t peers  = __match_any_sync(__activemask(), bin);
+                    const int      leader = __ffs(peers) - 1;
+                    if (lane == leader) {
+                        atomicAdd(&s_hist[bin], __popc(peers));
+                    }
+#else
+                    atomicAdd(&s_hist[bin], 1);
+#endif
+                }
+            }
+            __syncthreads();
+
+            // Descending suffix scan over bins 255..0: thread tid < 256 handles bin (255 - tid).
+            int c    = 0;
+            int wsum = 0;
+            if (tid < NBINS) {
+                c    = s_hist[255 - tid];
+                wsum = c;
+#pragma unroll
+                for (int off = 1; off < 32; off <<= 1) {
+                    const int v = ggml_cuda_shfl_up(wsum, off, 32);
+                    if (lane >= off) {
+                        wsum += v;
+                    }
+                }
+                if (lane == 31) {
+                    s_warp[warp] = wsum;
+                }
+            }
+            __syncthreads();
+
+            if (warp == 0) {
+                const int wc = (lane < BIN_WARPS) ? s_warp[lane] : 0;
+                int wscan = wc;
+#pragma unroll
+                for (int off = 1; off < BIN_WARPS; off <<= 1) {
+                    const int v = ggml_cuda_shfl_up(wscan, off, 32);
+                    if (lane >= off) {
+                        wscan += v;
+                    }
+                }
+                if (lane < BIN_WARPS) {
+                    s_warp[lane] = wscan - wc;
+                }
+            }
+            __syncthreads();
+
+            if (tid < NBINS) {
+                const int incl = wsum + s_warp[warp];
+                const int excl = incl - c;
+                if (excl < rem_k && incl >= rem_k) {
+                    s_sel_bin  = 255 - tid;
+                    s_sel_excl = excl;
+                }
+            }
+            __syncthreads();
+
+            rem_k       -= s_sel_excl;
+            prefix      |= ((uint32_t) s_sel_bin << shift);
+            prefix_mask |= (255u << shift);
+        }
+
+        const uint32_t threshold = prefix;
+        int out_pos  = 0;
+        int ties_rem = rem_k;
+
+#pragma unroll
+        for (int i = 0; i < IPT; ++i) {
+            if (i * BLOCK_SIZE >= ncols || out_pos >= k) {
+                break;
+            }
+            const int  col   = tid + i * BLOCK_SIZE;
+            const bool valid = col < ncols;
+            const bool is_gt = valid && (keys[i] > threshold);
+            const bool is_eq = valid && (keys[i] == threshold);
+
+            const uint32_t gt_mask = ggml_cuda_ballot(is_gt);
+            const uint32_t eq_mask = ggml_cuda_ballot(is_eq);
+            const int      buf     = i & 1;
+            if (lane == 0) {
+                s_gt[buf][warp] = ggml_cuda_popc(gt_mask);
+                s_eq[buf][warp] = ggml_cuda_popc(eq_mask);
+            }
+            __syncthreads();
+
+            int eq_before   = 0;
+            int keep_before = 0;
+            int eq_total    = 0;
+            int keep_total  = 0;
+#pragma unroll
+            for (int w = 0; w < NWARPS; ++w) {
+                const int wg  = s_gt[buf][w];
+                const int we  = s_eq[buf][w];
+                const int rem = ties_rem - eq_total;
+                const int wke = rem > 0 ? (we < rem ? we : rem) : 0;
+                if (w < warp) {
+                    eq_before   += we;
+                    keep_before += wg + wke;
+                }
+                eq_total   += we;
+                keep_total += wg + wke;
+            }
+
+            const int  eq_in_warp = ggml_cuda_popc(eq_mask & ((1u << lane) - 1u));
+            const bool keep       = is_gt || (is_eq && (eq_before + eq_in_warp < ties_rem));
+            const uint32_t k_mask = ggml_cuda_ballot(keep);
+            if (keep) {
+                const int pos = out_pos + keep_before + ggml_cuda_popc(k_mask & ((1u << lane) - 1u));
+                row_dst[pos] = col;
+            }
+            out_pos  += keep_total;
+            ties_rem  = ties_rem > eq_total ? (ties_rem - eq_total) : 0;
+        }
+
+        if (row + gridDim.x < nrows) {
+            __syncthreads();
+        }
+    }
+}
+
 static void top_k_radix_cuda(
         ggml_cuda_pool & pool,
         const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
@@ -333,7 +529,53 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t    k     = dst->ne[0];
     ggml_cuda_pool & pool  = ctx.pool();
 
+    if (k <= 0 || nrows <= 0) {
+        return;
+    }
+
+    if (k >= ncols) {
+        const int block_size = 256;
+        const dim3 grid_dims((unsigned int) std::min<int64_t>((k + block_size - 1) / block_size, 65535),
+                             (unsigned int) std::min<int64_t>(nrows, 65535), 1);
+        const ggml_cuda_kernel_launch_params lp(grid_dims, dim3(block_size, 1, 1), 0, stream);
+        ggml_cuda_kernel_launch(top_k_iota_kernel, lp, dst_d, (int) k, nrows);
+        return;
+    }
+
     const int device = ggml_cuda_get_device();
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // Single-block in-register 4-pass radix Top-K for ncols <= 8192: replaces 4-kernel CUB DeviceTopK
+    // (small nrows) and 10-kernel global radix select (multi-row) with 1 zero-temp-storage launch
+    // whose output is sorted in ascending column order.
+    if (ncols <= 8192 && ggml_cuda_info().devices[device].warp_size == 32) {
+        const dim3 grid_dims((unsigned int) std::min<int64_t>(nrows, 65535), 1, 1);
+        if (nrows <= ggml_cuda_info().devices[device].nsm && ncols > 1024) {
+            const ggml_cuda_kernel_launch_params lp(grid_dims, dim3(512, 1, 1), 0, stream);
+            if (ncols <= 2048) {
+                ggml_cuda_kernel_launch(top_k_block_radix_kernel<512, 4>,  lp, src0_d, dst_d, (int) ncols, nrows, (int) k);
+            } else if (ncols <= 4096) {
+                ggml_cuda_kernel_launch(top_k_block_radix_kernel<512, 8>,  lp, src0_d, dst_d, (int) ncols, nrows, (int) k);
+            } else {
+                ggml_cuda_kernel_launch(top_k_block_radix_kernel<512, 16>, lp, src0_d, dst_d, (int) ncols, nrows, (int) k);
+            }
+        } else {
+            const ggml_cuda_kernel_launch_params lp(grid_dims, dim3(256, 1, 1), 0, stream);
+            if (ncols <= 256) {
+                ggml_cuda_kernel_launch(top_k_block_radix_kernel<256, 1>,  lp, src0_d, dst_d, (int) ncols, nrows, (int) k);
+            } else if (ncols <= 1024) {
+                ggml_cuda_kernel_launch(top_k_block_radix_kernel<256, 4>,  lp, src0_d, dst_d, (int) ncols, nrows, (int) k);
+            } else if (ncols <= 2048) {
+                ggml_cuda_kernel_launch(top_k_block_radix_kernel<256, 8>,  lp, src0_d, dst_d, (int) ncols, nrows, (int) k);
+            } else if (ncols <= 4096) {
+                ggml_cuda_kernel_launch(top_k_block_radix_kernel<256, 16>, lp, src0_d, dst_d, (int) ncols, nrows, (int) k);
+            } else {
+                ggml_cuda_kernel_launch(top_k_block_radix_kernel<256, 32>, lp, src0_d, dst_d, (int) ncols, nrows, (int) k);
+            }
+        }
+        return;
+    }
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 #ifdef CUB_TOP_K_AVAILABLE
     // a single row always uses DeviceTopK if available
