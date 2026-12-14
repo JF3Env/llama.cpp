@@ -136,24 +136,22 @@ static void unary_cuda(const T * x, T * dst, const int k, cudaStream_t stream) {
 
 template <float (*op)(float), typename T>
 static __global__ void unary_op_kernel_strided(
-        const T * x, T * dst, const int k,
-        const int64_t ne00, const int64_t ne01, const int64_t ne02,
+        const T * x, T * dst, const uint32_t k,
+        const uint3 fd_ne00, const uint3 fd_ne01, const uint3 fd_ne02,
         const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
         const size_t nb0,  const size_t nb1,  const size_t nb2,  const size_t nb3) {
     ggml_cuda_pdl_lc();
-    const int i = blockDim.x*blockIdx.x + threadIdx.x;
+    const uint32_t i = blockDim.x*blockIdx.x + threadIdx.x;
 
     if (i >= k) {
         return;
     }
 
-    int64_t rem = i;
-    const int64_t i0 = rem % ne00; rem /= ne00;
-    const int64_t i1 = rem % ne01; rem /= ne01;
-    const int64_t i2 = rem % ne02;
-    const int64_t i3 = rem / ne02;
-    const size_t src_byte_offset = i0 * nb00 + i1 * nb01 + i2 * nb02 + i3 * nb03;
-    const size_t dst_byte_offset = i0 * nb0  + i1 * nb1  + i2 * nb2  + i3 * nb3;
+    const uint2 d0 = fast_div_modulo(i,    fd_ne00);
+    const uint2 d1 = fast_div_modulo(d0.x, fd_ne01);
+    const uint2 d2 = fast_div_modulo(d1.x, fd_ne02);
+    const size_t src_byte_offset = (size_t) d0.y * nb00 + (size_t) d1.y * nb01 + (size_t) d2.y * nb02 + (size_t) d2.x * nb03;
+    const size_t dst_byte_offset = (size_t) d0.y * nb0  + (size_t) d1.y * nb1  + (size_t) d2.y * nb2  + (size_t) d2.x * nb3;
     const T * src_ptr = (const T *)((const char *)x   + src_byte_offset);
           T * dst_ptr = (      T *)((      char *)dst + dst_byte_offset);
 
@@ -168,10 +166,15 @@ static void unary_cuda_strided(
         const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
         const size_t nb0,  const size_t nb1,  const size_t nb2,  const size_t nb3,
         cudaStream_t stream) {
+    if (k <= 0) {
+        return;
+    }
     const int num_blocks = (k + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE;
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream);
     ggml_cuda_kernel_launch(unary_op_kernel_strided<op, T>, launch_params,
-        x, dst, k, ne00, ne01, ne02, nb00, nb01, nb02, nb03, nb0, nb1, nb2, nb3);
+        x, dst, (uint32_t) k,
+        init_fastdiv_values(ne00), init_fastdiv_values(ne01), init_fastdiv_values(ne02),
+        nb00, nb01, nb02, nb03, nb0, nb1, nb2, nb3);
 }
 
 template <float (*op)(float)>
@@ -929,7 +932,7 @@ static void ggml_cuda_op_unary_mul_strided_cont_impl(
     float * dst_d           = (float *) mul_node->data;
 
     if (q8_1_dst != nullptr) {
-        GGML_ASSERT(mul_node->ne[0] % MATRIX_ROW_PADDING == 0 && k % MATRIX_ROW_PADDING == 0);
+        GGML_ASSERT(k % MATRIX_ROW_PADDING == 0);
         const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
         const ggml_cuda_kernel_launch_params launch_params((dim3) num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream);
         ggml_cuda_kernel_launch(unary_mul_strided2d_q8_1_kernel<op>, launch_params,

@@ -3386,6 +3386,35 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+    const auto collapse_2d_f32 = [](const ggml_tensor * t, int64_t & ne0_out, int64_t & nb1_out) -> bool {
+        int64_t c_ne[4] = { 1, 1, 1, 1 };
+        int64_t c_nb[4] = { 0, 0, 0, 0 };
+        int ndims = 0;
+        for (int d = 0; d < 4; ++d) {
+            if (t->ne[d] <= 1) {
+                continue;
+            }
+            if (ndims > 0 && (int64_t) t->nb[d] == c_ne[ndims - 1] * c_nb[ndims - 1]) {
+                c_ne[ndims - 1] *= t->ne[d];
+            } else {
+                c_ne[ndims] = t->ne[d];
+                c_nb[ndims] = (int64_t) t->nb[d];
+                ndims++;
+            }
+        }
+        if (ndims == 0) {
+            ndims   = 1;
+            c_ne[0] = 1;
+            c_nb[0] = (int64_t) t->nb[0];
+        }
+        if (ndims > 2 || c_nb[0] != (int64_t) sizeof(float) || (c_nb[1] % (int64_t) sizeof(float)) != 0) {
+            return false;
+        }
+        ne0_out = c_ne[0];
+        nb1_out = c_nb[1];
+        return true;
+    };
+
     if (node->op == GGML_OP_CONT && i + 2 < cgraph->n_nodes &&
             ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_CONT, GGML_OP_UNARY, GGML_OP_MUL }, { i + 2 })) {
         ggml_tensor * cont_node  = cgraph->nodes[i + 0];
@@ -3402,6 +3431,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         if (wired) {
             const ggml_tensor * other_src = (mul_node->src[0] == unary_node) ? mul_node->src[1] : mul_node->src[0];
             const int64_t ne = ggml_nelements(mul_node);
+            int64_t ne0_2d = 0, nb1_2d = 0;
             if (other_src != nullptr && other_src != cont_node &&
                     ne > 0 && ne <= INT32_MAX &&
                     cont_src->type == GGML_TYPE_F32 && cont_node->type == GGML_TYPE_F32 &&
@@ -3409,38 +3439,15 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                     mul_node->type == GGML_TYPE_F32 &&
                     ggml_nelements(cont_src) == ne &&
                     ggml_are_same_shape(cont_node, other_src) && ggml_are_same_shape(cont_node, mul_node) &&
-                    ggml_is_contiguous(cont_node) && ggml_is_contiguous(other_src) && ggml_is_contiguous(mul_node)) {
-                int64_t c_ne[4] = { 1, 1, 1, 1 };
-                int64_t c_nb[4] = { 0, 0, 0, 0 };
-                int ndims = 0;
-                for (int d = 0; d < 4; ++d) {
-                    if (cont_src->ne[d] <= 1) {
-                        continue;
-                    }
-                    if (ndims > 0 && (int64_t) cont_src->nb[d] == c_ne[ndims - 1] * c_nb[ndims - 1]) {
-                        c_ne[ndims - 1] *= cont_src->ne[d];
-                    } else {
-                        c_ne[ndims] = cont_src->ne[d];
-                        c_nb[ndims] = (int64_t) cont_src->nb[d];
-                        ndims++;
-                    }
-                }
-                if (ndims == 0) {
-                    ndims   = 1;
-                    c_ne[0] = 1;
-                    c_nb[0] = (int64_t) cont_src->nb[0];
-                }
+                    ggml_is_contiguous(cont_node) && ggml_is_contiguous(other_src) && ggml_is_contiguous(mul_node) &&
+                    collapse_2d_f32(cont_src, ne0_2d, nb1_2d)) {
                 uintptr_t d_lo = 0, d_hi = 0, s_lo = 0, s_hi = 0;
                 ggml_cuda_q8_1_cache::tensor_byte_span(mul_node, d_lo, d_hi);
                 ggml_cuda_q8_1_cache::tensor_byte_span(cont_src, s_lo, s_hi);
                 const bool disjoint_cont = d_lo < d_hi && s_lo < s_hi && (d_hi <= s_lo || s_hi <= d_lo);
-                if (disjoint_cont && ndims <= 2 && c_nb[0] == (int64_t) sizeof(float) &&
-                        (c_nb[1] % (int64_t) sizeof(float)) == 0) {
-                    void * q8_1_dst = nullptr;
-                    if (mul_node->ne[0] % MATRIX_ROW_PADDING == 0) {
-                        q8_1_dst = ggml_cuda_q8_1_try_acquire_producer(cuda_ctx, cgraph, i + 2, mul_node, /*require_pad_multiple=*/true);
-                    }
-                    ggml_cuda_op_unary_mul_strided_cont(*cuda_ctx, cont_src, unary_node, mul_node, c_ne[0], c_nb[1], q8_1_dst);
+                if (disjoint_cont) {
+                    void * q8_1_dst = ggml_cuda_q8_1_try_acquire_producer(cuda_ctx, cgraph, i + 2, mul_node, /*require_pad_multiple=*/true);
+                    ggml_cuda_op_unary_mul_strided_cont(*cuda_ctx, cont_src, unary_node, mul_node, ne0_2d, nb1_2d, q8_1_dst);
                     return 2;
                 }
             }
@@ -3462,6 +3469,40 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
         ggml_cuda_op_unary_mul(*cuda_ctx, node, mul_node, q8_1_dst);
         return 1;
+    }
+
+    if (node->op == GGML_OP_UNARY && i + 1 < cgraph->n_nodes &&
+            ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { i + 1 })) {
+        ggml_tensor * unary_node = cgraph->nodes[i + 0];
+        ggml_tensor * mul_node   = cgraph->nodes[i + 1];
+        const ggml_unary_op uop  = ggml_get_unary_op(unary_node);
+        const ggml_tensor * unary_src = unary_node->src[0];
+        const bool wired =
+            (uop == GGML_UNARY_OP_SIGMOID || uop == GGML_UNARY_OP_SILU) &&
+            unary_src != nullptr &&
+            ((mul_node->src[0] == unary_node && mul_node->src[1] != unary_node) ||
+             (mul_node->src[1] == unary_node && mul_node->src[0] != unary_node));
+        if (wired) {
+            const ggml_tensor * other_src = (mul_node->src[0] == unary_node) ? mul_node->src[1] : mul_node->src[0];
+            const int64_t ne = ggml_nelements(mul_node);
+            int64_t ne0_2d = 0, nb1_2d = 0;
+            if (other_src != nullptr && ne > 0 && ne <= INT32_MAX &&
+                    unary_src->type == GGML_TYPE_F32 && unary_node->type == GGML_TYPE_F32 &&
+                    other_src->type == GGML_TYPE_F32 && mul_node->type == GGML_TYPE_F32 &&
+                    ggml_are_same_shape(unary_src, other_src) && ggml_are_same_shape(unary_src, mul_node) &&
+                    ggml_is_contiguous(other_src) && ggml_is_contiguous(mul_node) &&
+                    collapse_2d_f32(unary_src, ne0_2d, nb1_2d)) {
+                uintptr_t d_lo = 0, d_hi = 0, s_lo = 0, s_hi = 0;
+                ggml_cuda_q8_1_cache::tensor_byte_span(mul_node, d_lo, d_hi);
+                ggml_cuda_q8_1_cache::tensor_byte_span(unary_src, s_lo, s_hi);
+                const bool disjoint_src = d_lo < d_hi && s_lo < s_hi && (d_hi <= s_lo || s_hi <= d_lo);
+                if (disjoint_src) {
+                    void * q8_1_dst = ggml_cuda_q8_1_try_acquire_producer(cuda_ctx, cgraph, i + 1, mul_node, /*require_pad_multiple=*/true);
+                    ggml_cuda_op_unary_mul_strided_cont(*cuda_ctx, unary_src, unary_node, mul_node, ne0_2d, nb1_2d, q8_1_dst);
+                    return 1;
+                }
+            }
+        }
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SQR }, { GGML_UNARY_OP_RELU })) {
