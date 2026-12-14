@@ -315,10 +315,27 @@ gated_delta_net_cuda(const float * q,
 
 // Vectorized float4 (128-bit coalesced LDG.E.128 / STG.E.128) S_v=128 GDN kernel for !KDA.
 // Each warp segment of lanes_per_col lanes owns 1 state column (128 floats = 32 float4s -> 128B/256B coalesced).
-// Streaming q directly into the state-update/attn loop eliminates q_reg[] register pressure and avoids
-// redundant global reloads of q/k in prologue mode by computing L2 norms directly from the loaded float4s.
-template <bool keep_rs_t, bool replay = false, int cols_per_warp = 2, bool prologue = false, bool single_token = false>
-__global__ void __launch_bounds__(32 * 4, cols_per_warp == 2 ? 8 : 6)
+// For multi-token prologue execution (!single_token && prologue), the 8-warp CTA (32 cols/CTA)
+// cooperatively precomputes chunks of 8 tokens into shared memory (9.4 KiB): 1 warp per token loads
+// k/q (coalesced LDG.E.128) and v (128B coalesced), computes bit-exact 8-lane k_sq/q_sq simultaneously
+// across lanes 0..15, runs MUFU transcendentals once per token (instead of 32x per CTA), and stages
+// raw k/q/v + (g_val, g_log, beta, k_scale, out_scale) in SMEM so the inner state loop has zero MUFU,
+// zero global k/q/v loads, and bit-exact floating-point parity with the non-SMEM path.
+struct gdn_vec4_chunk_smem {
+    static constexpr int T_CHUNK = 8;
+    float4 k[T_CHUNK][32];
+    float4 q[T_CHUNK][32];
+    float  v[T_CHUNK][32];
+    float  g_val[T_CHUNK];
+    float  g_log[T_CHUNK];
+    float  beta[T_CHUNK];
+    float  k_scale[T_CHUNK];
+    float  out_scale[T_CHUNK];
+};
+struct gdn_vec4_empty_smem {};
+
+template <bool keep_rs_t, bool replay = false, int cols_per_warp = 2, bool prologue = false, bool single_token = false, int max_warps = 4>
+__global__ void __launch_bounds__(32 * max_warps, max_warps == 8 ? 3 : (cols_per_warp == 2 ? 8 : 6))
 gated_delta_net_cuda_vec4(
         const float * __restrict__ q,
         const float * __restrict__ k,
@@ -381,37 +398,95 @@ gated_delta_net_cuda_vec4(
         s_shard[r] = curr_state4[r * lanes_per_col + lane_in_col];
     }
 
+    constexpr bool use_smem_prologue = !single_token && prologue;
+    __shared__ typename std::conditional<use_smem_prologue, gdn_vec4_chunk_smem, gdn_vec4_empty_smem>::type smem;
+
     if constexpr (replay) {
         const int     n_r = rep.n_rep[sequence];
         const float * pk  = rep.pk  + sequence * rep.sk3 + iq1   * rep.sk1;
         const float * pv  = rep.pv  + sequence * rep.sv3 + h_idx * rep.sv1;
         const float * pgb = rep.pgb + sequence * rep.sg3 + h_idx * rep.sg1;
 
-        for (int t = 0; t < n_r; t++) {
-            const float4 * k_t4     = (const float4 *) (pk + t * rep.sk2);
-            const float    v_col    = pv[t * rep.sv2 + col];
-            const float    g_val    = expf(pgb[t * rep.sg2]);
-            const float    beta_val = pgb[(rep.n_pend + t) * rep.sg2];
+        if constexpr (use_smem_prologue) {
+            constexpr int T_CHUNK = gdn_vec4_chunk_smem::T_CHUNK;
+            const int col_base   = blockIdx.z * blockDim.y * cols_per_warp;
+            const int col_local  = threadIdx.y * cols_per_warp + col_in_warp;
+            const int n_cols_cta = blockDim.y * cols_per_warp;
+            const float * pv_cta = pv + col_base;
+            for (int t0 = 0; t0 < n_r; t0 += T_CHUNK) {
+                const int n_chunk = (n_r - t0) < T_CHUNK ? (n_r - t0) : T_CHUNK;
+                for (int dt = threadIdx.y; dt < n_chunk; dt += blockDim.y) {
+                    const int t = t0 + dt;
+                    const float4 * k_t4 = (const float4 *) (pk + t * rep.sk2);
+                    smem.k[dt][lane] = k_t4[lane];
+                    if (lane < n_cols_cta) {
+                        smem.v[dt][lane] = pv_cta[t * rep.sv2 + lane];
+                    }
+                    if (lane == 0) {
+                        smem.g_val[dt] = expf(pgb[t * rep.sg2]);
+                        smem.beta[dt]  = pgb[(rep.n_pend + t) * rep.sg2];
+                    }
+                }
+                __syncthreads();
 
-            float4 k_reg[vec_per_lane];
-            float kv_shard = 0.0f;
+                for (int dt = 0; dt < n_chunk; dt++) {
+                    float4 k_reg[vec_per_lane];
 #pragma unroll
-            for (int r = 0; r < vec_per_lane; r++) {
-                k_reg[r] = k_t4[r * lanes_per_col + lane_in_col];
-                kv_shard = fmaf(s_shard[r].x, k_reg[r].x, kv_shard);
-                kv_shard = fmaf(s_shard[r].y, k_reg[r].y, kv_shard);
-                kv_shard = fmaf(s_shard[r].z, k_reg[r].z, kv_shard);
-                kv_shard = fmaf(s_shard[r].w, k_reg[r].w, kv_shard);
+                    for (int r = 0; r < vec_per_lane; r++) {
+                        k_reg[r] = smem.k[dt][r * lanes_per_col + lane_in_col];
+                    }
+                    const float v_col    = smem.v[dt][col_local];
+                    const float g_val    = smem.g_val[dt];
+                    const float beta_val = smem.beta[dt];
+
+                    float kv_shard = 0.0f;
+#pragma unroll
+                    for (int r = 0; r < vec_per_lane; r++) {
+                        kv_shard = fmaf(s_shard[r].x, k_reg[r].x, kv_shard);
+                        kv_shard = fmaf(s_shard[r].y, k_reg[r].y, kv_shard);
+                        kv_shard = fmaf(s_shard[r].z, k_reg[r].z, kv_shard);
+                        kv_shard = fmaf(s_shard[r].w, k_reg[r].w, kv_shard);
+                    }
+                    const float kv_col    = warp_reduce_sum<lanes_per_col>(kv_shard);
+                    const float delta_col = (v_col - g_val * kv_col) * beta_val;
+
+#pragma unroll
+                    for (int r = 0; r < vec_per_lane; r++) {
+                        s_shard[r].x = fmaf(k_reg[r].x, delta_col, g_val * s_shard[r].x);
+                        s_shard[r].y = fmaf(k_reg[r].y, delta_col, g_val * s_shard[r].y);
+                        s_shard[r].z = fmaf(k_reg[r].z, delta_col, g_val * s_shard[r].z);
+                        s_shard[r].w = fmaf(k_reg[r].w, delta_col, g_val * s_shard[r].w);
+                    }
+                }
+                __syncthreads();
             }
-            const float kv_col    = warp_reduce_sum<lanes_per_col>(kv_shard);
-            const float delta_col = (v_col - g_val * kv_col) * beta_val;
+        } else {
+            for (int t = 0; t < n_r; t++) {
+                const float4 * k_t4     = (const float4 *) (pk + t * rep.sk2);
+                const float    v_col    = pv[t * rep.sv2 + col];
+                const float    g_val    = expf(pgb[t * rep.sg2]);
+                const float    beta_val = pgb[(rep.n_pend + t) * rep.sg2];
+
+                float4 k_reg[vec_per_lane];
+                float kv_shard = 0.0f;
+#pragma unroll
+                for (int r = 0; r < vec_per_lane; r++) {
+                    k_reg[r] = k_t4[r * lanes_per_col + lane_in_col];
+                    kv_shard = fmaf(s_shard[r].x, k_reg[r].x, kv_shard);
+                    kv_shard = fmaf(s_shard[r].y, k_reg[r].y, kv_shard);
+                    kv_shard = fmaf(s_shard[r].z, k_reg[r].z, kv_shard);
+                    kv_shard = fmaf(s_shard[r].w, k_reg[r].w, kv_shard);
+                }
+                const float kv_col    = warp_reduce_sum<lanes_per_col>(kv_shard);
+                const float delta_col = (v_col - g_val * kv_col) * beta_val;
 
 #pragma unroll
-            for (int r = 0; r < vec_per_lane; r++) {
-                s_shard[r].x = fmaf(k_reg[r].x, delta_col, g_val * s_shard[r].x);
-                s_shard[r].y = fmaf(k_reg[r].y, delta_col, g_val * s_shard[r].y);
-                s_shard[r].z = fmaf(k_reg[r].z, delta_col, g_val * s_shard[r].z);
-                s_shard[r].w = fmaf(k_reg[r].w, delta_col, g_val * s_shard[r].w);
+                for (int r = 0; r < vec_per_lane; r++) {
+                    s_shard[r].x = fmaf(k_reg[r].x, delta_col, g_val * s_shard[r].x);
+                    s_shard[r].y = fmaf(k_reg[r].y, delta_col, g_val * s_shard[r].y);
+                    s_shard[r].z = fmaf(k_reg[r].z, delta_col, g_val * s_shard[r].z);
+                    s_shard[r].w = fmaf(k_reg[r].w, delta_col, g_val * s_shard[r].w);
+                }
             }
         }
 
@@ -432,6 +507,150 @@ gated_delta_net_cuda_vec4(
     [[maybe_unused]] const float dt_h = prologue ? rep.dt[h_idx] : 0.0f;
     [[maybe_unused]] const float a_h  = prologue ? rep.a[h_idx]  : 0.0f;
 
+    if constexpr (use_smem_prologue) {
+        constexpr int T_CHUNK = gdn_vec4_chunk_smem::T_CHUNK;
+        const int col_base   = blockIdx.z * blockDim.y * cols_per_warp;
+        const int col_local  = threadIdx.y * cols_per_warp + col_in_warp;
+        const int n_cols_cta = blockDim.y * cols_per_warp;
+        const float * v_cta_base = v + sequence * sv3 + h_idx * sv1 + col_base;
+        const int n_tok = (int) n_tokens;
+        for (int t0 = 0; t0 < n_tok; t0 += T_CHUNK) {
+            const int n_chunk = (n_tok - t0) < T_CHUNK ? (n_tok - t0) : T_CHUNK;
+
+            // Cooperative chunk prologue: each warp processes tokens strided by blockDim.y.
+            for (int dt = threadIdx.y; dt < n_chunk; dt += blockDim.y) {
+                const int t = t0 + dt;
+                const float4 * k_t4 = (const float4 *) (k_base + t * sq2);
+                const float4 * q_t4 = (const float4 *) (q_base + t * sq2);
+                const float4 k4 = k_t4[lane];
+                const float4 q4 = q_t4[lane];
+                const float  v_ld  = (lane < n_cols_cta) ? v_cta_base[t * sv2 + lane] : 0.0f;
+                const float  bt_ld = (lane == 0) ? bt_base[t * sb2] : 0.0f;
+                const float  gb_ld = (lane == 0) ? gb_base[t * sb2] : 0.0f;
+
+                smem.k[dt][lane] = k4;
+                smem.q[dt][lane] = q4;
+                if (lane < n_cols_cta) {
+                    smem.v[dt][lane] = v_ld;
+                }
+                __syncwarp();
+
+                // Bit-exact 8-lane k_sq (lanes 0..7) and q_sq (lanes 8..15) computed simultaneously
+                // in a single uniform branchless loop (half the prologue latency, zero greedy drift).
+                if (lane < 16) {
+                    const float4 * vec_smem = (lane < 8) ? smem.k[dt] : smem.q[dt];
+                    const int l = lane & 7;
+                    float sq = 0.0f;
+#pragma unroll
+                    for (int r = 0; r < 4; r++) {
+                        const float4 vv = vec_smem[r * 8 + l];
+                        sq = fmaf(vv.x, vv.x, sq);
+                        sq = fmaf(vv.y, vv.y, sq);
+                        sq = fmaf(vv.z, vv.z, sq);
+                        sq = fmaf(vv.w, vv.w, sq);
+                    }
+#pragma unroll
+                    for (int off = 4; off > 0; off >>= 1) {
+                        sq += __shfl_xor_sync(0x0000FFFFu, sq, off, 8);
+                    }
+                    if (l == 0) {
+                        const float inv_rms = rsqrtf(sq * (1.0f / 128.0f) + rep.eps) * rep.qk_scale;
+                        if (lane == 0) {
+                            const float beta_val = 1.0f / (1.0f + expf(-bt_ld));
+                            const float alpha    = gb_ld + dt_h;
+                            const float g_log    = ((alpha > 20.0f) ? alpha : log1pf(expf(alpha))) * a_h;
+                            const float g_val    = expf(g_log);
+
+                            smem.g_val[dt]   = g_val;
+                            smem.g_log[dt]   = g_log;
+                            smem.beta[dt]    = beta_val;
+                            smem.k_scale[dt] = inv_rms;
+                        } else {
+                            smem.out_scale[dt] = inv_rms * scale;
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+
+            for (int dt = 0; dt < n_chunk; dt++) {
+                const int t = t0 + dt;
+                float4 k_reg[vec_per_lane];
+                float4 q_reg[vec_per_lane];
+#pragma unroll
+                for (int r = 0; r < vec_per_lane; r++) {
+                    k_reg[r] = smem.k[dt][r * lanes_per_col + lane_in_col];
+                }
+                const float v_col     = smem.v[dt][col_local];
+                const float g_val     = smem.g_val[dt];
+                const float beta_val  = smem.beta[dt];
+                const float k_scale   = smem.k_scale[dt];
+                const float out_scale = smem.out_scale[dt];
+
+                if constexpr (replay) {
+                    if (rep.st[0] != nullptr) {
+                        const bool first = blockIdx.z == 0 && threadIdx.y == 0 && col_in_warp == 0;
+                        if (first && h_idx < neqk1_magic.z) {
+                            float4 * dk4 = (float4 *) (rep.st[0] + sequence * rep.st3[0] + t * rep.st2[0] + h_idx * S_v);
+#pragma unroll
+                            for (int r = 0; r < vec_per_lane; r++) {
+                                dk4[r * lanes_per_col + lane_in_col] = make_float4(
+                                    k_reg[r].x * k_scale, k_reg[r].y * k_scale, k_reg[r].z * k_scale, k_reg[r].w * k_scale);
+                            }
+                        }
+                        if (lane_in_col == 0) {
+                            rep.st[1][sequence * rep.st3[1] + t * rep.st2[1] + h_idx * S_v + col] = v_col;
+                        }
+                        if (first && lane_in_col == 0) {
+                            rep.st[2][sequence * rep.st3[2] + t * rep.st2[2] + h_idx] = smem.g_log[dt];
+                            rep.st[3][sequence * rep.st3[3] + t * rep.st2[3] + h_idx] = beta_val;
+                        }
+                    }
+                }
+
+                float kv_shard = 0.0f;
+#pragma unroll
+                for (int r = 0; r < vec_per_lane; r++) {
+                    kv_shard = fmaf(s_shard[r].x, k_reg[r].x, kv_shard);
+                    kv_shard = fmaf(s_shard[r].y, k_reg[r].y, kv_shard);
+                    kv_shard = fmaf(s_shard[r].z, k_reg[r].z, kv_shard);
+                    kv_shard = fmaf(s_shard[r].w, k_reg[r].w, kv_shard);
+                }
+
+                // Overlap q LDS.128 with kv_col warp shuffle and state update.
+#pragma unroll
+                for (int r = 0; r < vec_per_lane; r++) {
+                    q_reg[r] = smem.q[dt][r * lanes_per_col + lane_in_col];
+                }
+
+                const float kv_col    = warp_reduce_sum<lanes_per_col>(kv_shard) * k_scale;
+                const float delta_col = (v_col - g_val * kv_col) * beta_val;
+                const float delta_k   = delta_col * k_scale;
+
+                float attn_partial = 0.0f;
+#pragma unroll
+                for (int r = 0; r < vec_per_lane; r++) {
+                    s_shard[r].x = fmaf(k_reg[r].x, delta_k, g_val * s_shard[r].x);
+                    s_shard[r].y = fmaf(k_reg[r].y, delta_k, g_val * s_shard[r].y);
+                    s_shard[r].z = fmaf(k_reg[r].z, delta_k, g_val * s_shard[r].z);
+                    s_shard[r].w = fmaf(k_reg[r].w, delta_k, g_val * s_shard[r].w);
+                    attn_partial = fmaf(s_shard[r].x, q_reg[r].x, attn_partial);
+                    attn_partial = fmaf(s_shard[r].y, q_reg[r].y, attn_partial);
+                    attn_partial = fmaf(s_shard[r].z, q_reg[r].z, attn_partial);
+                    attn_partial = fmaf(s_shard[r].w, q_reg[r].w, attn_partial);
+                }
+
+                const float attn_col = warp_reduce_sum<lanes_per_col, true>(attn_partial);
+                if (lane_in_col == 0) {
+                    attn_data[col] = attn_col * out_scale;
+                }
+                attn_data += S_v * H;
+            }
+            if (t0 + T_CHUNK < n_tok) {
+                __syncthreads();
+            }
+        }
+    } else {
     const int n_tok_loop = single_token ? 1 : (int) n_tokens;
     for (int t = 0; t < n_tok_loop; t++) {
         const float4 * k_t4  = (const float4 *) (single_token ? k_base : (k_base + t * sq2));
@@ -544,6 +763,7 @@ gated_delta_net_cuda_vec4(
             }
         }
     }
+    }
 
     if constexpr (!keep_rs_t) {
         if (replay && rep.keep) {
@@ -612,21 +832,28 @@ static void launch_gated_delta_net(
             }
             // Multi-token / replay decode is compute/shuffle-bound: 4 cols/warp halves redundant q/k loads & MUFU ops.
             constexpr int cpw = 4;
-            int num_warps = 4;
-            while (num_warps > 1 && H * n_seqs * (S_v / (cpw * num_warps)) < nsm) { num_warps /= 2; }
-            const dim3 grid_dims(H, n_seqs, S_v / (cpw * num_warps));
-            const dim3 block_dims(32, num_warps, 1);
-            const ggml_cuda_kernel_launch_params lp(grid_dims, block_dims, 0, stream);
             if constexpr (!keep_rs_t) {
                 if (prologue) {
-                    ggml_cuda_kernel_launch(gated_delta_net_cuda_vec4<false, replay, 4, true, false>, lp,
+                    // Cooperative SMEM prologue: 8 warps/CTA (32 cols/CTA) gives 1 warp/token for T_CHUNK=8,
+                    // full-warp 128B coalesced v loads, and 2x fewer redundant k/q loads per head.
+                    int num_warps = 8;
+                    while (num_warps > 1 && H * n_seqs * (S_v / (cpw * num_warps)) < nsm) { num_warps /= 2; }
+                    const dim3 grid_dims(H, n_seqs, S_v / (cpw * num_warps));
+                    const dim3 block_dims(32, num_warps, 1);
+                    const ggml_cuda_kernel_launch_params lp(grid_dims, block_dims, 0, stream);
+                    ggml_cuda_kernel_launch(gated_delta_net_cuda_vec4<false, replay, 4, true, false, 8>, lp,
                         q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs,
                         sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
                     return;
                 }
             }
+            int num_warps = 4;
+            while (num_warps > 1 && H * n_seqs * (S_v / (cpw * num_warps)) < nsm) { num_warps /= 2; }
+            const dim3 grid_dims(H, n_seqs, S_v / (cpw * num_warps));
+            const dim3 block_dims(32, num_warps, 1);
+            const ggml_cuda_kernel_launch_params lp(grid_dims, block_dims, 0, stream);
             GGML_ASSERT(!prologue);
-            ggml_cuda_kernel_launch(gated_delta_net_cuda_vec4<keep_rs_t, replay, 4, false, false>, lp,
+            ggml_cuda_kernel_launch(gated_delta_net_cuda_vec4<keep_rs_t, replay, 4, false, false, 4>, lp,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs,
                 sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
             return;
