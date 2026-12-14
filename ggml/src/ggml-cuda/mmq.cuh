@@ -438,16 +438,16 @@ static __host__ int ggml_cuda_mmq_get_nbytes_shared_x(const ggml_cuda_mmq_config
 static constexpr __host__ __device__ int ggml_cuda_mmq_get_iq_lut_words(const ggml_type type, const int J) {
     // Stage IQ LUTs into shared memory while preserving >= 2 CTAs/SM on Ada (48 KiB user smem/CTA):
     // - <= 2 KiB (IQ2_XXS/IQ3_XXS/IQ3_S) fits at I=128 from J >= 16 (<= 43.3 KiB, 2 CTAs/SM).
-    // - IQ1_M uses I=64, 128 threads at J=16 so its 8 KiB LUT fits in 32.1 KiB (3 CTAs/SM).
-    // - IQ1_S/IQ2_XS/IQ2_S (4-8 KiB) stay at I=128 and stage LUT from J >= 64.
+    // - IQ1_M/IQ2_XS/IQ2_S use I=64, 128 threads at J=16 so their 4-8 KiB LUTs fit in 27.3-31.3 KiB (3 CTAs/SM).
+    // - IQ1_S stays at I=128 and stages LUT from J >= 64; IQ2_XS/IQ2_S also stage LUT from J >= 64.
     switch (type) {
         case GGML_TYPE_IQ2_XXS: return J >= 16 ? 256 * 2    : 0;
         case GGML_TYPE_IQ3_XXS: return J >= 16 ? 256        : 0;
         case GGML_TYPE_IQ3_S:   return J >= 16 ? 512        : 0;
         case GGML_TYPE_IQ1_M:   return J >= 16 ? NGRID_IQ1S : 0;
         case GGML_TYPE_IQ1_S:   return J >= 64 ? NGRID_IQ1S : 0;
-        case GGML_TYPE_IQ2_XS:  return J >= 64 ? 512 * 2    : 0;
-        case GGML_TYPE_IQ2_S:   return J >= 64 ? 1024 * 2   : 0;
+        case GGML_TYPE_IQ2_XS:  return (J == 16 || J >= 64) ? 512 * 2  : 0;
+        case GGML_TYPE_IQ2_S:   return (J == 16 || J >= 64) ? 1024 * 2 : 0;
         default:                return 0;
     }
 }
