@@ -16686,6 +16686,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             false, 1, 1, false, false, true, false, { 1, 1 }));
     }
 
+    // Fused gate/up/GLU few-row MMQ coverage (K >= 8*QK_K = 2048, ncg=1 m=6 and ncg=2 m=12, odd nunits=9 K=2304, tail rows=500)
+    for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K,
+                           GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
+                           GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS,
+                           GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S,
+                           GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
+        for (int64_t m_batch : {6, 12}) {
+            test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, m_batch, 500, 2048,
+                false, 1, 1, false, false, true, false, { 1, 1 }));
+        }
+        test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_GEGLU, 6, 512, 2304,
+            false, 1, 1, false, false, true, false, { 1, 1 }));
+    }
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K, GGML_GLU_OP_SWIGLU_OAI,   6, 512, 2048, false, 1, 1, false, false, true, false, { 1, 1 }));
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K, GGML_GLU_OP_SWIGLU_CLAMP, 6, 512, 2048, false, 1, 1, false, false, true, false, { 1, 1 }));
+
     for (int64_t k : {96, 896, 1024, 2880}) {
         for (ggml_glu_op glu_op : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU}) {
             test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q8_0, glu_op, 1, 32, k,
