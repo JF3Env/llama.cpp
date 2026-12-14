@@ -3359,6 +3359,7 @@ static void ggml_cuda_q8_1_cache_on_nodes_written(ggml_cuda_q8_1_cache & cache, 
     for (int i = 0; i < count; ++i) {
         ggml_cuda_q8_1_cache_on_node_written(cache, nodes[i]);
     }
+    cache.clear_just_produced();
 }
 
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
@@ -3580,12 +3581,33 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_UNUSED(integrated);
 #endif  // NDEBUG
 
-                bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                bool ok = false;
+                if (node->op == GGML_OP_DSV4_HC_PRE && node->type == GGML_TYPE_F32 &&
+                        node->ne[0] % MATRIX_ROW_PADDING == 0 && ggml_is_contiguous(node)) {
+                    void * q8_1_dst = ggml_cuda_q8_1_try_acquire_producer(cuda_ctx, cgraph, i, node, /*require_pad_multiple=*/true);
+                    ggml_cuda_op_dsv4_hc_pre(*cuda_ctx, node, q8_1_dst);
+                    ok = true;
+                } else if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SILU &&
+                        node->type == GGML_TYPE_F32 && node->src[0]->type == GGML_TYPE_F32 &&
+                        ggml_is_contiguous(node->src[0]) && ggml_is_contiguous(node) && node->ne[0] % QK8_1 == 0) {
+                    void * q8_1_dst = ggml_cuda_q8_1_try_acquire_producer(cuda_ctx, cgraph, i, node, /*require_pad_multiple=*/false);
+                    ggml_cuda_op_silu(*cuda_ctx, node, q8_1_dst);
+                    ok = true;
+                } else if (node->op == GGML_OP_RMS_NORM && node->type == GGML_TYPE_F32 && node->src[0]->type == GGML_TYPE_F32 &&
+                        node->ne[0] % MATRIX_ROW_PADDING == 0 && node->ne[0] <= 16384 &&
+                        ((uintptr_t) node->data % 16) == 0 && ggml_cuda_is_aligned(node->src[0], 16)) {
+                    void * q8_1_dst = ggml_cuda_q8_1_try_acquire_producer(cuda_ctx, cgraph, i, node, /*require_pad_multiple=*/true);
+                    ggml_cuda_op_rms_norm(*cuda_ctx, node, q8_1_dst);
+                    ok = true;
+                } else {
+                    ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                }
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
                 ggml_cuda_q8_1_cache_on_node_written(cuda_ctx->q8_1_cache, node);
+                cuda_ctx->q8_1_cache.clear_just_produced();
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);

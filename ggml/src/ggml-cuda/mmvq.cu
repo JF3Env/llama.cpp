@@ -2382,17 +2382,9 @@ void ggml_cuda_mul_mat_vec_q(
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
 
-        ggml_cuda_q8_1_cache::key_t cache_key = {};
-        cache_key.src_data    = src1->data;
-        cache_key.src_type    = src1->type;
-        cache_key.ne10        = ne10;
-        cache_key.ne11        = ne11;
-        cache_key.ne12        = ne12;
-        cache_key.ne13        = ne13;
-        cache_key.s11         = s11;
-        cache_key.s12         = s12;
-        cache_key.s13         = s13;
-        cache_key.ne10_padded = ne10_padded;
+        size_t nbytes_key = 0;
+        const ggml_cuda_q8_1_cache::key_t cache_key = ggml_cuda_q8_1_cache::make_mmvq_key(src1, nbytes_key);
+        GGML_ASSERT(nbytes_key == nbytes_src1_q8_1);
 
         bool cache_hit = false;
         src1_q8_1_ptr = ctx.q8_1_cache.lookup_or_acquire(
