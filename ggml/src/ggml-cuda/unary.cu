@@ -1318,6 +1318,100 @@ void ggml_cuda_op_sigmoid_bcast_mul_add(
     }
 }
 
+/* fused dot(w_gate, x) -> sigmoid -> mul(shexp) -> add(moe_out) */
+
+template <int block_size>
+static __global__ void dot_sigmoid_bcast_mul_add_f32_vec4(
+        const float4 * __restrict__ w4,
+        const float4 * __restrict__ x4,
+        const float4 * __restrict__ shexp4,
+        const float4 * __restrict__ moe4,
+        float4 * __restrict__ dst4,
+        const int k4,
+        const int ne04,
+        const int nrows) {
+    constexpr int nwarps = block_size / WARP_SIZE;
+    const int row  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+    if (row >= nrows) {
+        return;
+    }
+
+    ggml_cuda_pdl_sync();
+
+    const float4 * x4_row = x4 + int64_t(row) * k4;
+    float sum = 0.0f;
+#pragma unroll 2
+    for (int col4 = tid; col4 < k4; col4 += block_size) {
+        const float4 tx = w4[col4];
+        const float4 ty = x4_row[col4];
+        sum = fmaf(tx.x, ty.x, sum);
+        sum = fmaf(tx.y, ty.y, sum);
+        sum = fmaf(tx.z, ty.z, sum);
+        sum = fmaf(tx.w, ty.w, sum);
+    }
+
+    __shared__ float s_buf[nwarps + 1];
+    sum = warp_reduce_sum<WARP_SIZE, true>(sum);
+    if (lane == 0) {
+        s_buf[wid] = sum;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        float val = lane < nwarps ? s_buf[lane] : 0.0f;
+        val = warp_reduce_sum<nwarps, true>(val);
+        if (lane == 0) {
+            s_buf[nwarps] = op_sigmoid(val);
+        }
+    }
+    __syncthreads();
+
+    ggml_cuda_pdl_lc();
+    const float g = s_buf[nwarps];
+    const int64_t base = int64_t(row) * ne04;
+    for (int col4 = tid; col4 < ne04; col4 += block_size) {
+        const float4 s = shexp4[base + col4];
+        const float4 m = moe4[base + col4];
+        dst4[base + col4] = make_float4(m.x + s.x * g, m.y + s.y * g, m.z + s.z * g, m.w + s.w * g);
+    }
+}
+
+void ggml_cuda_op_dot_sigmoid_bcast_mul_add(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * w_gate, const ggml_tensor * x,
+        const ggml_tensor * shexp, const ggml_tensor * moe_out, ggml_tensor * dst) {
+    GGML_ASSERT(w_gate->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 &&
+                shexp->type == GGML_TYPE_F32 && moe_out->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(w_gate) && ggml_is_contiguous(x) &&
+                ggml_is_contiguous(shexp) && ggml_is_contiguous(moe_out) && ggml_is_contiguous(dst));
+    const int64_t k     = w_gate->ne[0];
+    const int64_t ne0   = dst->ne[0];
+    const int64_t nrows = ggml_nrows(dst);
+    GGML_ASSERT(k % 4 == 0 && ne0 % 4 == 0 && nrows > 0 && nrows <= 65535);
+    GGML_ASSERT((((uintptr_t) w_gate->data | (uintptr_t) x->data |
+                  (uintptr_t) shexp->data  | (uintptr_t) moe_out->data | (uintptr_t) dst->data) & 15u) == 0);
+
+    const int k4   = (int) (k / 4);
+    const int ne04 = (int) (ne0 / 4);
+    const dim3 grid_dims((unsigned int) nrows, 1, 1);
+    const bool use_bs128 = (k < 256 * 4) || (nrows <= 256 && k <= 2048);
+    if (use_bs128) {
+        const ggml_cuda_kernel_launch_params lp(grid_dims, dim3(128, 1, 1), 0, ctx.stream());
+        ggml_cuda_kernel_launch(dot_sigmoid_bcast_mul_add_f32_vec4<128>, lp,
+            (const float4 *) w_gate->data, (const float4 *) x->data,
+            (const float4 *) shexp->data, (const float4 *) moe_out->data,
+            (float4 *) dst->data, k4, ne04, (int) nrows);
+    } else {
+        const ggml_cuda_kernel_launch_params lp(grid_dims, dim3(256, 1, 1), 0, ctx.stream());
+        ggml_cuda_kernel_launch(dot_sigmoid_bcast_mul_add_f32_vec4<256>, lp,
+            (const float4 *) w_gate->data, (const float4 *) x->data,
+            (const float4 *) shexp->data, (const float4 *) moe_out->data,
+            (float4 *) dst->data, k4, ne04, (int) nrows);
+    }
+}
+
 /* fused relu + sqr */
 
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node) {

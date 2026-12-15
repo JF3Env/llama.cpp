@@ -1,5 +1,6 @@
 #include "set-rows.cuh"
 #include "cpy-utils.cuh"
+#include "q8_1-few-store.cuh"
 
 typedef void (*set_rows_kernel_t)(const char * src, char * dst);
 
@@ -419,5 +420,77 @@ void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         }
     } else {
         GGML_ABORT("unsupported type %s", ggml_type_name(src0->type));
+    }
+}
+
+template <typename idx_t, typename dst_t>
+static __global__ void k_set_rows_concat_fill(
+        const float * __restrict__ src0,
+        const idx_t * __restrict__ idxs,
+        dst_t * __restrict__ dst,
+        const float fill_val,
+        const int64_t ne_raw,
+        const int64_t ne_total_cols,
+        const int64_t nrows,
+        const int64_t s01,
+        const int64_t s1) {
+    const int64_t col = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t row = blockIdx.y;
+    if (col >= ne_total_cols || row >= nrows) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+    const int64_t dst_row = (int64_t) idxs[row];
+    ggml_cuda_pdl_lc();
+    const float v = (col < ne_raw) ? src0[row * s01 + col] : fill_val;
+    dst[dst_row * s1 + col] = ggml_cuda_cast<dst_t>(v);
+}
+
+template <typename idx_t, typename dst_t>
+static void set_rows_concat_fill_launch(
+        const float * src0_d, const idx_t * idxs_d, dst_t * dst_d,
+        float fill_val, int64_t ne_raw, int64_t ne_total_cols, int64_t nrows,
+        int64_t s01, int64_t s1, cudaStream_t stream) {
+    const dim3 block_dims(CUDA_SET_ROWS_BLOCK_SIZE, 1, 1);
+    const dim3 grid_dims((unsigned int) ((ne_total_cols + CUDA_SET_ROWS_BLOCK_SIZE - 1) / CUDA_SET_ROWS_BLOCK_SIZE), (unsigned int) nrows, 1);
+    const ggml_cuda_kernel_launch_params lp(grid_dims, block_dims, 0, stream);
+    ggml_cuda_kernel_launch(k_set_rows_concat_fill<idx_t, dst_t>, lp,
+        src0_d, idxs_d, dst_d, fill_val, ne_raw, ne_total_cols, nrows, s01, s1);
+}
+
+void ggml_cuda_op_set_rows_concat_fill(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, float fill_val,
+        int64_t ne_pad, const ggml_tensor * idxs, ggml_tensor * dst) {
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && src0->nb[0] == sizeof(float));
+    GGML_ASSERT(idxs->type == GGML_TYPE_I64 || idxs->type == GGML_TYPE_I32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16);
+
+    const int64_t ne_raw        = src0->ne[0];
+    const int64_t ne_total_cols = ne_raw + ne_pad;
+    const int64_t nrows         = src0->ne[1];
+    GGML_ASSERT(dst->ne[0] == ne_total_cols && nrows > 0 && nrows <= 65535);
+    const int64_t s01 = src0->nb[1] / sizeof(float);
+    const int64_t s1  = dst->nb[1] / ggml_type_size(dst->type);
+    const float * src0_d = (const float *) src0->data;
+    cudaStream_t  stream = ctx.stream();
+
+    if (idxs->type == GGML_TYPE_I64) {
+        const int64_t * idxs_d = (const int64_t *) idxs->data;
+        if (dst->type == GGML_TYPE_F16) {
+            set_rows_concat_fill_launch(src0_d, idxs_d, (half *) dst->data, fill_val, ne_raw, ne_total_cols, nrows, s01, s1, stream);
+        } else if (dst->type == GGML_TYPE_F32) {
+            set_rows_concat_fill_launch(src0_d, idxs_d, (float *) dst->data, fill_val, ne_raw, ne_total_cols, nrows, s01, s1, stream);
+        } else {
+            set_rows_concat_fill_launch(src0_d, idxs_d, (nv_bfloat16 *) dst->data, fill_val, ne_raw, ne_total_cols, nrows, s01, s1, stream);
+        }
+    } else {
+        const int32_t * idxs_d = (const int32_t *) idxs->data;
+        if (dst->type == GGML_TYPE_F16) {
+            set_rows_concat_fill_launch(src0_d, idxs_d, (half *) dst->data, fill_val, ne_raw, ne_total_cols, nrows, s01, s1, stream);
+        } else if (dst->type == GGML_TYPE_F32) {
+            set_rows_concat_fill_launch(src0_d, idxs_d, (float *) dst->data, fill_val, ne_raw, ne_total_cols, nrows, s01, s1, stream);
+        } else {
+            set_rows_concat_fill_launch(src0_d, idxs_d, (nv_bfloat16 *) dst->data, fill_val, ne_raw, ne_total_cols, nrows, s01, s1, stream);
+        }
     }
 }

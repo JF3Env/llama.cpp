@@ -612,7 +612,7 @@ static void rms_norm_f32_dispatch(
     const int n4 = ncols / 4;
     GGML_ASSERT(!q8_1_targets.any() || (vec && n4 <= 4096 && std::is_same_v<T, float> && !do_add && !do_scale));
     GGML_ASSERT(q8_1_targets.mmvq == nullptr || ncols % QK8_1 == 0);
-    GGML_ASSERT(!q8_1_targets.has_few() || ncols % QK_K == 0);
+    GGML_ASSERT(!q8_1_targets.has_few() || (q8_1_targets.few_collapse ? (ncols % 64 == 0) : (ncols % QK_K == 0)));
     if (vec) {
         if (n4 <= 32) {
             RMS_NORM_LAUNCH(32,   1, true);
@@ -1131,4 +1131,222 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t s03 = nb03 / ts0;
 
     l2_norm_f32_cuda(src0_d, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream);
+}
+
+static __device__ __forceinline__ float norm_gate_sigmoid(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+static __device__ __forceinline__ float norm_gate_silu(float x) {
+    return x / (1.0f + expf(-x));
+}
+
+// fused RMS_NORM + MUL(weight) + UNARY(SIGMOID|SILU, gate) + MUL (+ optional inline Q8_1)
+template <int block_size, int vpt, float (*gate_op)(float), int q8_mode>
+static __global__ void rms_norm_mul_gate_f32_vec4(
+        const float * __restrict__ x,
+        const float * __restrict__ mul,
+        const float * __restrict__ gate,
+        float * __restrict__ dst,
+        const int ncols,
+        const int nchannels,
+        const int nsamples,
+        const int64_t x_s1, const int64_t x_s2, const int64_t x_s3,
+        const int64_t m_s1, const int64_t m_s2, const int64_t m_s3,
+        const uint3 m_nr_fd, const uint3 m_nc_fd, const uint3 m_ns_fd,
+        const int64_t g_s1, const int64_t g_s2, const int64_t g_s3,
+        const float eps,
+        block_q8_1 * __restrict__ q8_1_dst,
+        int4 * __restrict__ few_d4,
+        int4 * __restrict__ few_ds4,
+        const int few_collapse) {
+    ggml_cuda_pdl_lc();
+    const int nrows  = gridDim.x;
+    const int row    = blockIdx.x;
+    const int tid    = threadIdx.x;
+    const int ncols4 = ncols / 4;
+
+    extern __shared__ float s_sum[];
+    ggml_cuda_pdl_sync();
+
+    for (int sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
+        for (int channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
+            const int64_t row_flat = (int64_t(sample) * nchannels + channel) * nrows + row;
+            const float4 * xc = (const float4 *) (x + sample * x_s3 + channel * x_s2 + row * x_s1);
+            const float4 * gc = (const float4 *) (gate + sample * g_s3 + channel * g_s2 + row * g_s1);
+            float4       * dc = (float4       *) (dst + row_flat * ncols);
+
+            const uint32_t mr = fastmodulo(row, m_nr_fd);
+            const uint32_t mc = fastmodulo(channel, m_nc_fd);
+            const uint32_t ms = fastmodulo(sample, m_ns_fd);
+            const float4 * mul4 = (const float4 *) (mul + ms * m_s3 + mc * m_s2 + mr * m_s1);
+
+            [[maybe_unused]] block_q8_1 * q8_1_row = ((q8_mode == 1 || q8_mode == 4) && q8_1_dst != nullptr)
+                ? (q8_1_dst + row_flat * (ncols / QK8_1)) : nullptr;
+            [[maybe_unused]] int few_col4_base = 0;
+            [[maybe_unused]] int few_row       = 0;
+            [[maybe_unused]] int few_ch        = 0;
+            [[maybe_unused]] int few_ne11      = 0;
+            [[maybe_unused]] int few_nunits    = 0;
+            [[maybe_unused]] int few_ncg       = 0;
+            if constexpr (q8_mode >= 2) {
+                if (few_collapse) {
+                    few_col4_base = row * ncols4;
+                    few_row       = channel;
+                    few_ch        = sample;
+                    few_ne11      = nchannels;
+                    few_nunits    = (nrows * ncols) / QK_K;
+                } else {
+                    few_col4_base = 0;
+                    few_row       = row;
+                    few_ch        = sample * nchannels + channel;
+                    few_ne11      = nrows;
+                    few_nunits    = ncols / QK_K;
+                }
+                few_ncg = (few_ne11 + GGML_CUDA_Q8_1_FEW_NCOLS - 1) / GGML_CUDA_Q8_1_FEW_NCOLS;
+            }
+
+            float4 xs[vpt];
+            float4 ws[vpt];
+            float  tmp = 0.0f;
+#pragma unroll
+            for (int k = 0; k < vpt; ++k) {
+                const int i = tid + k * block_size;
+                if (i < ncols4) {
+                    xs[k] = xc[i];
+                    ws[k] = mul4[i];
+                    tmp += xs[k].x * xs[k].x + xs[k].y * xs[k].y + xs[k].z * xs[k].z + xs[k].w * xs[k].w;
+                }
+            }
+            tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+            const float scale = rsqrtf(tmp / ncols + eps);
+
+#pragma unroll
+            for (int k = 0; k < vpt; ++k) {
+                const int i = tid + k * block_size;
+                if (i < ncols4) {
+                    const float4 g4 = gc[i];
+                    const float4 r = make_float4(
+                        (scale * xs[k].x * ws[k].x) * gate_op(g4.x),
+                        (scale * xs[k].y * ws[k].y) * gate_op(g4.y),
+                        (scale * xs[k].z * ws[k].z) * gate_op(g4.z),
+                        (scale * xs[k].w * ws[k].w) * gate_op(g4.w));
+                    dc[i] = r;
+                    if constexpr (q8_mode == 1) {
+                        ggml_cuda_store_q8_1_vec4(q8_1_row, i >> 3, tid & 7, r);
+                    } else if constexpr (q8_mode == 2) {
+                        ggml_cuda_store_mmq_few_vec4_t<true, false, false>(
+                            few_d4, nullptr, few_col4_base + i, few_row, few_ch, few_nunits, few_ncg, few_ne11, r);
+                    } else if constexpr (q8_mode == 3) {
+                        ggml_cuda_store_mmq_few_vec4_t<false, true, false>(
+                            nullptr, few_ds4, few_col4_base + i, few_row, few_ch, few_nunits, few_ncg, few_ne11, r);
+                    } else if constexpr (q8_mode == 4) {
+                        if (q8_1_dst != nullptr) {
+                            ggml_cuda_store_q8_1_vec4(q8_1_row, i >> 3, tid & 7, r);
+                        }
+                        if (few_d4 != nullptr || few_ds4 != nullptr) {
+                            ggml_cuda_store_mmq_few_vec4(
+                                few_d4, few_ds4, few_col4_base + i, few_row, few_ch, few_nunits, few_ncg, few_ne11, r);
+                        }
+                    }
+                }
+            }
+
+            if constexpr (block_size > WARP_SIZE) {
+                __syncthreads();
+            }
+        }
+    }
+}
+
+template <float (*gate_op)(float)>
+static void rms_norm_mul_gate_dispatch(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * rms_norm, const ggml_tensor * norm_w,
+        const ggml_tensor * gate, ggml_tensor * dst, const ggml_cuda_q8_1_targets & q8_1_targets) {
+    const ggml_tensor * x = rms_norm->src[0];
+    float eps = 0.0f;
+    memcpy(&eps, rms_norm->op_params, sizeof(float));
+    GGML_ASSERT(eps >= 0.0f);
+
+    const int ncols     = (int) x->ne[0];
+    const int nrows     = (int) x->ne[1];
+    const int nchannels = (int) x->ne[2];
+    const int nsamples  = (int) x->ne[3];
+    const int n4        = ncols / 4;
+    GGML_ASSERT(ncols % 4 == 0 && n4 > 0 && n4 <= 256);
+    GGML_ASSERT(q8_1_targets.mmvq == nullptr || ncols % QK8_1 == 0);
+    GGML_ASSERT(!q8_1_targets.has_few() || (q8_1_targets.few_collapse ? (ncols % 64 == 0 && (nrows * ncols) % QK_K == 0) : (ncols % QK_K == 0)));
+
+    const int64_t x_s1 = x->nb[1] / sizeof(float);
+    const int64_t x_s2 = x->nb[2] / sizeof(float);
+    const int64_t x_s3 = x->nb[3] / sizeof(float);
+    const int64_t m_s1 = norm_w->nb[1] / sizeof(float);
+    const int64_t m_s2 = norm_w->nb[2] / sizeof(float);
+    const int64_t m_s3 = norm_w->nb[3] / sizeof(float);
+    const int64_t g_s1 = gate->nb[1] / sizeof(float);
+    const int64_t g_s2 = gate->nb[2] / sizeof(float);
+    const int64_t g_s3 = gate->nb[3] / sizeof(float);
+
+    const uint3 m_nr_fd = init_fastdiv_values((uint32_t) norm_w->ne[1]);
+    const uint3 m_nc_fd = init_fastdiv_values((uint32_t) norm_w->ne[2]);
+    const uint3 m_ns_fd = init_fastdiv_values((uint32_t) norm_w->ne[3]);
+
+    const dim3 blocks_num((unsigned int) nrows, (unsigned int) MIN(nchannels, UINT16_MAX), (unsigned int) MIN(nsamples, UINT16_MAX));
+    cudaStream_t stream = ctx.stream();
+
+    auto launch_bs = [&](auto bs_tag) {
+        constexpr int bs = decltype(bs_tag)::value;
+        const size_t shmem = bs > WARP_SIZE ? 32 * sizeof(float) : 0;
+        const ggml_cuda_kernel_launch_params lp(blocks_num, dim3(bs, 1, 1), shmem, stream);
+        const bool has_m  = q8_1_targets.mmvq != nullptr;
+        const bool has_d4 = q8_1_targets.few_d4 != nullptr;
+        const bool has_ds = q8_1_targets.few_ds4 != nullptr;
+        if (!q8_1_targets.any()) {
+            ggml_cuda_kernel_launch(rms_norm_mul_gate_f32_vec4<bs, 1, gate_op, 0>, lp,
+                (const float *) x->data, (const float *) norm_w->data, (const float *) gate->data, (float *) dst->data,
+                ncols, nchannels, nsamples, x_s1, x_s2, x_s3, m_s1, m_s2, m_s3, m_nr_fd, m_nc_fd, m_ns_fd,
+                g_s1, g_s2, g_s3, eps, nullptr, nullptr, nullptr, 0);
+        } else if (has_m && !has_d4 && !has_ds) {
+            ggml_cuda_kernel_launch(rms_norm_mul_gate_f32_vec4<bs, 1, gate_op, 1>, lp,
+                (const float *) x->data, (const float *) norm_w->data, (const float *) gate->data, (float *) dst->data,
+                ncols, nchannels, nsamples, x_s1, x_s2, x_s3, m_s1, m_s2, m_s3, m_nr_fd, m_nc_fd, m_ns_fd,
+                g_s1, g_s2, g_s3, eps, (block_q8_1 *) q8_1_targets.mmvq, nullptr, nullptr, 0);
+        } else if (!has_m && has_d4 && !has_ds) {
+            ggml_cuda_kernel_launch(rms_norm_mul_gate_f32_vec4<bs, 1, gate_op, 2>, lp,
+                (const float *) x->data, (const float *) norm_w->data, (const float *) gate->data, (float *) dst->data,
+                ncols, nchannels, nsamples, x_s1, x_s2, x_s3, m_s1, m_s2, m_s3, m_nr_fd, m_nc_fd, m_ns_fd,
+                g_s1, g_s2, g_s3, eps, nullptr, q8_1_targets.few_d4, nullptr, (int) q8_1_targets.few_collapse);
+        } else if (!has_m && !has_d4 && has_ds) {
+            ggml_cuda_kernel_launch(rms_norm_mul_gate_f32_vec4<bs, 1, gate_op, 3>, lp,
+                (const float *) x->data, (const float *) norm_w->data, (const float *) gate->data, (float *) dst->data,
+                ncols, nchannels, nsamples, x_s1, x_s2, x_s3, m_s1, m_s2, m_s3, m_nr_fd, m_nc_fd, m_ns_fd,
+                g_s1, g_s2, g_s3, eps, nullptr, nullptr, q8_1_targets.few_ds4, (int) q8_1_targets.few_collapse);
+        } else {
+            ggml_cuda_kernel_launch(rms_norm_mul_gate_f32_vec4<bs, 1, gate_op, 4>, lp,
+                (const float *) x->data, (const float *) norm_w->data, (const float *) gate->data, (float *) dst->data,
+                ncols, nchannels, nsamples, x_s1, x_s2, x_s3, m_s1, m_s2, m_s3, m_nr_fd, m_nc_fd, m_ns_fd,
+                g_s1, g_s2, g_s3, eps, (block_q8_1 *) q8_1_targets.mmvq, q8_1_targets.few_d4, q8_1_targets.few_ds4, (int) q8_1_targets.few_collapse);
+        }
+    };
+
+    if (n4 <= 32) {
+        launch_bs(std::integral_constant<int, 32>{});
+    } else if (n4 <= 128) {
+        launch_bs(std::integral_constant<int, 128>{});
+    } else {
+        launch_bs(std::integral_constant<int, 256>{});
+    }
+}
+
+void ggml_cuda_op_rms_norm_mul_gate_q8_1(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * rms_norm, const ggml_tensor * norm_w,
+        const ggml_tensor * gate, ggml_unary_op gate_op, ggml_tensor * dst,
+        const ggml_cuda_q8_1_targets & q8_1_targets) {
+    if (gate_op == GGML_UNARY_OP_SIGMOID) {
+        rms_norm_mul_gate_dispatch<norm_gate_sigmoid>(ctx, rms_norm, norm_w, gate, dst, q8_1_targets);
+    } else if (gate_op == GGML_UNARY_OP_SILU) {
+        rms_norm_mul_gate_dispatch<norm_gate_silu>(ctx, rms_norm, norm_w, gate, dst, q8_1_targets);
+    } else {
+        GGML_ABORT("unsupported gate op for rms_norm_mul_gate");
+    }
 }

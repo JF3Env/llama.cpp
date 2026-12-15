@@ -248,3 +248,23 @@ void ggml_cuda_op_unary_mul_strided_cont_q8_1(ggml_backend_cuda_context & ctx, c
         ggml_tensor * unary_node, ggml_tensor * mul_node, int64_t ne0_2d, int64_t nb01_2d,
         const ggml_cuda_q8_1_targets & q8_1_targets);
 void ggml_cuda_op_add_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_q8_1_targets & q8_1_targets);
+
+void ggml_cuda_op_dot_sigmoid_bcast_mul_add(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * w_gate, const ggml_tensor * x,
+        const ggml_tensor * shexp, const ggml_tensor * moe_out, ggml_tensor * dst);
+
+void ggml_cuda_op_kpool_rms_norm_mul_rope_set_rows(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src_cache, const ggml_tensor * src_idxs,
+        int kpool, float scale_val, const ggml_tensor * rms_norm, const ggml_tensor * norm_w,
+        const ggml_tensor * rope, ggml_tensor * set_rows);
+
+void ggml_cuda_op_set_rows_concat_fill(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, float fill_val,
+        int64_t ne_pad, const ggml_tensor * idxs, ggml_tensor * dst);
+
+void ggml_cuda_op_rms_norm_mul_gate_q8_1(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * rms_norm, const ggml_tensor * norm_w,
+        const ggml_tensor * gate, ggml_unary_op gate_op, ggml_tensor * dst,
+        const ggml_cuda_q8_1_targets & q8_1_targets);
+
+void ggml_cuda_lightning_indexer_const_w(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float const_w);
