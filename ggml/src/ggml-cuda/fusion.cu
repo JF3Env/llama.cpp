@@ -12,6 +12,7 @@
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
+#include "quantize.cuh"
 #include "rope.cuh"
 #include "snake.cuh"
 #include "softcap.cuh"
@@ -2695,32 +2696,42 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
     return idxs[3] - i;
 }
 
-// try and fuse nodes and return the number of nodes to skip
-void * ggml_cuda_q8_1_try_acquire_producer(
+static_assert(GGML_CUDA_Q8_1_FEW_NCOLS == MMQ_FEW_NCOLS, "Q8_1_FEW_NCOLS mismatch");
+static_assert(GGML_CUDA_Q8_1_FEW_INT4  == MMQ_FEW_Q8_1_INT4, "Q8_1_FEW_INT4 mismatch");
+
+static constexpr mmq_q8_1_ds_layout q8_1_mmq_few_ds_layout(const ggml_type type) {
+    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_IQ1_S ?
+        MMQ_Q8_1_DS_LAYOUT_DS4 : MMQ_Q8_1_DS_LAYOUT_D4;
+}
+
+ggml_cuda_q8_1_targets ggml_cuda_q8_1_try_acquire_producer_targets(
         ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int start_idx,
-        const ggml_tensor * produced_dst, bool require_pad_multiple) {
+        const ggml_tensor * produced_dst, bool require_pad_multiple,
+        ggml_cuda_q8_1_few_mode few_mode, bool allow_few_3d) {
+    ggml_cuda_q8_1_targets out = {};
     if (cuda_ctx == nullptr || cgraph == nullptr || produced_dst == nullptr) {
-        return nullptr;
+        return out;
     }
     if (!cuda_ctx->q8_1_cache.graph_active || !cuda_ctx->q8_1_cache.stream_safe || ggml_cuda_q8_1_cache::is_disabled()) {
-        return nullptr;
+        return out;
     }
     if (produced_dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(produced_dst) || produced_dst->data == nullptr) {
-        return nullptr;
+        return out;
     }
     const int64_t total_ne = ggml_nelements(produced_dst);
     if (total_ne == 0 || (produced_dst->ne[0] % QK8_1 != 0 && total_ne % MATRIX_ROW_PADDING != 0)) {
-        return nullptr;
+        return out;
     }
 
     uintptr_t prod_lo = 0, prod_hi = 0;
     ggml_cuda_q8_1_cache::tensor_byte_span(produced_dst, prod_lo, prod_hi);
     if (prod_lo >= prod_hi) {
-        return nullptr;
+        return out;
     }
 
     const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
-    const int end_idx = std::min(cgraph->n_nodes, start_idx + 40);
+    const bool few_arch_ok = !GGML_CUDA_CC_IS_RDNA3(cc) && !GGML_CUDA_CC_IS_RDNA4(cc);
+    const int end_idx = std::min(cgraph->n_nodes, start_idx + 128);
     auto overlaps_prod = [&](const ggml_tensor * t) -> bool {
         if (t == nullptr) {
             return true;
@@ -2729,6 +2740,21 @@ void * ggml_cuda_q8_1_try_acquire_producer(
         ggml_cuda_q8_1_cache::tensor_byte_span(t, c_lo, c_hi);
         return (c_lo >= c_hi) || (c_lo < prod_hi && prod_lo < c_hi);
     };
+
+    bool want_mmvq = false;
+    ggml_cuda_q8_1_cache::key_t mmvq_key = {};
+    size_t mmvq_nbytes = 0;
+
+    bool want_few_d4 = false;
+    bool want_few_ds4 = false;
+    bool clobbered_few_d4 = false;
+    bool clobbered_few_ds4 = false;
+    bool has_few_shape = false;
+    ggml_cuda_q8_1_cache::key_t few_key = {};
+    size_t few_nbytes = 0;
+    int64_t few_ne10 = 0, few_ne11 = 0, few_ne12 = 0, few_ne13 = 0;
+    bool few_collapse = false;
+
     for (int j = start_idx + 1; j < end_idx; ++j) {
         const ggml_tensor * cand = cgraph->nodes[j];
         if (cand == nullptr) {
@@ -2748,13 +2774,13 @@ void * ggml_cuda_q8_1_try_acquire_producer(
             continue;
         }
         if (cand->op == GGML_OP_MUL_MAT || cand->op == GGML_OP_MUL_MAT_ID) {
+            if (overlaps_prod(cand)) {
+                break;
+            }
             const ggml_tensor * s0 = cand->src[0];
             const ggml_tensor * s1 = cand->src[1];
             if (s0 != nullptr && s1 != nullptr &&
-                    s1->data == produced_dst->data &&
                     s1->type == GGML_TYPE_F32 &&
-                    ggml_is_contiguous(s1) &&
-                    ggml_nbytes(s1) == ggml_nbytes(produced_dst) &&
                     ggml_is_quantized(s0->type) &&
                     cand->type == GGML_TYPE_F32) {
                 const bool is_id = (cand->op == GGML_OP_MUL_MAT_ID);
@@ -2763,29 +2789,101 @@ void * ggml_cuda_q8_1_try_acquire_producer(
                 const bool uses_mmvq = !uses_mmq_few &&
                     (is_id ? (ncols <= get_mmvq_mmid_max_batch(s0->type, cc))
                            : ggml_cuda_should_use_mmvq(s0->type, cc, ncols));
-                if (uses_mmvq) {
-                    const bool pad_ok = require_pad_multiple
-                        ? (s1->ne[0] % MATRIX_ROW_PADDING == 0 && total_ne % MATRIX_ROW_PADDING == 0)
-                        : ((s1->ne[0] == produced_dst->ne[0] && produced_dst->ne[0] % QK8_1 == 0) ||
-                           (s1->ne[0] % MATRIX_ROW_PADDING == 0 && produced_dst->ne[0] % MATRIX_ROW_PADDING == 0));
-                    if (pad_ok) {
-                        size_t nbytes = 0;
-                        const ggml_cuda_q8_1_cache::key_t key = ggml_cuda_q8_1_cache::make_mmvq_key(s1, nbytes);
-                        return cuda_ctx->q8_1_cache.acquire_mmvq_producer(cuda_ctx->device, produced_dst, key, nbytes);
+                const bool consumes_prod = s1->data == produced_dst->data &&
+                    ggml_is_contiguous(s1) &&
+                    ggml_nbytes(s1) == ggml_nbytes(produced_dst);
+
+                if (consumes_prod) {
+                    if (uses_mmvq && !want_mmvq) {
+                        const bool pad_ok = require_pad_multiple
+                            ? (s1->ne[0] % MATRIX_ROW_PADDING == 0 && total_ne % MATRIX_ROW_PADDING == 0)
+                            : ((s1->ne[0] == produced_dst->ne[0] && produced_dst->ne[0] % QK8_1 == 0) ||
+                               (s1->ne[0] % MATRIX_ROW_PADDING == 0 && produced_dst->ne[0] % MATRIX_ROW_PADDING == 0));
+                        if (pad_ok) {
+                            mmvq_key = ggml_cuda_q8_1_cache::make_mmvq_key(s1, mmvq_nbytes);
+                            want_mmvq = true;
+                        }
+                    } else if (few_mode != GGML_CUDA_Q8_1_FEW_NONE && few_arch_ok && !is_id && uses_mmq_few &&
+                            s0->type != GGML_TYPE_F8_E4M3 && s0->type != GGML_TYPE_NVFP4 &&
+                            s1->ne[0] % QK_K == 0 && s1->ne[1] <= 3 * MMQ_FEW_NCOLS &&
+                            (allow_few_3d || (s1->ne[2] == 1 && s1->ne[3] == 1))) {
+                        const bool direct =
+                            s1->ne[0] == produced_dst->ne[0] &&
+                            s1->ne[1] == produced_dst->ne[1] &&
+                            s1->ne[2] == produced_dst->ne[2] &&
+                            s1->ne[3] == produced_dst->ne[3];
+                        const bool collapse = (few_mode == GGML_CUDA_Q8_1_FEW_COLLAPSE) && !direct &&
+                            (produced_dst->ne[0] % QK_K == 0) &&
+                            s1->ne[0] == produced_dst->ne[0] * produced_dst->ne[1] &&
+                            s1->ne[1] == produced_dst->ne[2] &&
+                            s1->ne[2] == produced_dst->ne[3] &&
+                            s1->ne[3] == 1;
+                        const bool any_2d = (few_mode == GGML_CUDA_Q8_1_FEW_ANY_2D) &&
+                            s1->ne[2] == 1 && s1->ne[3] == 1 &&
+                            s1->ne[0] * s1->ne[1] == total_ne;
+
+                        if (direct || collapse || any_2d) {
+                            const bool shape_ok = !has_few_shape ||
+                                (s1->ne[0] == few_ne10 && s1->ne[1] == few_ne11 &&
+                                 s1->ne[2] == few_ne12 && s1->ne[3] == few_ne13);
+                            if (shape_ok) {
+                                const mmq_q8_1_ds_layout ds_layout = q8_1_mmq_few_ds_layout(s0->type);
+                                const bool can_d4  = (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4)  && !clobbered_few_d4;
+                                const bool can_ds4 = (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) && !clobbered_few_ds4;
+                                if (can_d4 || can_ds4) {
+                                    if (!has_few_shape) {
+                                        const int64_t nunits = s1->ne[0] / QK_K;
+                                        const int64_t ncg    = (s1->ne[1] + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS;
+                                        few_nbytes = (size_t) (s1->ne[2] * s1->ne[3] * nunits * ncg * MMQ_FEW_Q8_1_INT4) * sizeof(int4);
+                                        few_key = {};
+                                        few_key.src_data    = s1->data;
+                                        few_key.src_type    = s1->type;
+                                        few_key.ne10        = s1->ne[0];
+                                        few_key.ne11        = s1->ne[1];
+                                        few_key.ne12        = s1->ne[2];
+                                        few_key.ne13        = s1->ne[3];
+                                        few_key.s11         = s1->nb[1] / s1->nb[0];
+                                        few_key.s12         = s1->nb[2] / s1->nb[0];
+                                        few_key.s13         = s1->nb[3] / s1->nb[0];
+                                        few_key.ne10_padded = s1->ne[0];
+                                        few_key.flags       = 0u;
+                                        few_ne10            = s1->ne[0];
+                                        few_ne11            = s1->ne[1];
+                                        few_ne12            = s1->ne[2];
+                                        few_ne13            = s1->ne[3];
+                                        few_collapse        = collapse;
+                                        has_few_shape       = true;
+                                    }
+                                    if (can_d4) {
+                                        want_few_d4 = true;
+                                    } else {
+                                        want_few_ds4 = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if (!is_id && uses_mmq_few &&
+                        s0->type != GGML_TYPE_F8_E4M3 && s0->type != GGML_TYPE_NVFP4) {
+                    if (q8_1_mmq_few_ds_layout(s0->type) == MMQ_Q8_1_DS_LAYOUT_D4) {
+                        clobbered_few_d4 = true;
+                    } else {
+                        clobbered_few_ds4 = true;
                     }
                 }
             }
+            continue;
         }
         if (cand->op == GGML_OP_CPY) {
             if (overlaps_prod(cand) || overlaps_prod(cand->src[1]) ||
                     (cand->src[1] && cand->src[1]->view_src && overlaps_prod(cand->src[1]->view_src))) {
-                return nullptr;
+                break;
             }
             continue;
         }
         if (cand->op == GGML_OP_SET_ROWS) {
             if (overlaps_prod(cand) || (cand->view_src && overlaps_prod(cand->view_src))) {
-                return nullptr;
+                break;
             }
             continue;
         }
@@ -2793,10 +2891,38 @@ void * ggml_cuda_q8_1_try_acquire_producer(
             cand->op == GGML_OP_FILL || cand->op == GGML_OP_SSM_CONV ||
             cand->op == GGML_OP_GATED_DELTA_NET || cand->op == GGML_OP_FLASH_ATTN_EXT;
         if (!writes_only_dst || overlaps_prod(cand)) {
-            return nullptr;
+            break;
         }
     }
-    return nullptr;
+
+    if (want_mmvq) {
+        out.mmvq = cuda_ctx->q8_1_cache.acquire_mmvq_producer(cuda_ctx->device, produced_dst, mmvq_key, mmvq_nbytes);
+    }
+    if (want_few_d4) {
+        out.few_d4 = (int4 *) cuda_ctx->q8_1_cache.acquire_slot_producer(
+            ggml_cuda_q8_1_cache::SLOT_MMQ_FEW_D4, cuda_ctx->device, produced_dst, few_key, few_nbytes);
+    }
+    if (want_few_ds4) {
+        out.few_ds4 = (int4 *) cuda_ctx->q8_1_cache.acquire_slot_producer(
+            ggml_cuda_q8_1_cache::SLOT_MMQ_FEW_DS4, cuda_ctx->device, produced_dst, few_key, few_nbytes);
+    }
+    if (out.has_few()) {
+        out.few_ne10     = few_ne10;
+        out.few_ne11     = few_ne11;
+        out.few_ne12     = few_ne12;
+        out.few_ne13     = few_ne13;
+        out.few_collapse = few_collapse;
+    }
+    return out;
+}
+
+// try and fuse nodes and return the number of nodes to skip
+void * ggml_cuda_q8_1_try_acquire_producer(
+        ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int start_idx,
+        const ggml_tensor * produced_dst, bool require_pad_multiple) {
+    return ggml_cuda_q8_1_try_acquire_producer_targets(
+        cuda_ctx, cgraph, start_idx, produced_dst, require_pad_multiple,
+        GGML_CUDA_Q8_1_FEW_NONE, /*allow_few_3d=*/false).mmvq;
 }
 
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
@@ -3321,15 +3447,21 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         ggml_tensor * mul_node = cgraph->nodes[i + 1];
         const ggml_tensor * rms_src = node->src[0];
         const ggml_tensor * mul_src = (mul_node->src[0] == node) ? mul_node->src[1] : mul_node->src[0];
-        void * q8_1_dst = nullptr;
+        ggml_cuda_q8_1_targets q8_1_targets = {};
         if (rms_src->type == GGML_TYPE_F32 && mul_node->type == GGML_TYPE_F32 &&
-                rms_src->ne[0] % MATRIX_ROW_PADDING == 0 && rms_src->ne[0] <= 16384 &&
+                rms_src->ne[0] % QK_K == 0 && rms_src->ne[0] <= 16384 &&
                 mul_src->ne[0] == rms_src->ne[0] &&
                 ((uintptr_t) mul_node->data % 16) == 0 &&
                 ggml_cuda_is_aligned(rms_src, 16) && ggml_cuda_is_aligned(mul_src, 16)) {
-            q8_1_dst = ggml_cuda_q8_1_try_acquire_producer(cuda_ctx, cgraph, i + 1, mul_node, /*require_pad_multiple=*/true);
+            q8_1_targets = ggml_cuda_q8_1_try_acquire_producer_targets(
+                cuda_ctx, cgraph, i + 1, mul_node, /*require_pad_multiple=*/true,
+                GGML_CUDA_Q8_1_FEW_COLLAPSE, /*allow_few_3d=*/true);
         }
-        ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, mul_node, q8_1_dst);
+        if (q8_1_targets.any()) {
+            ggml_cuda_op_rms_norm_fused_q8_1(*cuda_ctx, node, mul_node, q8_1_targets);
+        } else {
+            ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, mul_node, nullptr);
+        }
         return 1;
     }
 
@@ -3446,8 +3578,16 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 ggml_cuda_q8_1_cache::tensor_byte_span(cont_src, s_lo, s_hi);
                 const bool disjoint_cont = d_lo < d_hi && s_lo < s_hi && (d_hi <= s_lo || s_hi <= d_lo);
                 if (disjoint_cont) {
-                    void * q8_1_dst = ggml_cuda_q8_1_try_acquire_producer(cuda_ctx, cgraph, i + 2, mul_node, /*require_pad_multiple=*/true);
-                    ggml_cuda_op_unary_mul_strided_cont(*cuda_ctx, cont_src, unary_node, mul_node, ne0_2d, nb1_2d, q8_1_dst);
+                    const bool can_vec4 = (ne0_2d % 4 == 0) && ((nb1_2d & 15) == 0) &&
+                        ((((uintptr_t) cont_src->data | (uintptr_t) other_src->data | (uintptr_t) mul_node->data) & 15u) == 0);
+                    const ggml_cuda_q8_1_targets q8_1_targets = ggml_cuda_q8_1_try_acquire_producer_targets(
+                        cuda_ctx, cgraph, i + 2, mul_node, /*require_pad_multiple=*/true,
+                        can_vec4 ? GGML_CUDA_Q8_1_FEW_ANY_2D : GGML_CUDA_Q8_1_FEW_NONE, /*allow_few_3d=*/false);
+                    if (q8_1_targets.any()) {
+                        ggml_cuda_op_unary_mul_strided_cont_q8_1(*cuda_ctx, cont_src, unary_node, mul_node, ne0_2d, nb1_2d, q8_1_targets);
+                    } else {
+                        ggml_cuda_op_unary_mul_strided_cont(*cuda_ctx, cont_src, unary_node, mul_node, ne0_2d, nb1_2d, nullptr);
+                    }
                     return 2;
                 }
             }
@@ -3460,14 +3600,22 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         ggml_tensor * mul_node = cgraph->nodes[i + 1];
         const ggml_tensor * unary_src = node->src[0];
         const ggml_tensor * other_src = (mul_node->src[0] == node) ? mul_node->src[1] : mul_node->src[0];
-        void * q8_1_dst = nullptr;
+        ggml_cuda_q8_1_targets q8_1_targets = {};
         const ggml_unary_op uop = ggml_get_unary_op(node);
         if ((uop == GGML_UNARY_OP_SILU || uop == GGML_UNARY_OP_SIGMOID) &&
                 unary_src->type == GGML_TYPE_F32 && other_src->type == GGML_TYPE_F32 && mul_node->type == GGML_TYPE_F32 &&
                 ggml_is_contiguous(unary_src) && ggml_is_contiguous(other_src) && ggml_is_contiguous(mul_node)) {
-            q8_1_dst = ggml_cuda_q8_1_try_acquire_producer(cuda_ctx, cgraph, i + 1, mul_node, /*require_pad_multiple=*/true);
+            const bool can_vec4 = (mul_node->ne[0] % 4 == 0) &&
+                ((((uintptr_t) unary_src->data | (uintptr_t) other_src->data | (uintptr_t) mul_node->data) & 15u) == 0);
+            q8_1_targets = ggml_cuda_q8_1_try_acquire_producer_targets(
+                cuda_ctx, cgraph, i + 1, mul_node, /*require_pad_multiple=*/true,
+                can_vec4 ? GGML_CUDA_Q8_1_FEW_ANY_2D : GGML_CUDA_Q8_1_FEW_NONE, /*allow_few_3d=*/false);
         }
-        ggml_cuda_op_unary_mul(*cuda_ctx, node, mul_node, q8_1_dst);
+        if (q8_1_targets.any()) {
+            ggml_cuda_op_unary_mul_q8_1(*cuda_ctx, node, mul_node, q8_1_targets);
+        } else {
+            ggml_cuda_op_unary_mul(*cuda_ctx, node, mul_node, nullptr);
+        }
         return 1;
     }
 
@@ -3497,8 +3645,16 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 ggml_cuda_q8_1_cache::tensor_byte_span(unary_src, s_lo, s_hi);
                 const bool disjoint_src = d_lo < d_hi && s_lo < s_hi && (d_hi <= s_lo || s_hi <= d_lo);
                 if (disjoint_src) {
-                    void * q8_1_dst = ggml_cuda_q8_1_try_acquire_producer(cuda_ctx, cgraph, i + 1, mul_node, /*require_pad_multiple=*/true);
-                    ggml_cuda_op_unary_mul_strided_cont(*cuda_ctx, unary_src, unary_node, mul_node, ne0_2d, nb1_2d, q8_1_dst);
+                    const bool can_vec4 = (ne0_2d % 4 == 0) && ((nb1_2d & 15) == 0) &&
+                        ((((uintptr_t) unary_src->data | (uintptr_t) other_src->data | (uintptr_t) mul_node->data) & 15u) == 0);
+                    const ggml_cuda_q8_1_targets q8_1_targets = ggml_cuda_q8_1_try_acquire_producer_targets(
+                        cuda_ctx, cgraph, i + 1, mul_node, /*require_pad_multiple=*/true,
+                        can_vec4 ? GGML_CUDA_Q8_1_FEW_ANY_2D : GGML_CUDA_Q8_1_FEW_NONE, /*allow_few_3d=*/false);
+                    if (q8_1_targets.any()) {
+                        ggml_cuda_op_unary_mul_strided_cont_q8_1(*cuda_ctx, unary_src, unary_node, mul_node, ne0_2d, nb1_2d, q8_1_targets);
+                    } else {
+                        ggml_cuda_op_unary_mul_strided_cont(*cuda_ctx, unary_src, unary_node, mul_node, ne0_2d, nb1_2d, nullptr);
+                    }
                     return 1;
                 }
             }
@@ -3579,12 +3735,17 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                     ((hc_post->nb[1] % 16) == 0) && ((hc_post->nb[2] % 16) == 0) &&
                     ((mul_node->nb[1] % 16) == 0) && ((mul_node->nb[2] % 16) == 0);
                 if (aligned && x_t->ne[1] <= 128) {
-                    void * q8_1_dst = nullptr;
-                    if (ggml_is_contiguous(mul_node) && mul_node->ne[0] % MATRIX_ROW_PADDING == 0) {
-                        q8_1_dst = ggml_cuda_q8_1_try_acquire_producer(cuda_ctx, cgraph, i + 4, mul_node, /*require_pad_multiple=*/true);
+                    ggml_cuda_q8_1_targets q8_1_targets = {};
+                    if (ggml_is_contiguous(mul_node) && mul_node->ne[0] % QK_K == 0) {
+                        q8_1_targets = ggml_cuda_q8_1_try_acquire_producer_targets(
+                            cuda_ctx, cgraph, i + 4, mul_node, /*require_pad_multiple=*/true,
+                            GGML_CUDA_Q8_1_FEW_COLLAPSE, /*allow_few_3d=*/true);
                     }
-                    if (ggml_cuda_op_dsv4_hc_post_rms_norm_mul(*cuda_ctx, hc_post, nullptr, scale_o, rms_node, norm_w, mul_node, q8_1_dst)) {
+                    if (ggml_cuda_op_dsv4_hc_post_rms_norm_mul_q8_1(*cuda_ctx, hc_post, nullptr, scale_o, rms_node, norm_w, mul_node, q8_1_targets)) {
                         return 4;
+                    }
+                    if (q8_1_targets.any()) {
+                        cuda_ctx->q8_1_cache.invalidate_all();
                     }
                 }
             }

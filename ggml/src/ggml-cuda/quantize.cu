@@ -751,7 +751,14 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
         return;
     }
 
-    ggml_cuda_memcpy_1<4>((int *) (yg + (s/2)*WARP_SIZE + 4*g + (k % 16)/4) + 2*(s % 2) + k/16, &q);
+    int32_t q4;
+    memcpy(&q4, &q, sizeof(q4));
+    const int q_y = __shfl_down_sync(0xffffffffu, q4, 4);
+    const int q_z = __shfl_down_sync(0xffffffffu, q4, 8);
+    const int q_w = __shfl_down_sync(0xffffffffu, q4, 12);
+    if ((iu & 48) == 0) {
+        yg[(s/2)*WARP_SIZE + 4*g + (k % 16)/4] = make_int4(q4, q_y, q_z, q_w);
+    }
     if (k == 0) {
         int4 * ds = yg + 4*WARP_SIZE + 4*(g/2) + s/2;
         if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4) {

@@ -1,6 +1,7 @@
 #include "common.cuh"
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
+#include "q8_1-few-store.cuh"
 
 
 static constexpr int DSV4_HC = 4;
@@ -101,7 +102,7 @@ static __global__ void dsv4_hc_comb_f32(
     }
 }
 
-template <bool gated, typename T, bool write_q8_1 = false>
+template <bool gated, typename T, int q8_mode = 0>
 static __global__ void dsv4_hc_pre(
         const T * x,
         const T * weights,
@@ -118,7 +119,9 @@ static __global__ void dsv4_hc_pre(
         int64_t sd0,
         int64_t sd1,
         float   scale,
-        block_q8_1 * q8_1_dst = nullptr) {
+        block_q8_1 * q8_1_dst = nullptr,
+        int4 *       few_d4   = nullptr,
+        int4 *       few_ds4  = nullptr) {
     ggml_cuda_pdl_lc();
     const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i0 >= n_embd) {
@@ -142,13 +145,21 @@ static __global__ void dsv4_hc_pre(
 
         const float out = scale * sum;
         dst[i0*sd0 + it*sd1] = ggml_cuda_cast<T>(out);
-        if constexpr (write_q8_1) {
+        if constexpr (q8_mode == 1) {
             ggml_cuda_store_q8_1_warp32(q8_1_dst, it * (n_embd / QK8_1) + (i0 >> 5), threadIdx.x & 31, out);
+        } else if constexpr (q8_mode == 2) {
+            if (q8_1_dst != nullptr) {
+                ggml_cuda_store_q8_1_warp32(q8_1_dst, it * (n_embd / QK8_1) + (i0 >> 5), threadIdx.x & 31, out);
+            }
+            if (few_d4 != nullptr || few_ds4 != nullptr) {
+                ggml_cuda_store_mmq_few_warp32(
+                    few_d4, few_ds4, i0, it, 0, n_embd >> 8, (n_tokens + GGML_CUDA_Q8_1_FEW_NCOLS - 1) >> 3, n_tokens, out);
+            }
         }
     }
 }
 
-template <bool gated, bool write_q8_1 = false, int HC = 0>
+template <bool gated, int q8_mode = 0, int HC = 0>
 static __global__ void dsv4_hc_pre_f32_vec4(
         const float * __restrict__ x,
         const float * __restrict__ weights,
@@ -163,7 +174,9 @@ static __global__ void dsv4_hc_pre_f32_vec4(
         int64_t sw2,
         int64_t sd1_4,
         float   scale,
-        block_q8_1 * __restrict__ q8_1_dst = nullptr) {
+        block_q8_1 * __restrict__ q8_1_dst = nullptr,
+        int4 * __restrict__       few_d4   = nullptr,
+        int4 * __restrict__       few_ds4  = nullptr) {
     ggml_cuda_pdl_lc();
     const int64_t i4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i4 >= n_embd4) {
@@ -231,18 +244,27 @@ static __global__ void dsv4_hc_pre_f32_vec4(
 
         const float4 out4 = make_float4(scale * sum.x, scale * sum.y, scale * sum.z, scale * sum.w);
         dst4[it * sd1_4 + i4] = out4;
-        if constexpr (write_q8_1) {
+        if constexpr (q8_mode == 1) {
             ggml_cuda_store_q8_1_vec4(q8_1_dst, it * (n_embd4 >> 3) + (i4 >> 3), threadIdx.x & 7, out4);
+        } else if constexpr (q8_mode == 2) {
+            if (q8_1_dst != nullptr) {
+                ggml_cuda_store_q8_1_vec4(q8_1_dst, it * (n_embd4 >> 3) + (i4 >> 3), threadIdx.x & 7, out4);
+            }
+            if (few_d4 != nullptr || few_ds4 != nullptr) {
+                ggml_cuda_store_mmq_few_vec4(
+                    few_d4, few_ds4, i4, it, 0, n_embd4 >> 6, (n_tokens + GGML_CUDA_Q8_1_FEW_NCOLS - 1) >> 3, n_tokens, out4);
+            }
         }
     }
 }
 
-template <bool gated, bool write_q8_1>
+template <bool gated, int q8_mode>
 static __global__ void dsv4_hc_pre_f32_hc4_scalar(
         const float * __restrict__ x,
         const float * __restrict__ weights,
         float * __restrict__ dst,
         int64_t n_embd,
+        int64_t n_tokens,
         int64_t sx1,
         int64_t sx2,
         int64_t sw0,
@@ -250,7 +272,9 @@ static __global__ void dsv4_hc_pre_f32_hc4_scalar(
         int64_t sw2,
         int64_t sd1,
         float   scale,
-        block_q8_1 * __restrict__ q8_1_dst) {
+        block_q8_1 * __restrict__ q8_1_dst,
+        int4 * __restrict__       few_d4,
+        int4 * __restrict__       few_ds4) {
     ggml_cuda_pdl_lc();
     const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i0 >= n_embd) {
@@ -287,8 +311,16 @@ static __global__ void dsv4_hc_pre_f32_hc4_scalar(
     }
     const float out = scale * sum;
     dst[it * sd1 + i0] = out;
-    if constexpr (write_q8_1) {
+    if constexpr (q8_mode == 1) {
         ggml_cuda_store_q8_1_warp32(q8_1_dst, it * (n_embd >> 5) + (i0 >> 5), threadIdx.x & 31, out);
+    } else if constexpr (q8_mode == 2) {
+        if (q8_1_dst != nullptr) {
+            ggml_cuda_store_q8_1_warp32(q8_1_dst, it * (n_embd >> 5) + (i0 >> 5), threadIdx.x & 31, out);
+        }
+        if (few_d4 != nullptr || few_ds4 != nullptr) {
+            ggml_cuda_store_mmq_few_warp32(
+                few_d4, few_ds4, i0, it, 0, n_embd >> 8, (n_tokens + GGML_CUDA_Q8_1_FEW_NCOLS - 1) >> 3, n_tokens, out);
+        }
     }
 }
 
@@ -584,7 +616,7 @@ void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 }
 
 template <typename T>
-static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst, void * q8_1_dst = nullptr) {
+static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_q8_1_targets & q8_1_targets = {}) {
     const ggml_tensor * x       = dst->src[0];
     const ggml_tensor * weights = dst->src[1];
 
@@ -612,7 +644,8 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     const int64_t sd1 = nbd1 / sizeof(T);
 
     if constexpr (std::is_same_v<T, float>) {
-        GGML_ASSERT(q8_1_dst == nullptr || (n_embd % MATRIX_ROW_PADDING == 0 && sd0 == 1 && (n_tokens == 1 || sd1 == n_embd)));
+        GGML_ASSERT(q8_1_targets.mmvq == nullptr || (n_embd % QK8_1 == 0 && sd0 == 1 && (n_tokens == 1 || sd1 == n_embd)));
+        GGML_ASSERT(!q8_1_targets.has_few() || (n_embd % QK_K == 0 && sd0 == 1 && (n_tokens == 1 || sd1 == n_embd)));
         // Low-token (n_tokens < 8) HC==4 fast path: block_size=64 launches 32 CTAs/token (1 full wave on
         // mid-SM GPUs vs 8 CTAs with bs=256), with unrolled HC=4 loads and REG:20 (eliminating 16x runtime loop bloat).
         if (n_tokens < 8 && hc == DSV4_HC && sx0 == 1 && sd0 == 1 && (!gated || sw0 == 1)) {
@@ -620,16 +653,24 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
             const dim3 block_dims(block_size, 1, 1);
             const dim3 grid_dims((n_embd + block_size - 1) / block_size, (unsigned int) n_tokens, 1);
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
-            if (q8_1_dst != nullptr) {
-                auto kernel = gated ? dsv4_hc_pre_f32_hc4_scalar<true, true> : dsv4_hc_pre_f32_hc4_scalar<false, true>;
+            if (q8_1_targets.has_few()) {
+                auto kernel = gated ? dsv4_hc_pre_f32_hc4_scalar<true, 2> : dsv4_hc_pre_f32_hc4_scalar<false, 2>;
                 ggml_cuda_kernel_launch(kernel, launch_params,
                         (const float *) x->data, (const float *) weights->data, (float *) dst->data,
-                        n_embd, sx1, sx2, sw0, sw1, sw2, sd1, scale, (block_q8_1 *) q8_1_dst);
+                        n_embd, n_tokens, sx1, sx2, sw0, sw1, sw2, sd1, scale,
+                        (block_q8_1 *) q8_1_targets.mmvq, q8_1_targets.few_d4, q8_1_targets.few_ds4);
+            } else if (q8_1_targets.mmvq != nullptr) {
+                auto kernel = gated ? dsv4_hc_pre_f32_hc4_scalar<true, 1> : dsv4_hc_pre_f32_hc4_scalar<false, 1>;
+                ggml_cuda_kernel_launch(kernel, launch_params,
+                        (const float *) x->data, (const float *) weights->data, (float *) dst->data,
+                        n_embd, n_tokens, sx1, sx2, sw0, sw1, sw2, sd1, scale,
+                        (block_q8_1 *) q8_1_targets.mmvq, nullptr, nullptr);
             } else {
-                auto kernel = gated ? dsv4_hc_pre_f32_hc4_scalar<true, false> : dsv4_hc_pre_f32_hc4_scalar<false, false>;
+                auto kernel = gated ? dsv4_hc_pre_f32_hc4_scalar<true, 0> : dsv4_hc_pre_f32_hc4_scalar<false, 0>;
                 ggml_cuda_kernel_launch(kernel, launch_params,
                         (const float *) x->data, (const float *) weights->data, (float *) dst->data,
-                        n_embd, sx1, sx2, sw0, sw1, sw2, sd1, scale, nullptr);
+                        n_embd, n_tokens, sx1, sx2, sw0, sw1, sw2, sd1, scale,
+                        nullptr, nullptr, nullptr);
             }
             return;
         }
@@ -644,40 +685,56 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
             const dim3 grid_dims((n_embd4 + block_size - 1) / block_size, (unsigned int) std::min<int64_t>(n_tokens, 65535), 1);
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
             if (hc == DSV4_HC) {
-                if (q8_1_dst != nullptr) {
-                    auto kernel = gated ? dsv4_hc_pre_f32_vec4<true, true, DSV4_HC> : dsv4_hc_pre_f32_vec4<false, true, DSV4_HC>;
+                if (q8_1_targets.has_few()) {
+                    auto kernel = gated ? dsv4_hc_pre_f32_vec4<true, 2, DSV4_HC> : dsv4_hc_pre_f32_vec4<false, 2, DSV4_HC>;
                     ggml_cuda_kernel_launch(kernel, launch_params,
                             (const float *) x->data, (const float *) weights->data, (float *) dst->data,
                             n_embd4, hc, n_tokens,
                             sx1 / 4, sx2 / 4,
                             sw0, gated ? sw1 / 4 : sw1, gated ? sw2 / 4 : sw2,
-                            sd1 / 4, scale, (block_q8_1 *) q8_1_dst);
+                            sd1 / 4, scale, (block_q8_1 *) q8_1_targets.mmvq, q8_1_targets.few_d4, q8_1_targets.few_ds4);
+                } else if (q8_1_targets.mmvq != nullptr) {
+                    auto kernel = gated ? dsv4_hc_pre_f32_vec4<true, 1, DSV4_HC> : dsv4_hc_pre_f32_vec4<false, 1, DSV4_HC>;
+                    ggml_cuda_kernel_launch(kernel, launch_params,
+                            (const float *) x->data, (const float *) weights->data, (float *) dst->data,
+                            n_embd4, hc, n_tokens,
+                            sx1 / 4, sx2 / 4,
+                            sw0, gated ? sw1 / 4 : sw1, gated ? sw2 / 4 : sw2,
+                            sd1 / 4, scale, (block_q8_1 *) q8_1_targets.mmvq, nullptr, nullptr);
                 } else {
-                    auto kernel = gated ? dsv4_hc_pre_f32_vec4<true, false, DSV4_HC> : dsv4_hc_pre_f32_vec4<false, false, DSV4_HC>;
+                    auto kernel = gated ? dsv4_hc_pre_f32_vec4<true, 0, DSV4_HC> : dsv4_hc_pre_f32_vec4<false, 0, DSV4_HC>;
                     ggml_cuda_kernel_launch(kernel, launch_params,
                             (const float *) x->data, (const float *) weights->data, (float *) dst->data,
                             n_embd4, hc, n_tokens,
                             sx1 / 4, sx2 / 4,
                             sw0, gated ? sw1 / 4 : sw1, gated ? sw2 / 4 : sw2,
-                            sd1 / 4, scale, nullptr);
+                            sd1 / 4, scale, nullptr, nullptr, nullptr);
                 }
             } else {
-                if (q8_1_dst != nullptr) {
-                    auto kernel = gated ? dsv4_hc_pre_f32_vec4<true, true, 0> : dsv4_hc_pre_f32_vec4<false, true, 0>;
+                if (q8_1_targets.has_few()) {
+                    auto kernel = gated ? dsv4_hc_pre_f32_vec4<true, 2, 0> : dsv4_hc_pre_f32_vec4<false, 2, 0>;
                     ggml_cuda_kernel_launch(kernel, launch_params,
                             (const float *) x->data, (const float *) weights->data, (float *) dst->data,
                             n_embd4, hc, n_tokens,
                             sx1 / 4, sx2 / 4,
                             sw0, gated ? sw1 / 4 : sw1, gated ? sw2 / 4 : sw2,
-                            sd1 / 4, scale, (block_q8_1 *) q8_1_dst);
+                            sd1 / 4, scale, (block_q8_1 *) q8_1_targets.mmvq, q8_1_targets.few_d4, q8_1_targets.few_ds4);
+                } else if (q8_1_targets.mmvq != nullptr) {
+                    auto kernel = gated ? dsv4_hc_pre_f32_vec4<true, 1, 0> : dsv4_hc_pre_f32_vec4<false, 1, 0>;
+                    ggml_cuda_kernel_launch(kernel, launch_params,
+                            (const float *) x->data, (const float *) weights->data, (float *) dst->data,
+                            n_embd4, hc, n_tokens,
+                            sx1 / 4, sx2 / 4,
+                            sw0, gated ? sw1 / 4 : sw1, gated ? sw2 / 4 : sw2,
+                            sd1 / 4, scale, (block_q8_1 *) q8_1_targets.mmvq, nullptr, nullptr);
                 } else {
-                    auto kernel = gated ? dsv4_hc_pre_f32_vec4<true, false, 0> : dsv4_hc_pre_f32_vec4<false, false, 0>;
+                    auto kernel = gated ? dsv4_hc_pre_f32_vec4<true, 0, 0> : dsv4_hc_pre_f32_vec4<false, 0, 0>;
                     ggml_cuda_kernel_launch(kernel, launch_params,
                             (const float *) x->data, (const float *) weights->data, (float *) dst->data,
                             n_embd4, hc, n_tokens,
                             sx1 / 4, sx2 / 4,
                             sw0, gated ? sw1 / 4 : sw1, gated ? sw2 / 4 : sw2,
-                            sd1 / 4, scale, nullptr);
+                            sd1 / 4, scale, nullptr, nullptr, nullptr);
                 }
             }
             return;
@@ -690,40 +747,57 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
     if constexpr (std::is_same_v<T, float>) {
-        if (q8_1_dst != nullptr) {
-            auto kernel = gated ? dsv4_hc_pre<true, float, true> : dsv4_hc_pre<false, float, true>;
+        if (q8_1_targets.has_few()) {
+            auto kernel = gated ? dsv4_hc_pre<true, float, 2> : dsv4_hc_pre<false, float, 2>;
             ggml_cuda_kernel_launch(kernel, launch_params,
                     (const float *) x->data, (const float *) weights->data, (float *) dst->data,
                     n_embd, hc, n_tokens,
                     sx0, sx1, sx2,
                     sw0, sw1, sw2,
                     sd0, sd1,
-                    scale, (block_q8_1 *) q8_1_dst);
+                    scale, (block_q8_1 *) q8_1_targets.mmvq, q8_1_targets.few_d4, q8_1_targets.few_ds4);
+            return;
+        }
+        if (q8_1_targets.mmvq != nullptr) {
+            auto kernel = gated ? dsv4_hc_pre<true, float, 1> : dsv4_hc_pre<false, float, 1>;
+            ggml_cuda_kernel_launch(kernel, launch_params,
+                    (const float *) x->data, (const float *) weights->data, (float *) dst->data,
+                    n_embd, hc, n_tokens,
+                    sx0, sx1, sx2,
+                    sw0, sw1, sw2,
+                    sd0, sd1,
+                    scale, (block_q8_1 *) q8_1_targets.mmvq, nullptr, nullptr);
             return;
         }
     }
-    auto kernel = gated ? dsv4_hc_pre<true, T, false> : dsv4_hc_pre<false, T, false>;
+    auto kernel = gated ? dsv4_hc_pre<true, T, 0> : dsv4_hc_pre<false, T, 0>;
     ggml_cuda_kernel_launch(kernel, launch_params,
             (const T *) x->data, (const T *) weights->data, (T *) dst->data,
             n_embd, hc, n_tokens,
             sx0, sx1, sx2,
             sw0, sw1, sw2,
             sd0, sd1,
-            scale, nullptr);
+            scale, nullptr, nullptr, nullptr);
 }
 
-void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst, void * q8_1_dst) {
+void ggml_cuda_op_dsv4_hc_pre_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_q8_1_targets & q8_1_targets) {
     switch (dst->type) {
         case GGML_TYPE_F32:
-            dsv4_hc_pre_cuda<float>(ctx, dst, q8_1_dst);
+            dsv4_hc_pre_cuda<float>(ctx, dst, q8_1_targets);
             break;
         case GGML_TYPE_BF16:
-            GGML_ASSERT(q8_1_dst == nullptr);
+            GGML_ASSERT(!q8_1_targets.any());
             dsv4_hc_pre_cuda<nv_bfloat16>(ctx, dst);
             break;
         default:
             GGML_ABORT("unsupported type: %s", ggml_type_name(dst->type));
     }
+}
+
+void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst, void * q8_1_dst) {
+    ggml_cuda_q8_1_targets targets = {};
+    targets.mmvq = q8_1_dst;
+    ggml_cuda_op_dsv4_hc_pre_q8_1(ctx, dst, targets);
 }
 
 template <typename T>
@@ -836,7 +910,7 @@ static void dsv4_hc_post_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             gate_in, gate_out);
 }
 
-template <int block_size, bool gated, bool write_q8_1>
+template <int block_size, bool gated, int q8_mode>
 static __global__ void dsv4_hc_post_rms_norm_mul_f32_vec4(
         const float * __restrict__ x,
         const float * __restrict__ residual,
@@ -845,6 +919,9 @@ static __global__ void dsv4_hc_post_rms_norm_mul_f32_vec4(
         float * __restrict__ hc_dst,
         float * __restrict__ norm_dst,
         block_q8_1 * __restrict__ q8_1_dst,
+        int4 * __restrict__ few_d4,
+        int4 * __restrict__ few_ds4,
+        int few_collapse,
         int64_t n_embd4,
         int64_t hc,
         int64_t n_tokens,
@@ -903,8 +980,22 @@ static __global__ void dsv4_hc_post_rms_norm_mul_f32_vec4(
             r.z *= mw.z;
             r.w *= mw.w;
             nd_dst4[it * snd2_4 + idst * snd1_4 + tid] = r;
-            if constexpr (write_q8_1) {
+            if constexpr (q8_mode == 1) {
                 ggml_cuda_store_q8_1_vec4(q8_1_dst, (it * hc + idst) * (n_embd4 >> 3) + (tid >> 3), tid & 7, r);
+            } else if constexpr (q8_mode == 2) {
+                if (q8_1_dst != nullptr) {
+                    ggml_cuda_store_q8_1_vec4(q8_1_dst, (it * hc + idst) * (n_embd4 >> 3) + (tid >> 3), tid & 7, r);
+                }
+                if (few_d4 != nullptr || few_ds4 != nullptr) {
+                    const int few_col4   = few_collapse ? (int) (idst * n_embd4 + tid) : tid;
+                    const int few_row    = few_collapse ? (int) it : (int) idst;
+                    const int few_ch     = few_collapse ? 0 : (int) it;
+                    const int few_ne11   = few_collapse ? (int) n_tokens : (int) hc;
+                    const int few_nunits = few_collapse ? (int) ((hc * n_embd4) >> 6) : (int) (n_embd4 >> 6);
+                    const int few_ncg    = (few_ne11 + GGML_CUDA_Q8_1_FEW_NCOLS - 1) / GGML_CUDA_Q8_1_FEW_NCOLS;
+                    ggml_cuda_store_mmq_few_vec4(
+                        few_d4, few_ds4, few_col4, few_row, few_ch, few_nunits, few_ncg, few_ne11, r);
+                }
             }
         }
 
@@ -914,11 +1005,12 @@ static __global__ void dsv4_hc_post_rms_norm_mul_f32_vec4(
     }
 }
 
-template <int BS, bool G, bool W8>
+template <int BS, bool G, int Q8M>
 static void launch_dsv4_hc_post_rms_norm_mul(
         cudaStream_t stream, const dim3 grid_dims,
         const float * x, const float * res, const float * post, const float * nw,
         float * hc_dst, float * norm_dst, block_q8_1 * q8_1_dst,
+        int4 * few_d4, int4 * few_ds4, int few_collapse,
         int64_t n_embd4, int64_t hc, int64_t n_tokens,
         int64_t sx1_4, int64_t sr1_4, int64_t sr2_4,
         int64_t sp0, int64_t sp1, int64_t sw1_4,
@@ -926,8 +1018,8 @@ static void launch_dsv4_hc_post_rms_norm_mul(
         float gate_in, float gate_out, float eps) {
     const dim3 block_dims(BS, 1, 1);
     const ggml_cuda_kernel_launch_params lp(grid_dims, block_dims, 0, stream);
-    ggml_cuda_kernel_launch(dsv4_hc_post_rms_norm_mul_f32_vec4<BS, G, W8>, lp,
-            x, res, post, nw, hc_dst, norm_dst, q8_1_dst,
+    ggml_cuda_kernel_launch(dsv4_hc_post_rms_norm_mul_f32_vec4<BS, G, Q8M>, lp,
+            x, res, post, nw, hc_dst, norm_dst, q8_1_dst, few_d4, few_ds4, few_collapse,
             n_embd4, hc, n_tokens, sx1_4, sr1_4, sr2_4, sp0, sp1, sw1_4,
             sd1_4, sd2_4, snd1_4, snd2_4, gate_in, gate_out, eps);
 }
@@ -946,10 +1038,10 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     }
 }
 
-bool ggml_cuda_op_dsv4_hc_post_rms_norm_mul(ggml_backend_cuda_context & ctx,
+bool ggml_cuda_op_dsv4_hc_post_rms_norm_mul_q8_1(ggml_backend_cuda_context & ctx,
         ggml_tensor * hc_post_dst, const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out,
         const ggml_tensor * rms_node, const ggml_tensor * norm_w, ggml_tensor * norm_dst,
-        void * q8_1_dst) {
+        const ggml_cuda_q8_1_targets & q8_1_targets) {
     const ggml_tensor * x        = hc_post_dst->src[0];
     const ggml_tensor * residual = hc_post_dst->src[1];
     const ggml_tensor * comb     = hc_post_dst->src[3];
@@ -1008,9 +1100,10 @@ bool ggml_cuda_op_dsv4_hc_post_rms_norm_mul(ggml_backend_cuda_context & ctx,
     }
 
     const int64_t n_embd4 = n_embd / 4;
-    if (q8_1_dst != nullptr) {
-        if (n_embd % MATRIX_ROW_PADDING != 0 || (n_embd4 % 8 != 0) ||
-                snd1 != n_embd || snd2 != hc * n_embd) {
+    if (q8_1_targets.any()) {
+        const bool mmvq_ok = q8_1_targets.mmvq == nullptr || (n_embd % QK8_1 == 0 && (n_embd4 % 8 == 0));
+        const bool few_ok  = !q8_1_targets.has_few() || (n_embd % QK_K == 0);
+        if (!mmvq_ok || !few_ok || snd1 != n_embd || snd2 != hc * n_embd) {
             return false;
         }
     }
@@ -1022,57 +1115,98 @@ bool ggml_cuda_op_dsv4_hc_post_rms_norm_mul(ggml_backend_cuda_context & ctx,
     const dim3 grid_dims((unsigned int) hc, (unsigned int) std::min<int64_t>(n_tokens, 65535), 1);
 
     if (n_embd4 <= 512) {
-        if (q8_1_dst != nullptr) {
+        if (q8_1_targets.has_few()) {
             if (gated) {
-                launch_dsv4_hc_post_rms_norm_mul<512, true, true>(ctx.stream(), grid_dims,
+                launch_dsv4_hc_post_rms_norm_mul<512, true, 2>(ctx.stream(), grid_dims,
                     (const float *) x->data, (const float *) residual->data, (const float *) post->data, (const float *) norm_w->data,
-                    (float *) hc_post_dst->data, (float *) norm_dst->data, (block_q8_1 *) q8_1_dst,
+                    (float *) hc_post_dst->data, (float *) norm_dst->data,
+                    (block_q8_1 *) q8_1_targets.mmvq, q8_1_targets.few_d4, q8_1_targets.few_ds4, (int) q8_1_targets.few_collapse,
                     n_embd4, hc, n_tokens, sx1 / 4, sr1 / 4, sr2 / 4, sp0, sp1, sw1 / 4, sd1 / 4, sd2 / 4, snd1 / 4, snd2 / 4, gate_in, gate_out, eps);
             } else {
-                launch_dsv4_hc_post_rms_norm_mul<512, false, true>(ctx.stream(), grid_dims,
+                launch_dsv4_hc_post_rms_norm_mul<512, false, 2>(ctx.stream(), grid_dims,
                     (const float *) x->data, (const float *) residual->data, (const float *) post->data, (const float *) norm_w->data,
-                    (float *) hc_post_dst->data, (float *) norm_dst->data, (block_q8_1 *) q8_1_dst,
+                    (float *) hc_post_dst->data, (float *) norm_dst->data,
+                    (block_q8_1 *) q8_1_targets.mmvq, q8_1_targets.few_d4, q8_1_targets.few_ds4, (int) q8_1_targets.few_collapse,
+                    n_embd4, hc, n_tokens, sx1 / 4, sr1 / 4, sr2 / 4, sp0, sp1, sw1 / 4, sd1 / 4, sd2 / 4, snd1 / 4, snd2 / 4, gate_in, gate_out, eps);
+            }
+        } else if (q8_1_targets.mmvq != nullptr) {
+            if (gated) {
+                launch_dsv4_hc_post_rms_norm_mul<512, true, 1>(ctx.stream(), grid_dims,
+                    (const float *) x->data, (const float *) residual->data, (const float *) post->data, (const float *) norm_w->data,
+                    (float *) hc_post_dst->data, (float *) norm_dst->data,
+                    (block_q8_1 *) q8_1_targets.mmvq, nullptr, nullptr, 0,
+                    n_embd4, hc, n_tokens, sx1 / 4, sr1 / 4, sr2 / 4, sp0, sp1, sw1 / 4, sd1 / 4, sd2 / 4, snd1 / 4, snd2 / 4, gate_in, gate_out, eps);
+            } else {
+                launch_dsv4_hc_post_rms_norm_mul<512, false, 1>(ctx.stream(), grid_dims,
+                    (const float *) x->data, (const float *) residual->data, (const float *) post->data, (const float *) norm_w->data,
+                    (float *) hc_post_dst->data, (float *) norm_dst->data,
+                    (block_q8_1 *) q8_1_targets.mmvq, nullptr, nullptr, 0,
                     n_embd4, hc, n_tokens, sx1 / 4, sr1 / 4, sr2 / 4, sp0, sp1, sw1 / 4, sd1 / 4, sd2 / 4, snd1 / 4, snd2 / 4, gate_in, gate_out, eps);
             }
         } else {
             if (gated) {
-                launch_dsv4_hc_post_rms_norm_mul<512, true, false>(ctx.stream(), grid_dims,
+                launch_dsv4_hc_post_rms_norm_mul<512, true, 0>(ctx.stream(), grid_dims,
                     (const float *) x->data, (const float *) residual->data, (const float *) post->data, (const float *) norm_w->data,
-                    (float *) hc_post_dst->data, (float *) norm_dst->data, nullptr,
+                    (float *) hc_post_dst->data, (float *) norm_dst->data, nullptr, nullptr, nullptr, 0,
                     n_embd4, hc, n_tokens, sx1 / 4, sr1 / 4, sr2 / 4, sp0, sp1, sw1 / 4, sd1 / 4, sd2 / 4, snd1 / 4, snd2 / 4, gate_in, gate_out, eps);
             } else {
-                launch_dsv4_hc_post_rms_norm_mul<512, false, false>(ctx.stream(), grid_dims,
+                launch_dsv4_hc_post_rms_norm_mul<512, false, 0>(ctx.stream(), grid_dims,
                     (const float *) x->data, (const float *) residual->data, (const float *) post->data, (const float *) norm_w->data,
-                    (float *) hc_post_dst->data, (float *) norm_dst->data, nullptr,
+                    (float *) hc_post_dst->data, (float *) norm_dst->data, nullptr, nullptr, nullptr, 0,
                     n_embd4, hc, n_tokens, sx1 / 4, sr1 / 4, sr2 / 4, sp0, sp1, sw1 / 4, sd1 / 4, sd2 / 4, snd1 / 4, snd2 / 4, gate_in, gate_out, eps);
             }
         }
     } else {
-        if (q8_1_dst != nullptr) {
+        if (q8_1_targets.has_few()) {
             if (gated) {
-                launch_dsv4_hc_post_rms_norm_mul<1024, true, true>(ctx.stream(), grid_dims,
+                launch_dsv4_hc_post_rms_norm_mul<1024, true, 2>(ctx.stream(), grid_dims,
                     (const float *) x->data, (const float *) residual->data, (const float *) post->data, (const float *) norm_w->data,
-                    (float *) hc_post_dst->data, (float *) norm_dst->data, (block_q8_1 *) q8_1_dst,
+                    (float *) hc_post_dst->data, (float *) norm_dst->data,
+                    (block_q8_1 *) q8_1_targets.mmvq, q8_1_targets.few_d4, q8_1_targets.few_ds4, (int) q8_1_targets.few_collapse,
                     n_embd4, hc, n_tokens, sx1 / 4, sr1 / 4, sr2 / 4, sp0, sp1, sw1 / 4, sd1 / 4, sd2 / 4, snd1 / 4, snd2 / 4, gate_in, gate_out, eps);
             } else {
-                launch_dsv4_hc_post_rms_norm_mul<1024, false, true>(ctx.stream(), grid_dims,
+                launch_dsv4_hc_post_rms_norm_mul<1024, false, 2>(ctx.stream(), grid_dims,
                     (const float *) x->data, (const float *) residual->data, (const float *) post->data, (const float *) norm_w->data,
-                    (float *) hc_post_dst->data, (float *) norm_dst->data, (block_q8_1 *) q8_1_dst,
+                    (float *) hc_post_dst->data, (float *) norm_dst->data,
+                    (block_q8_1 *) q8_1_targets.mmvq, q8_1_targets.few_d4, q8_1_targets.few_ds4, (int) q8_1_targets.few_collapse,
+                    n_embd4, hc, n_tokens, sx1 / 4, sr1 / 4, sr2 / 4, sp0, sp1, sw1 / 4, sd1 / 4, sd2 / 4, snd1 / 4, snd2 / 4, gate_in, gate_out, eps);
+            }
+        } else if (q8_1_targets.mmvq != nullptr) {
+            if (gated) {
+                launch_dsv4_hc_post_rms_norm_mul<1024, true, 1>(ctx.stream(), grid_dims,
+                    (const float *) x->data, (const float *) residual->data, (const float *) post->data, (const float *) norm_w->data,
+                    (float *) hc_post_dst->data, (float *) norm_dst->data,
+                    (block_q8_1 *) q8_1_targets.mmvq, nullptr, nullptr, 0,
+                    n_embd4, hc, n_tokens, sx1 / 4, sr1 / 4, sr2 / 4, sp0, sp1, sw1 / 4, sd1 / 4, sd2 / 4, snd1 / 4, snd2 / 4, gate_in, gate_out, eps);
+            } else {
+                launch_dsv4_hc_post_rms_norm_mul<1024, false, 1>(ctx.stream(), grid_dims,
+                    (const float *) x->data, (const float *) residual->data, (const float *) post->data, (const float *) norm_w->data,
+                    (float *) hc_post_dst->data, (float *) norm_dst->data,
+                    (block_q8_1 *) q8_1_targets.mmvq, nullptr, nullptr, 0,
                     n_embd4, hc, n_tokens, sx1 / 4, sr1 / 4, sr2 / 4, sp0, sp1, sw1 / 4, sd1 / 4, sd2 / 4, snd1 / 4, snd2 / 4, gate_in, gate_out, eps);
             }
         } else {
             if (gated) {
-                launch_dsv4_hc_post_rms_norm_mul<1024, true, false>(ctx.stream(), grid_dims,
+                launch_dsv4_hc_post_rms_norm_mul<1024, true, 0>(ctx.stream(), grid_dims,
                     (const float *) x->data, (const float *) residual->data, (const float *) post->data, (const float *) norm_w->data,
-                    (float *) hc_post_dst->data, (float *) norm_dst->data, nullptr,
+                    (float *) hc_post_dst->data, (float *) norm_dst->data, nullptr, nullptr, nullptr, 0,
                     n_embd4, hc, n_tokens, sx1 / 4, sr1 / 4, sr2 / 4, sp0, sp1, sw1 / 4, sd1 / 4, sd2 / 4, snd1 / 4, snd2 / 4, gate_in, gate_out, eps);
             } else {
-                launch_dsv4_hc_post_rms_norm_mul<1024, false, false>(ctx.stream(), grid_dims,
+                launch_dsv4_hc_post_rms_norm_mul<1024, false, 0>(ctx.stream(), grid_dims,
                     (const float *) x->data, (const float *) residual->data, (const float *) post->data, (const float *) norm_w->data,
-                    (float *) hc_post_dst->data, (float *) norm_dst->data, nullptr,
+                    (float *) hc_post_dst->data, (float *) norm_dst->data, nullptr, nullptr, nullptr, 0,
                     n_embd4, hc, n_tokens, sx1 / 4, sr1 / 4, sr2 / 4, sp0, sp1, sw1 / 4, sd1 / 4, sd2 / 4, snd1 / 4, snd2 / 4, gate_in, gate_out, eps);
             }
         }
     }
     return true;
+}
+
+bool ggml_cuda_op_dsv4_hc_post_rms_norm_mul(ggml_backend_cuda_context & ctx,
+        ggml_tensor * hc_post_dst, const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out,
+        const ggml_tensor * rms_node, const ggml_tensor * norm_w, ggml_tensor * norm_dst,
+        void * q8_1_dst) {
+    ggml_cuda_q8_1_targets targets = {};
+    targets.mmvq = q8_1_dst;
+    return ggml_cuda_op_dsv4_hc_post_rms_norm_mul_q8_1(ctx, hc_post_dst, gate_scale_in, gate_scale_out, rms_node, norm_w, norm_dst, targets);
 }
