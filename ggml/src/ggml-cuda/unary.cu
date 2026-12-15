@@ -403,6 +403,14 @@ static __global__ void unary_gated_op_f32_vec4(
                 ggml_cuda_store_mmq_few_vec4(
                     few_d4, few_ds4, (int) col4, (int) row, 0, (int) (n4 >> 6), (int) ((nrows + GGML_CUDA_Q8_1_FEW_NCOLS - 1) >> 3), (int) nrows, r);
             }
+        } else if constexpr (q8_mode == 3) {
+            if (q8_1_dst != nullptr) {
+                ggml_cuda_store_q8_1_vec4(q8_1_dst, row * (n4 >> 3) + (col4 >> 3), threadIdx.x & 7, r);
+            }
+            if (few_d4 != nullptr || few_ds4 != nullptr) {
+                ggml_cuda_store_mmq_vec4(
+                    few_d4, few_ds4, (int) col4, (int) row, 0, (int) (n4 >> 5), (int) nrows, r);
+            }
         }
     }
 }
@@ -421,6 +429,23 @@ static void unary_gated_cuda(const T * x, const T * g, T * dst, const int64_t k,
             const int64_t o0_4 = o0 / 4;
             const int64_t o1_4 = o1 / 4;
             if (q8_1_targets.any()) {
+                if (q8_1_targets.has_mmq()) {
+                    const bool use_mmq_shape = (o0_4 == n4 && o1_4 == n4);
+                    const int64_t eff_n4    = use_mmq_shape ? (q8_1_targets.mmq_ne10 / 4) : n4;
+                    const int64_t eff_nrows = use_mmq_shape ? q8_1_targets.mmq_ne11 : nrows;
+                    const int64_t eff_o0_4  = use_mmq_shape ? eff_n4 : o0_4;
+                    const int64_t eff_o1_4  = use_mmq_shape ? eff_n4 : o1_4;
+                    GGML_ASSERT((eff_n4 * 4) % MATRIX_ROW_PADDING == 0);
+                    GGML_ASSERT(q8_1_targets.mmvq == nullptr || (k % MATRIX_ROW_PADDING == 0 && (eff_n4 % 8) == 0));
+                    const int bs = eff_n4 <= 128 ? 64 : (eff_n4 <= 1024 ? 128 : CUDA_GLU_BLOCK_SIZE);
+                    const dim3 grid((unsigned int) ((eff_n4 + bs - 1) / bs), (unsigned int) std::min<int64_t>(eff_nrows, 65535), 1);
+                    const ggml_cuda_kernel_launch_params lp(grid, dim3(bs, 1, 1), 0, stream);
+                    ggml_cuda_kernel_launch(unary_gated_op_f32_vec4<op, 3>, lp,
+                        (const float4 *) x, (const float4 *) g, (float4 *) dst,
+                        (block_q8_1 *) q8_1_targets.mmvq, q8_1_targets.mmq_d4, q8_1_targets.mmq_ds4,
+                        eff_n4, eff_nrows, eff_o0_4, eff_o1_4);
+                    return;
+                }
                 if (q8_1_targets.has_few()) {
                     const bool use_few_shape = (o0_4 == n4 && o1_4 == n4);
                     const int64_t eff_n4    = use_few_shape ? (q8_1_targets.few_ne10 / 4) : n4;
@@ -917,7 +942,7 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
                                  unary_stride / sizeof(float), other_stride / sizeof(float), stream, q8_1_targets);
             return;
         }
-        GGML_ASSERT(!q8_1_targets.has_few() && q8_1_targets.mmvq != nullptr && k % MATRIX_ROW_PADDING == 0);
+        GGML_ASSERT(!q8_1_targets.has_few() && !q8_1_targets.has_mmq() && q8_1_targets.mmvq != nullptr && k % MATRIX_ROW_PADDING == 0);
         const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
         const ggml_cuda_kernel_launch_params launch_params((dim3) num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream);
         ggml_cuda_kernel_launch(unary_gated_q8_1_kernel<op>, launch_params,
@@ -1033,7 +1058,7 @@ static __global__ void unary_mul_strided2d_q8_1_kernel(
     ggml_cuda_store_q8_1_warp32(y, idx >> 5, threadIdx.x & 31, v);
 }
 
-template <float (*op)(float)>
+template <float (*op)(float), bool is_mmq = false>
 static __global__ void unary_mul_strided2d_f32_vec4_q8_1_kernel(
         const char * __restrict__ cont_src,
         const float4 * other4,
@@ -1065,8 +1090,12 @@ static __global__ void unary_mul_strided2d_f32_vec4_q8_1_kernel(
         ggml_cuda_store_q8_1_vec4(q8_1_dst, idx4 >> 3, threadIdx.x & 7, r);
     }
     if (few_d4 != nullptr || few_ds4 != nullptr) {
-        ggml_cuda_store_mmq_few_vec4(
-            few_d4, few_ds4, col4, row, 0, n4_row >> 6, (nrows + GGML_CUDA_Q8_1_FEW_NCOLS - 1) >> 3, nrows, r);
+        if constexpr (is_mmq) {
+            ggml_cuda_store_mmq_vec4(few_d4, few_ds4, col4, row, 0, n4_row >> 5, nrows, r);
+        } else {
+            ggml_cuda_store_mmq_few_vec4(
+                few_d4, few_ds4, col4, row, 0, n4_row >> 6, (nrows + GGML_CUDA_Q8_1_FEW_NCOLS - 1) >> 3, nrows, r);
+        }
     }
 }
 
@@ -1091,20 +1120,29 @@ static void ggml_cuda_op_unary_mul_strided_cont_impl(
 
     if (q8_1_targets.any()) {
         if (can_vec4) {
-            const uint32_t n4_row = (uint32_t) (q8_1_targets.has_few() ? (q8_1_targets.few_ne10 / 4) : (k / 4));
-            const uint32_t nrows  = (uint32_t) (q8_1_targets.has_few() ? q8_1_targets.few_ne11 : 1);
+            const bool is_mmq = q8_1_targets.has_mmq();
+            const uint32_t n4_row = (uint32_t) (is_mmq ? (q8_1_targets.mmq_ne10 / 4) : (q8_1_targets.has_few() ? (q8_1_targets.few_ne10 / 4) : (k / 4)));
+            const uint32_t nrows  = (uint32_t) (is_mmq ? q8_1_targets.mmq_ne11 : (q8_1_targets.has_few() ? q8_1_targets.few_ne11 : 1));
             GGML_ASSERT(!q8_1_targets.has_few() || (q8_1_targets.few_ne10 % QK_K == 0 && q8_1_targets.few_ne10 * q8_1_targets.few_ne11 == k));
+            GGML_ASSERT(!is_mmq || (q8_1_targets.mmq_ne10 % MATRIX_ROW_PADDING == 0 && q8_1_targets.mmq_ne10 * q8_1_targets.mmq_ne11 == k));
             GGML_ASSERT(q8_1_targets.mmvq == nullptr || k % MATRIX_ROW_PADDING == 0);
             constexpr int block_size = 128;
             const dim3 grid((n4_row + block_size - 1) / block_size, nrows, 1);
             const ggml_cuda_kernel_launch_params launch_params(grid, block_size, 0, stream);
-            ggml_cuda_kernel_launch(unary_mul_strided2d_f32_vec4_q8_1_kernel<op>, launch_params,
-                cont_src_d, (const float4 *) other_d, (float4 *) dst_d,
-                (block_q8_1 *) q8_1_targets.mmvq, q8_1_targets.few_d4, q8_1_targets.few_ds4,
-                n4_row, nrows, init_fastdiv_values(ne0_2d / 4), nb01_2d);
+            if (is_mmq) {
+                ggml_cuda_kernel_launch(unary_mul_strided2d_f32_vec4_q8_1_kernel<op, true>, launch_params,
+                    cont_src_d, (const float4 *) other_d, (float4 *) dst_d,
+                    (block_q8_1 *) q8_1_targets.mmvq, q8_1_targets.mmq_d4, q8_1_targets.mmq_ds4,
+                    n4_row, nrows, init_fastdiv_values(ne0_2d / 4), nb01_2d);
+            } else {
+                ggml_cuda_kernel_launch(unary_mul_strided2d_f32_vec4_q8_1_kernel<op, false>, launch_params,
+                    cont_src_d, (const float4 *) other_d, (float4 *) dst_d,
+                    (block_q8_1 *) q8_1_targets.mmvq, q8_1_targets.few_d4, q8_1_targets.few_ds4,
+                    n4_row, nrows, init_fastdiv_values(ne0_2d / 4), nb01_2d);
+            }
             return;
         }
-        GGML_ASSERT(!q8_1_targets.has_few() && q8_1_targets.mmvq != nullptr && k % MATRIX_ROW_PADDING == 0);
+        GGML_ASSERT(!q8_1_targets.has_few() && !q8_1_targets.has_mmq() && q8_1_targets.mmvq != nullptr && k % MATRIX_ROW_PADDING == 0);
         const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
         const ggml_cuda_kernel_launch_params launch_params((dim3) num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream);
         ggml_cuda_kernel_launch(unary_mul_strided2d_q8_1_kernel<op>, launch_params,

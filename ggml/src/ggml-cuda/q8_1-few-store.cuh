@@ -2,9 +2,10 @@
 
 #include "common.cuh"
 
-// Matches MMQ_FEW_NCOLS and MMQ_FEW_Q8_1_INT4 in quantize.cuh without pulling in mmq.cuh.
+// Matches MMQ_FEW_NCOLS, MMQ_FEW_Q8_1_INT4, and sizeof(block_q8_1_mmq) without pulling in mmq.cuh.
 static constexpr int GGML_CUDA_Q8_1_FEW_NCOLS = 8;
 static constexpr int GGML_CUDA_Q8_1_FEW_INT4  = 4 * WARP_SIZE + 4 * 4;
+static constexpr int GGML_CUDA_Q8_1_MMQ_INT4  = 9; // sizeof(block_q8_1_mmq) / sizeof(int4) = 144 / 16
 
 enum ggml_cuda_q8_1_few_mode : int {
     GGML_CUDA_Q8_1_FEW_NONE     = 0,
@@ -22,13 +23,24 @@ struct ggml_cuda_q8_1_targets {
     int64_t few_ne12     = 0;
     int64_t few_ne13     = 0;
     bool    few_collapse = false;
+    int4 *  mmq_d4       = nullptr;
+    int4 *  mmq_ds4      = nullptr;
+    int64_t mmq_ne10     = 0;
+    int64_t mmq_ne11     = 0;
+    int64_t mmq_ne12     = 0;
+    int64_t mmq_ne13     = 0;
+    bool    mmq_collapse = false;
 
     bool any() const {
-        return mmvq != nullptr || few_d4 != nullptr || few_ds4 != nullptr;
+        return mmvq != nullptr || has_few() || has_mmq();
     }
 
     bool has_few() const {
         return few_d4 != nullptr || few_ds4 != nullptr;
+    }
+
+    bool has_mmq() const {
+        return mmq_d4 != nullptr || mmq_ds4 != nullptr;
     }
 };
 
@@ -231,6 +243,143 @@ static __device__ __forceinline__ void ggml_cuda_store_mmq_few_warp32(
                     ((uint32_t *) (yg + ds_off_s + 4 * (gp >> 1)))[ds_idx_s + (gp & 1)] = 0u;
                 }
             }
+        }
+    }
+}
+
+// Inline bit-exact block_q8_1_mmq emitter matching quantize_mmq_q8_1 (32 lanes x float4 = 128 floats = 1 block_q8_1_mmq).
+// Precondition: full 32-lane uniform warps with (col4 & 31) == (threadIdx.x & 31).
+template <bool write_d4, bool write_ds4, bool check_ptrs = false>
+static __device__ __forceinline__ void ggml_cuda_store_mmq_vec4_t(
+        int4 * __restrict__ mmq_d4,
+        int4 * __restrict__ mmq_ds4,
+        const int    col4,
+        const int    row,
+        const int    ch,
+        const int    n_kblocks,
+        const int    ne11,
+        const float4 xi) {
+    float amax = fmaxf(fmaxf(fabsf(xi.x), fabsf(xi.y)), fmaxf(fabsf(xi.z), fabsf(xi.w)));
+    amax = warp_reduce_max<8>(amax);
+
+    const float  d_inv = amax == 0.0f ? 0.0f : 127.0f / amax;
+    const int8_t qx    = (int8_t) roundf(xi.x * d_inv);
+    const int8_t qy    = (int8_t) roundf(xi.y * d_inv);
+    const int8_t qz    = (int8_t) roundf(xi.z * d_inv);
+    const int8_t qw    = (int8_t) roundf(xi.w * d_inv);
+    const float  d     = amax == 0.0f ? 0.0f : 1.0f / d_inv;
+
+    int32_t q4;
+    int8_t * qp = (int8_t *) &q4;
+    qp[0] = qx;
+    qp[1] = qy;
+    qp[2] = qz;
+    qp[3] = qw;
+
+    [[maybe_unused]] uint32_t ds_u32 = 0u;
+    if constexpr (write_ds4) {
+        if (!check_ptrs || mmq_ds4 != nullptr) {
+            const int   sum_q = warp_reduce_sum<8, true>((int) qx + (int) qy + (int) qz + (int) qw);
+            const half2 ds_h2 = make_half2(d, d * float(sum_q));
+            memcpy(&ds_u32, &ds_h2, sizeof(ds_u32));
+        }
+    }
+
+    const int     k_block = col4 >> 5;
+    const int     iqs4    = col4 & 31;
+    const int64_t ib      = (int64_t(ch) * n_kblocks + k_block) * ne11 + row;
+    const int64_t blk_off = ib * GGML_CUDA_Q8_1_MMQ_INT4;
+
+    if constexpr (write_d4) {
+        if (!check_ptrs || mmq_d4 != nullptr) {
+            int4 * blk = mmq_d4 + blk_off;
+            ((int32_t *) (blk + 1))[iqs4] = q4;
+            const float d1 = __shfl_sync(0xffffffffu, d, 8);
+            const float d2 = __shfl_sync(0xffffffffu, d, 16);
+            const float d3 = __shfl_sync(0xffffffffu, d, 24);
+            if (iqs4 == 0) {
+                *(float4 *) blk = make_float4(d, d1, d2, d3);
+            }
+        }
+    }
+    if constexpr (write_ds4) {
+        if (!check_ptrs || mmq_ds4 != nullptr) {
+            int4 * blk = mmq_ds4 + blk_off;
+            ((int32_t *) (blk + 1))[iqs4] = q4;
+            const uint32_t s1 = __shfl_sync(0xffffffffu, ds_u32, 8);
+            const uint32_t s2 = __shfl_sync(0xffffffffu, ds_u32, 16);
+            const uint32_t s3 = __shfl_sync(0xffffffffu, ds_u32, 24);
+            if (iqs4 == 0) {
+                *(uint4 *) blk = make_uint4(ds_u32, s1, s2, s3);
+            }
+        }
+    }
+}
+
+static __device__ __forceinline__ void ggml_cuda_store_mmq_vec4(
+        int4 * __restrict__ mmq_d4,
+        int4 * __restrict__ mmq_ds4,
+        const int    col4,
+        const int    row,
+        const int    ch,
+        const int    n_kblocks,
+        const int    ne11,
+        const float4 xi) {
+    ggml_cuda_store_mmq_vec4_t<true, true, true>(mmq_d4, mmq_ds4, col4, row, ch, n_kblocks, ne11, xi);
+}
+
+// Inline bit-exact block_q8_1_mmq emitter for 1-float-per-thread warps (32 lanes = 32 floats).
+static __device__ __forceinline__ void ggml_cuda_store_mmq_warp32(
+        int4 * __restrict__ mmq_d4,
+        int4 * __restrict__ mmq_ds4,
+        const int   i0,
+        const int   row,
+        const int   ch,
+        const int   n_kblocks,
+        const int   ne11,
+        const float xi) {
+    float amax = fabsf(xi);
+    amax = warp_reduce_max<QK8_1>(amax);
+
+    const float  d_inv = amax == 0.0f ? 0.0f : 127.0f / amax;
+    const int8_t q     = (int8_t) roundf(xi * d_inv);
+    const float  d     = amax == 0.0f ? 0.0f : 1.0f / d_inv;
+
+    half2 ds_h2 = make_half2(0.0f, 0.0f);
+    if (mmq_ds4 != nullptr) {
+        const float sum = d * warp_reduce_sum<QK8_1, true>((int) q);
+        ds_h2 = make_half2(d, sum);
+    }
+
+    const int lane32 = i0 & 31;
+    const int q0     = (int) (uint8_t) q;
+    const int q1     = __shfl_down_sync(0xffffffffu, q0, 1);
+    const int q2     = __shfl_down_sync(0xffffffffu, q0, 2);
+    const int q3     = __shfl_down_sync(0xffffffffu, q0, 3);
+
+    if ((lane32 & 3) != 0) {
+        return;
+    }
+    const int32_t q4 = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+
+    const int     k_block = i0 >> 7;
+    const int     iqs4    = (i0 & 127) >> 2;
+    const int     ds_idx  = (i0 & 127) >> 5;
+    const int64_t ib      = (int64_t(ch) * n_kblocks + k_block) * ne11 + row;
+    const int64_t blk_off = ib * GGML_CUDA_Q8_1_MMQ_INT4;
+
+    if (mmq_d4 != nullptr) {
+        int4 * blk = mmq_d4 + blk_off;
+        ((int32_t *) (blk + 1))[iqs4] = q4;
+        if (lane32 == 0) {
+            ((float *) blk)[ds_idx] = d;
+        }
+    }
+    if (mmq_ds4 != nullptr) {
+        int4 * blk = mmq_ds4 + blk_off;
+        ((int32_t *) (blk + 1))[iqs4] = q4;
+        if (lane32 == 0) {
+            ((half2 *) blk)[ds_idx] = ds_h2;
         }
     }
 }

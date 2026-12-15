@@ -2699,6 +2699,7 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
 
 static_assert(GGML_CUDA_Q8_1_FEW_NCOLS == MMQ_FEW_NCOLS, "Q8_1_FEW_NCOLS mismatch");
 static_assert(GGML_CUDA_Q8_1_FEW_INT4  == MMQ_FEW_Q8_1_INT4, "Q8_1_FEW_INT4 mismatch");
+static_assert(GGML_CUDA_Q8_1_MMQ_INT4 * sizeof(int4) == sizeof(block_q8_1_mmq), "Q8_1_MMQ_INT4 mismatch");
 
 static constexpr mmq_q8_1_ds_layout q8_1_mmq_few_ds_layout(const ggml_type type) {
     return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_IQ1_S ?
@@ -2756,6 +2757,16 @@ ggml_cuda_q8_1_targets ggml_cuda_q8_1_try_acquire_producer_targets(
     int64_t few_ne10 = 0, few_ne11 = 0, few_ne12 = 0, few_ne13 = 0;
     bool few_collapse = false;
 
+    bool want_mmq_d4 = false;
+    bool want_mmq_ds4 = false;
+    bool clobbered_mmq_d4 = false;
+    bool clobbered_mmq_ds4 = false;
+    bool has_mmq_shape = false;
+    ggml_cuda_q8_1_cache::key_t mmq_key = {};
+    size_t mmq_nbytes = 0;
+    int64_t mmq_ne10 = 0, mmq_ne11 = 0, mmq_ne12 = 0, mmq_ne13 = 0;
+    bool mmq_collapse = false;
+
     for (int j = start_idx + 1; j < end_idx; ++j) {
         const ggml_tensor * cand = cgraph->nodes[j];
         if (cand == nullptr) {
@@ -2790,6 +2801,8 @@ ggml_cuda_q8_1_targets ggml_cuda_q8_1_try_acquire_producer_targets(
                 const bool uses_mmvq = !uses_mmq_few &&
                     (is_id ? (ncols <= get_mmvq_mmid_max_batch(s0->type, cc))
                            : ggml_cuda_should_use_mmvq(s0->type, cc, ncols));
+                const bool uses_mmq = !uses_mmq_few && !uses_mmvq && !is_id &&
+                    ggml_cuda_should_use_mmq(s0->type, cc, ncols, 0);
                 const bool consumes_prod = s1->data == produced_dst->data &&
                     ggml_is_contiguous(s1) &&
                     ggml_nbytes(s1) == ggml_nbytes(produced_dst);
@@ -2863,6 +2876,68 @@ ggml_cuda_q8_1_targets ggml_cuda_q8_1_try_acquire_producer_targets(
                                 }
                             }
                         }
+                    } else if (few_mode != GGML_CUDA_Q8_1_FEW_NONE && uses_mmq &&
+                            s0->type != GGML_TYPE_F8_E4M3 && s0->type != GGML_TYPE_NVFP4 &&
+                            s0->type != GGML_TYPE_MXFP4 && s0->type != GGML_TYPE_Q2_K &&
+                            s1->ne[0] % MATRIX_ROW_PADDING == 0 &&
+                            (produced_dst->op != GGML_OP_DSV4_HC_PRE || s1->ne[1] <= 256) &&
+                            (allow_few_3d || (s1->ne[2] == 1 && s1->ne[3] == 1))) {
+                        const bool direct =
+                            s1->ne[0] == produced_dst->ne[0] &&
+                            s1->ne[1] == produced_dst->ne[1] &&
+                            s1->ne[2] == produced_dst->ne[2] &&
+                            s1->ne[3] == produced_dst->ne[3];
+                        // Collapsed MMQ emission scatters 1 k_block per warp at stride ne11*144B; restrict to 1-warp CTAs (ne0 == 128).
+                        const bool collapse = (few_mode == GGML_CUDA_Q8_1_FEW_COLLAPSE) && !direct &&
+                            (produced_dst->ne[0] == QK8_1_MMQ) &&
+                            s1->ne[0] == produced_dst->ne[0] * produced_dst->ne[1] &&
+                            s1->ne[1] == produced_dst->ne[2] &&
+                            s1->ne[2] == produced_dst->ne[3] &&
+                            s1->ne[3] == 1;
+                        const bool any_2d = (few_mode == GGML_CUDA_Q8_1_FEW_ANY_2D) &&
+                            s1->ne[2] == 1 && s1->ne[3] == 1 &&
+                            s1->ne[1] <= 65535 &&
+                            s1->ne[0] * s1->ne[1] == total_ne;
+
+                        if (direct || collapse || any_2d) {
+                            const bool shape_ok = !has_mmq_shape ||
+                                (s1->ne[0] == mmq_ne10 && s1->ne[1] == mmq_ne11 &&
+                                 s1->ne[2] == mmq_ne12 && s1->ne[3] == mmq_ne13);
+                            if (shape_ok) {
+                                const mmq_q8_1_ds_layout ds_layout = mmq_get_q8_1_ds_layout(s0->type);
+                                const bool can_d4  = (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4)  && !clobbered_mmq_d4;
+                                const bool can_ds4 = (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) && !clobbered_mmq_ds4;
+                                if (can_d4 || can_ds4) {
+                                    if (!has_mmq_shape) {
+                                        constexpr size_t mmq_pad = 128 * sizeof(block_q8_1_mmq) + 4096;
+                                        mmq_nbytes = (size_t) (s1->ne[3] * s1->ne[2] * s1->ne[1] * (s1->ne[0] / QK8_1_MMQ)) * sizeof(block_q8_1_mmq) + mmq_pad;
+                                        mmq_key = {};
+                                        mmq_key.src_data    = s1->data;
+                                        mmq_key.src_type    = s1->type;
+                                        mmq_key.ne10        = s1->ne[0];
+                                        mmq_key.ne11        = s1->ne[1];
+                                        mmq_key.ne12        = s1->ne[2];
+                                        mmq_key.ne13        = s1->ne[3];
+                                        mmq_key.s11         = s1->nb[1] / s1->nb[0];
+                                        mmq_key.s12         = s1->nb[2] / s1->nb[0];
+                                        mmq_key.s13         = s1->nb[3] / s1->nb[0];
+                                        mmq_key.ne10_padded = s1->ne[0];
+                                        mmq_key.flags       = 0u;
+                                        mmq_ne10            = s1->ne[0];
+                                        mmq_ne11            = s1->ne[1];
+                                        mmq_ne12            = s1->ne[2];
+                                        mmq_ne13            = s1->ne[3];
+                                        mmq_collapse        = collapse;
+                                        has_mmq_shape       = true;
+                                    }
+                                    if (can_d4) {
+                                        want_mmq_d4 = true;
+                                    } else {
+                                        want_mmq_ds4 = true;
+                                    }
+                                }
+                            }
+                        }
                     }
                 } else if (!is_id && uses_mmq_few &&
                         s0->type != GGML_TYPE_F8_E4M3 && s0->type != GGML_TYPE_NVFP4) {
@@ -2870,6 +2945,14 @@ ggml_cuda_q8_1_targets ggml_cuda_q8_1_try_acquire_producer_targets(
                         clobbered_few_d4 = true;
                     } else {
                         clobbered_few_ds4 = true;
+                    }
+                } else if (uses_mmq &&
+                        s0->type != GGML_TYPE_F8_E4M3 && s0->type != GGML_TYPE_NVFP4 && s0->type != GGML_TYPE_MXFP4) {
+                    const mmq_q8_1_ds_layout ds_layout = mmq_get_q8_1_ds_layout(s0->type);
+                    if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4) {
+                        clobbered_mmq_d4 = true;
+                    } else if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
+                        clobbered_mmq_ds4 = true;
                     }
                 }
             }
@@ -2913,6 +2996,22 @@ ggml_cuda_q8_1_targets ggml_cuda_q8_1_try_acquire_producer_targets(
         out.few_ne12     = few_ne12;
         out.few_ne13     = few_ne13;
         out.few_collapse = few_collapse;
+    } else {
+        if (want_mmq_d4) {
+            out.mmq_d4 = (int4 *) cuda_ctx->q8_1_cache.acquire_slot_producer(
+                ggml_cuda_q8_1_cache::SLOT_MMQ_D4, cuda_ctx->device, produced_dst, mmq_key, mmq_nbytes);
+        }
+        if (want_mmq_ds4) {
+            out.mmq_ds4 = (int4 *) cuda_ctx->q8_1_cache.acquire_slot_producer(
+                ggml_cuda_q8_1_cache::SLOT_MMQ_DS4, cuda_ctx->device, produced_dst, mmq_key, mmq_nbytes);
+        }
+        if (out.has_mmq()) {
+            out.mmq_ne10     = mmq_ne10;
+            out.mmq_ne11     = mmq_ne11;
+            out.mmq_ne12     = mmq_ne12;
+            out.mmq_ne13     = mmq_ne13;
+            out.mmq_collapse = mmq_collapse;
+        }
     }
     return out;
 }
