@@ -3583,9 +3583,15 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 bool ok = false;
                 if (node->op == GGML_OP_DSV4_HC_PRE && node->type == GGML_TYPE_F32 &&
-                        node->ne[0] % MATRIX_ROW_PADDING == 0 && ggml_is_contiguous(node)) {
-                    void * q8_1_dst = ggml_cuda_q8_1_try_acquire_producer(cuda_ctx, cgraph, i, node, /*require_pad_multiple=*/true);
-                    ggml_cuda_op_dsv4_hc_pre(*cuda_ctx, node, q8_1_dst);
+                        node->ne[0] % QK_K == 0 && ggml_is_contiguous(node)) {
+                    const ggml_cuda_q8_1_targets q8_1_targets = ggml_cuda_q8_1_try_acquire_producer_targets(
+                        cuda_ctx, cgraph, i, node, /*require_pad_multiple=*/true,
+                        GGML_CUDA_Q8_1_FEW_DIRECT, /*allow_few_3d=*/false);
+                    if (q8_1_targets.any()) {
+                        ggml_cuda_op_dsv4_hc_pre_q8_1(*cuda_ctx, node, q8_1_targets);
+                    } else {
+                        ggml_cuda_op_dsv4_hc_pre(*cuda_ctx, node, nullptr);
+                    }
                     ok = true;
                 } else if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SILU &&
                         node->type == GGML_TYPE_F32 && node->src[0]->type == GGML_TYPE_F32 &&
@@ -3594,20 +3600,49 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     ggml_cuda_op_silu(*cuda_ctx, node, q8_1_dst);
                     ok = true;
                 } else if (node->op == GGML_OP_RMS_NORM && node->type == GGML_TYPE_F32 && node->src[0]->type == GGML_TYPE_F32 &&
-                        node->ne[0] % MATRIX_ROW_PADDING == 0 && node->ne[0] <= 16384 &&
+                        node->ne[0] % QK_K == 0 && node->ne[0] <= 16384 &&
                         ((uintptr_t) node->data % 16) == 0 && ggml_cuda_is_aligned(node->src[0], 16)) {
-                    void * q8_1_dst = ggml_cuda_q8_1_try_acquire_producer(cuda_ctx, cgraph, i, node, /*require_pad_multiple=*/true);
-                    ggml_cuda_op_rms_norm(*cuda_ctx, node, q8_1_dst);
+                    const ggml_cuda_q8_1_targets q8_1_targets = ggml_cuda_q8_1_try_acquire_producer_targets(
+                        cuda_ctx, cgraph, i, node, /*require_pad_multiple=*/true,
+                        GGML_CUDA_Q8_1_FEW_COLLAPSE, /*allow_few_3d=*/true);
+                    if (q8_1_targets.any()) {
+                        ggml_cuda_op_rms_norm_q8_1(*cuda_ctx, node, q8_1_targets);
+                    } else {
+                        ggml_cuda_op_rms_norm(*cuda_ctx, node, nullptr);
+                    }
                     ok = true;
                 } else if (node->op == GGML_OP_GLU && ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU &&
                         node->type == GGML_TYPE_F32 && node->src[0]->type == GGML_TYPE_F32 &&
-                        ggml_is_contiguous(node) && node->ne[0] % MATRIX_ROW_PADDING == 0 &&
+                        ggml_is_contiguous(node) && node->ne[0] % QK_K == 0 &&
                         ((uintptr_t) node->data % 16) == 0 && ((uintptr_t) node->src[0]->data % 16) == 0 &&
                         (node->src[0]->nb[1] % 16) == 0 &&
                         (node->src[1] == nullptr || (node->src[1]->type == GGML_TYPE_F32 &&
                             ((uintptr_t) node->src[1]->data % 16) == 0 && (node->src[1]->nb[1] % 16) == 0))) {
-                    void * q8_1_dst = ggml_cuda_q8_1_try_acquire_producer(cuda_ctx, cgraph, i, node, /*require_pad_multiple=*/true);
-                    ggml_cuda_op_swiglu(*cuda_ctx, node, q8_1_dst);
+                    const bool contig_in = node->src[1] != nullptr && ggml_is_contiguous(node->src[0]) && ggml_is_contiguous(node->src[1]);
+                    const ggml_cuda_q8_1_targets q8_1_targets = ggml_cuda_q8_1_try_acquire_producer_targets(
+                        cuda_ctx, cgraph, i, node, /*require_pad_multiple=*/true,
+                        contig_in ? GGML_CUDA_Q8_1_FEW_ANY_2D : GGML_CUDA_Q8_1_FEW_DIRECT, /*allow_few_3d=*/false);
+                    if (q8_1_targets.any()) {
+                        ggml_cuda_op_swiglu_q8_1(*cuda_ctx, node, q8_1_targets);
+                    } else {
+                        ggml_cuda_op_swiglu(*cuda_ctx, node, nullptr);
+                    }
+                    ok = true;
+                } else if (node->op == GGML_OP_ADD && node->type == GGML_TYPE_F32 &&
+                        node->src[0]->type == GGML_TYPE_F32 && node->src[1]->type == GGML_TYPE_F32 &&
+                        ggml_is_contiguous(node) && ggml_is_contiguous(node->src[0]) && ggml_is_contiguous(node->src[1]) &&
+                        ggml_are_same_shape(node, node->src[0]) && ggml_are_same_shape(node, node->src[1]) &&
+                        (((uintptr_t) node->data | (uintptr_t) node->src[0]->data | (uintptr_t) node->src[1]->data) & 15u) == 0 &&
+                        ggml_nelements(node) > 0 && ggml_nelements(node) <= INT32_MAX &&
+                        (node->ne[0] % QK_K == 0 || ggml_nelements(node) % MATRIX_ROW_PADDING == 0)) {
+                    const ggml_cuda_q8_1_targets q8_1_targets = ggml_cuda_q8_1_try_acquire_producer_targets(
+                        cuda_ctx, cgraph, i, node, /*require_pad_multiple=*/true,
+                        GGML_CUDA_Q8_1_FEW_ANY_2D, /*allow_few_3d=*/false);
+                    if (q8_1_targets.any()) {
+                        ggml_cuda_op_add_q8_1(*cuda_ctx, node, q8_1_targets);
+                    } else {
+                        ggml_cuda_op_add(*cuda_ctx, node);
+                    }
                     ok = true;
                 } else {
                     ok = ggml_cuda_compute_forward(*cuda_ctx, node);

@@ -1757,6 +1757,9 @@ struct ggml_cuda_q8_1_cache {
     }
 
     void clear_just_produced() {
+        for (int i = 0; i < NUM_SLOTS; ++i) {
+            slots[i].just_produced = false;
+        }
         for (int w = 0; w < MMVQ_WAYS; ++w) {
             mmvq_ways[w].just_produced = false;
         }
@@ -1855,6 +1858,48 @@ struct ggml_cuda_q8_1_cache {
         s.src_lo        = lo;
         s.src_hi        = hi;
         s.last_use      = ++lru_clock;
+        return s.ptr;
+    }
+
+    void * acquire_slot_producer(int slot_idx, int device, const ggml_tensor * dst, const key_t & key, size_t nbytes) {
+        if (!graph_active || !stream_safe || is_disabled() || slot_idx <= SLOT_MMVQ || slot_idx >= NUM_SLOTS) {
+            return nullptr;
+        }
+        if (ggml_cuda_get_device() != device) {
+            return nullptr;
+        }
+        slot_t & s = slots[slot_idx];
+        const size_t cap = default_cap(slot_idx);
+        if (nbytes == 0 || nbytes > cap) {
+            return nullptr;
+        }
+        if (s.ptr == nullptr) {
+            if (s.alloc_failed || capturing) {
+                return nullptr;
+            }
+            cudaError_t err = cudaMalloc(&s.ptr, cap);
+            if (err != cudaSuccess) {
+                (void) cudaGetLastError();
+                s.ptr = nullptr;
+                s.alloc_failed = true;
+                return nullptr;
+            }
+            s.cap = cap;
+        }
+        if (nbytes > s.cap) {
+            return nullptr;
+        }
+        uintptr_t lo = 0, hi = 0;
+        tensor_byte_span(dst, lo, hi);
+        if (lo >= hi) {
+            return nullptr;
+        }
+        invalidate_range(lo, hi);
+        s.valid         = true;
+        s.just_produced = true;
+        s.key           = key;
+        s.src_lo        = lo;
+        s.src_hi        = hi;
         return s.ptr;
     }
 
