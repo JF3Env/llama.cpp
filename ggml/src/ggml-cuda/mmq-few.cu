@@ -1224,19 +1224,43 @@ static __global__ void mul_mat_q_few(
             src_lut = iq3s_grid;
         }
         constexpr int iq2_stride = mmq_few_iq2_lut_stride(type);
+        const int tid_lut = threadIdx.y*warp_size + threadIdx.x;
         if constexpr (iq2_stride > 0) {
             constexpr int lut_n = iq2_stride - 16;
-            const uint2 * src_lut2 = (const uint2 *) src_lut;
+            if ((((uintptr_t) src_lut) & 15) == 0 && (lut_n % 2) == 0) {
+                const uint4 * src4 = (const uint4 *) src_lut;
+                uint2       * dst_lo = (uint2 *) s_lut;
+                uint2       * dst_hi = (uint2 *) (s_lut + iq2_stride);
+                constexpr int lut_n2 = lut_n / 2;
 #pragma unroll 4
-            for (int l = threadIdx.y*warp_size + threadIdx.x; l < lut_n; l += nwarps*warp_size) {
-                const uint2 v = src_lut2[l];
-                s_lut[l]              = v.x;
-                s_lut[iq2_stride + l] = v.y;
+                for (int l = tid_lut; l < lut_n2; l += nwarps*warp_size) {
+                    const uint4 v = src4[l];
+                    dst_lo[l] = make_uint2(v.x, v.z);
+                    dst_hi[l] = make_uint2(v.y, v.w);
+                }
+            } else {
+                const uint2 * src_lut2 = (const uint2 *) src_lut;
+#pragma unroll 4
+                for (int l = tid_lut; l < lut_n; l += nwarps*warp_size) {
+                    const uint2 v = src_lut2[l];
+                    s_lut[l]              = v.x;
+                    s_lut[iq2_stride + l] = v.y;
+                }
             }
         } else {
+            if ((((uintptr_t) src_lut) & 15) == 0 && (iq_lut_words % 4) == 0) {
+                const uint4 * src4 = (const uint4 *) src_lut;
+                uint4       * dst4 = (uint4 *) s_lut;
+                constexpr int iq_lut_vec4 = iq_lut_words / 4;
 #pragma unroll 4
-            for (int l = threadIdx.y*warp_size + threadIdx.x; l < iq_lut_words; l += nwarps*warp_size) {
-                s_lut[l] = src_lut[l];
+                for (int l = tid_lut; l < iq_lut_vec4; l += nwarps*warp_size) {
+                    dst4[l] = src4[l];
+                }
+            } else {
+#pragma unroll 4
+                for (int l = tid_lut; l < iq_lut_words; l += nwarps*warp_size) {
+                    s_lut[l] = src_lut[l];
+                }
             }
         }
         __syncthreads();
