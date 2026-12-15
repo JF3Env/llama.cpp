@@ -717,17 +717,22 @@ static __global__ __launch_bounds__(256, 2) void gdn_single_c16_v64_b2(ggml_cuda
         }
         __syncthreads();
 
-        // Stage 3: forward substitution lower -> inverse
-        for (int row = warp; row < C; row += warps) {
-            float x = lane == row ? 1.f : (lane < row ? -s.u.post.lower[s.lower_index(row, lane)] : 0.f);
-            for (int pivot = row - 1; pivot > 0; --pivot) {
-                const float xp = ggml_cuda_shfl(x, pivot, warp_size);
-                if (lane < pivot) {
-                    x -= xp * s.u.post.lower[s.lower_index(pivot, lane)];
+        // Stage 3: forward substitution lower -> inverse (paired rows balance pivot work: 13-14 vs 20 iters)
+        {
+            const int rows[2] = {warp, C - 1 - warp};
+#pragma unroll
+            for (int ri = 0; ri < 2; ++ri) {
+                const int row = rows[ri];
+                float x = lane == row ? 1.f : (lane < row ? -s.u.post.lower[s.lower_index(row, lane)] : 0.f);
+                for (int pivot = row - 1; pivot > 0; --pivot) {
+                    const float xp = ggml_cuda_shfl(x, pivot, warp_size);
+                    if (lane < pivot) {
+                        x -= xp * s.u.post.lower[s.lower_index(pivot, lane)];
+                    }
                 }
-            }
-            if (lane < C) {
-                s.u.post.inverse.store(row, lane, x);
+                if (lane < C) {
+                    s.u.post.inverse.store(row, lane, x);
+                }
             }
         }
         __syncthreads();
@@ -775,7 +780,9 @@ static __global__ __launch_bounds__(256, 2) void gdn_single_c16_v64_b2(ggml_cuda
             }
             product<C, true, true>(state[j], s.k, s.u.post.delta, r, c);
         }
-        __syncthreads();
+        if (t0 + C < a.n_tokens) {
+            __syncthreads();
+        }
     }
     {
         const int e_slice  = blockIdx.x % (D / V);
@@ -838,7 +845,6 @@ static __global__ __launch_bounds__(256, 3) void gdn_single_c16_v32_b3(ggml_cuda
     auto & s = *reinterpret_cast<shared_c16_v32 *>(bytes);
     const int lane  = threadIdx.x;
     const int warp  = threadIdx.y;
-    const int tid   = warp * warp_size + lane;
     const int slice = blockIdx.x % (D / V);
     const int h     = (blockIdx.x / (D / V)) % a.H;
     const int seq   = blockIdx.x / ((D / V) * a.H);
@@ -911,8 +917,8 @@ static __global__ __launch_bounds__(256, 3) void gdn_single_c16_v32_b3(ggml_cuda
         }
         __syncthreads();
 
-        // Stage 1 (s.u.q live): all 8 warps compute 1 product<128> simultaneously:
-        // warps 0..1: K*K^T, warps 2..3: Q*K^T, warps 4..7: Q*S -> base_output
+        // Stage 1 (s.u.q live): all 8 warps compute 1 product<128> in lockstep, then sync
+        // immediately so s.u.q is dead before expf() and K*S starts with zero Stage 1 skew.
         acc stage1_acc;
         if (warp < 4) {
             const bool gram = warp < 2;
@@ -922,27 +928,24 @@ static __global__ __launch_bounds__(256, 3) void gdn_single_c16_v32_b3(ggml_cuda
             } else {
                 product<D, false, false>(stage1_acc, s.u.q, s.k, 0, c);
             }
+        } else {
+            const int c = (warp - 4) * N;
+            product<D, false, true>(stage1_acc, s.u.q, s.scratch.state, 0, c);
+        }
+        __syncthreads();
+
+        // Stage 2+3 overlapped: warps 0..3 apply expf/beta, commit lower/p, then solve inverse
+        // while warps 4..7 scale base_output and compute K*S -> delta concurrently.
+        if (warp < 4) {
+            const bool gram = warp < 2;
+            const int  c    = (warp & 1) * N;
 #pragma unroll
             for (int i = 0; i < acc::ne; ++i) {
                 const int   rr = acc::get_i(i), cc = c + acc::get_j(i);
                 const float v  = rr < valid && cc <= rr ? stage1_acc.x[i] * expf(s.prefix[rr] - s.prefix[cc]) : 0.f;
                 stage1_acc.x[i] = gram ? v * s.beta[rr] : v;
             }
-        } else {
-            const int c = (warp - 4) * N;
-            product<D, false, true>(stage1_acc, s.u.q, s.scratch.state, 0, c);
-#pragma unroll
-            for (int i = 0; i < acc::ne; ++i) {
-                const int t = acc::get_i(i);
-                stage1_acc.x[i] *= s.decay[t];
-            }
-        }
-        __syncthreads();
-
-        // Stage 2 (s.u.q dead -> s.u.post live): warps 0..3 commit lower & p, warps 4..7 compute K*S -> delta
-        if (warp < 4) {
-            const int c = (warp & 1) * N;
-            if (warp < 2) {
+            if (gram) {
 #pragma unroll
                 for (int i = 0; i < acc::ne; ++i) {
                     const int rr = acc::get_i(i), cc = c + acc::get_j(i);
@@ -953,7 +956,28 @@ static __global__ __launch_bounds__(256, 3) void gdn_single_c16_v32_b3(ggml_cuda
             } else {
                 store(s.u.post.p, stage1_acc, 0, c);
             }
+            asm volatile("bar.sync 1, 128;" ::: "memory");
+            // Balanced 4-row assignment per warp (26-27 pivot steps each)
+            const int rows[4] = {warp, 7 - warp, 8 + warp, 15 - warp};
+#pragma unroll
+            for (int ri = 0; ri < 4; ++ri) {
+                const int row = rows[ri];
+                float x = lane == row ? 1.f : (lane < row ? -s.u.post.lower[s.lower_index(row, lane)] : 0.f);
+                for (int pivot = row - 1; pivot > 0; --pivot) {
+                    const float xp = ggml_cuda_shfl(x, pivot, warp_size);
+                    if (lane < pivot) {
+                        x -= xp * s.u.post.lower[s.lower_index(pivot, lane)];
+                    }
+                }
+                if (lane < C) {
+                    s.u.post.inverse.store(row, lane, x);
+                }
+            }
         } else {
+#pragma unroll
+            for (int i = 0; i < acc::ne; ++i) {
+                stage1_acc.x[i] *= s.decay[acc::get_i(i)];
+            }
             const int c = (warp - 4) * N;
             acc ks;
             product<D, false, true>(ks, s.k, s.scratch.state, 0, c);
@@ -968,32 +992,53 @@ static __global__ __launch_bounds__(256, 3) void gdn_single_c16_v32_b3(ggml_cuda
         }
         __syncthreads();
 
-        // Stage 3: forward substitution lower -> inverse (all 8 warps, 2 rows/warp)
-        for (int row = warp; row < C; row += warps) {
-            float x = lane == row ? 1.f : (lane < row ? -s.u.post.lower[s.lower_index(row, lane)] : 0.f);
-            for (int pivot = row - 1; pivot > 0; --pivot) {
-                const float xp = ggml_cuda_shfl(x, pivot, warp_size);
-                if (lane < pivot) {
-                    x -= xp * s.u.post.lower[s.lower_index(pivot, lane)];
-                }
-            }
-            if (lane < C) {
-                s.u.post.inverse.store(row, lane, x);
-            }
-        }
-        __syncthreads();
-
-        // Stage 4: solved = inverse * delta (overlays scratch.state)
+        // Stage 4: warps 0..3 compute solved = inverse * delta (reusing dead stage1_acc in regs);
+        // warps 4..7 prescale their state tiles concurrently.
         if (warp < 4) {
             const int c = warp * N;
-            acc x;
-            product<C, false, true>(x, s.u.post.inverse, s.u.post.delta, 0, c);
-            store(s.scratch.solved, x, 0, c);
+            stage1_acc = acc();
+            product<C, false, true>(stage1_acc, s.u.post.inverse, s.u.post.delta, 0, c);
+            store(s.scratch.solved, stage1_acc, 0, c);
+        } else {
+            const float decay = s.decay[valid - 1];
+#pragma unroll
+            for (int j = 0; j < PER_WARP; ++j) {
+#pragma unroll
+                for (int i = 0; i < acc::ne; ++i) {
+                    state[j].x[i] *= decay;
+                }
+            }
         }
         __syncthreads();
 
-        // Stage 5: warps 4..7 compute out = base_output + P * solved; all warps scale solved -> delta
-        if (warp >= 4) {
+        // Stage 5+6 overlapped: warps 0..3 write delta = solved * end_decay, signal barrier 2
+        // via bar.arrive without waiting, sync among warps 0..3, and fall directly into Stage 6
+        // while warps 4..7 finish out = base_output + P * solved.
+        if (warp < 4) {
+            const int c = warp * N;
+#pragma unroll
+            for (int i = 0; i < acc::ne; i += 2) {
+                const float2 val     = make_float2(stage1_acc.x[i], stage1_acc.x[i + 1]);
+                const auto   hi2     = __float22bfloat162_rn(val);
+                const float2 r_hi    = __bfloat1622float2(hi2);
+                const auto   lo2     = __float22bfloat162_rn(make_float2(val.x - r_hi.x, val.y - r_hi.y));
+                const float2 r_lo    = __bfloat1622float2(lo2);
+                const float  ed      = s.end_decay[acc::get_i(i)];
+                stage1_acc.x[i]     = (r_hi.x + r_lo.x) * ed;
+                stage1_acc.x[i + 1] = (r_hi.y + r_lo.y) * ed;
+            }
+            store(s.u.post.delta, stage1_acc, 0, c);
+            asm volatile("bar.arrive 2, 256;" ::: "memory");
+            const float decay = s.decay[valid - 1];
+#pragma unroll
+            for (int j = 0; j < PER_WARP; ++j) {
+#pragma unroll
+                for (int i = 0; i < acc::ne; ++i) {
+                    state[j].x[i] *= decay;
+                }
+            }
+            asm volatile("bar.sync 1, 128;" ::: "memory");
+        } else {
             const int c = (warp - 4) * N;
             acc x;
             product<C, false, true>(x, s.u.post.p, s.scratch.solved, 0, c);
@@ -1005,30 +1050,20 @@ static __global__ __launch_bounds__(256, 3) void gdn_single_c16_v32_b3(ggml_cuda
                     a.dst[out_base + (t0 + t) * a.H * D + v] = stage1_acc.x[i] + x.x[i];
                 }
             }
+            asm volatile("bar.sync 2, 256;" ::: "memory");
         }
-        for (int i = tid; i < C * V; i += warps * warp_size) {
-            const int t = i / V;
-            const int v = i % V;
-            const int j = s.scratch.solved.index(t, v);
-            const float x = __bfloat162float(s.scratch.solved.hi[j]) + __bfloat162float(s.scratch.solved.lo[j]);
-            s.u.post.delta.store(t, v, x * s.end_decay[t]);
-        }
-        __syncthreads();
 
-        // Stage 6: state = decay * state + K^T * delta
-        const float decay = s.decay[valid - 1];
+        // Stage 6: state += K^T * delta (state already scaled by decay)
 #pragma unroll
         for (int j = 0; j < PER_WARP; ++j) {
             const int ti = warp + j * warps;
             const int r = (ti / (V / N)) * 16;
-            const int c = (ti % (V / N)) * N;
-#pragma unroll
-            for (int i = 0; i < acc::ne; ++i) {
-                state[j].x[i] *= decay;
-            }
-            product<C, true, true>(state[j], s.k, s.u.post.delta, r, c);
+            const int cc = (ti % (V / N)) * N;
+            product<C, true, true>(state[j], s.k, s.u.post.delta, r, cc);
         }
-        __syncthreads();
+        if (t0 + C < a.n_tokens) {
+            __syncthreads();
+        }
     }
     {
         const int e_slice  = blockIdx.x % (D / V);
