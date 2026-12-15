@@ -970,6 +970,144 @@ static constexpr __device__ ggml_cuda_mmq_write_back_t ggml_cuda_mmq_get_write_b
 
 // ---------------------------------------------------------------------------------------------
 
+// Quantize fused gate/up/GLU output directly into block_q8_1_mmq layout for the down projection.
+// Reuses shared memory after the K loop (__syncthreads already ran at end of K loop).
+struct ggml_cuda_mmq_q_out {
+    void * q         = nullptr;
+    int    ds_layout = 0;
+    int    ncols     = 0;
+    bool   write_dst = true;
+};
+
+template<ggml_type type, int J, ggml_prec prec_src1>
+static __device__ __forceinline__ void ggml_cuda_mmq_write_glu_q(
+        const float * __restrict__ sum, const float * __restrict__ y_scale, const int j_sup,
+        const ggml_glu_op glu_op, const float glu_limit, const float * __restrict__ x_scale, const float * __restrict__ gate_scale,
+        const ggml_cuda_mmq_q_out & q_out, const int row0, const int col0) {
+#if defined(TURING_MMA_AVAILABLE) && !defined(GGML_USE_HIP)
+    typedef tile<16, 8, int> tile_C;
+    constexpr int warp_size     = ggml_cuda_get_physical_warp_size();
+    constexpr int nthreads      = ggml_cuda_mmq_get_nthreads(type, J, false, prec_src1);
+    constexpr int I_dst         = ggml_cuda_mmq_get_I(type, J, false, prec_src1)/2;
+    constexpr int nquad         = I_dst/4;
+    if constexpr (tile_C::I == 2*GGML_CUDA_MMQ_FUSION_ROWS && I_dst >= 32 && warp_size % nquad == 0 && (J*nquad) % warp_size == 0) {
+        constexpr int stage_stride  = I_dst + 4; // 16-byte aligned rows in SMEM
+        constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, false, prec_src1);
+        constexpr int ntx           = rows_per_warp/tile_C::I;
+
+        extern __shared__ int data_mul_mat_q[];
+        float * stage = (float *) (data_mul_mat_q + J);
+
+        const int tid = threadIdx.y*warp_size + threadIdx.x;
+        const int i0  = (threadIdx.y / ntx) * (ntx*tile_C::I);
+
+        const bool  y_scale_used = type == GGML_TYPE_NVFP4 && y_scale != nullptr;
+        const float scale_up     = type == GGML_TYPE_NVFP4 && x_scale    ? *x_scale    : 1.0f;
+        const float scale_gate   = type == GGML_TYPE_NVFP4 && gate_scale ? *gate_scale : 1.0f;
+
+#pragma unroll
+        for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
+#pragma unroll
+            for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+                for (int l = 0; l < tile_C::ne/2; ++l) {
+                    const int j = j0 + (threadIdx.y % ntx) * tile_C::J + tile_C::get_j(l);
+                    const int i = (i0 + n*tile_C::I)/2 + tile_C::get_i(l);
+
+                    const int sum_index = (j0/tile_C::J + n)*tile_C::ne + l;
+                    float up   = sum[sum_index];
+                    float gate = sum[sum_index + tile_C::ne/2];
+                    if constexpr (type == GGML_TYPE_NVFP4) {
+                        if (y_scale_used && j < j_sup) {
+                            up   *= y_scale[j];
+                            gate *= y_scale[j];
+                        }
+                        up   *= scale_up;
+                        gate *= scale_gate;
+                    }
+                    stage[j*stage_stride + i] = ggml_cuda_op_glu_single(glu_op, gate, up, glu_limit);
+                }
+            }
+        }
+        __syncthreads();
+
+        const int ds_layout = q_out.ds_layout;
+#pragma unroll
+        for (int l0 = 0; l0 < J*nquad; l0 += nthreads) {
+            const int l = l0 + tid;
+            if (l0 + nthreads > J*nquad && l >= J*nquad) {
+                break;
+            }
+            const int j    = l / nquad;
+            const int quad = l % nquad;
+
+            const float4 xi = *(const float4 *) (stage + j*stage_stride + 4*quad);
+            float amax = fabsf(xi.x);
+            amax = fmaxf(amax, fabsf(xi.y));
+            amax = fmaxf(amax, fabsf(xi.z));
+            amax = fmaxf(amax, fabsf(xi.w));
+
+            const int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
+#pragma unroll
+            for (int offset = 8; offset > 0; offset >>= 1) {
+                if (offset < vals_per_scale/4) {
+                    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, warp_size));
+                }
+            }
+
+            const float d_inv = 127.0f / amax;
+            char4 q;
+            q.x = roundf(xi.x*d_inv);
+            q.y = roundf(xi.y*d_inv);
+            q.z = roundf(xi.z*d_inv);
+            q.w = roundf(xi.w*d_inv);
+            const float d = 1.0f / d_inv;
+
+            float sum_d = 0.0f;
+            if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
+                const int vals_per_sum = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
+                int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
+#pragma unroll
+                for (int offset = 4; offset > 0; offset >>= 1) {
+                    if (offset < vals_per_sum/4) {
+                        sum_q += __shfl_xor_sync(0xFFFFFFFF, sum_q, offset, warp_size);
+                    }
+                }
+                sum_d = d * float(sum_q);
+            }
+
+            if (j < j_sup) {
+                const int k   = row0 + 4*quad;
+                const int iqs = k % QK8_1_MMQ;
+                block_q8_1_mmq * yb = (block_q8_1_mmq *) q_out.q + (int64_t) (k / QK8_1_MMQ)*q_out.ncols + col0 + j;
+
+                ((char4 *) yb->qs)[iqs/4] = q;
+
+                if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
+                    if (iqs % 16 == 0 && iqs < 96) {
+                        yb->d2s6[2 + iqs/16] = sum_d;
+                        if (iqs % 64 == 0) {
+                            yb->d2s6[iqs/64] = d;
+                        }
+                    }
+                } else if (iqs % 32 == 0) {
+                    if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
+                        yb->ds4[iqs/32] = make_half2(d, sum_d);
+                    } else {
+                        yb->d4[iqs/32]  = d;
+                    }
+                }
+            }
+        }
+        GGML_UNUSED_VARS(y_scale_used, scale_up, scale_gate);
+    } else {
+        GGML_UNUSED_VARS(sum, y_scale, j_sup, glu_op, glu_limit, x_scale, gate_scale, q_out, row0, col0);
+    }
+#else
+    GGML_UNUSED_VARS(sum, y_scale, j_sup, glu_op, glu_limit, x_scale, gate_scale, q_out, row0, col0);
+#endif // defined(TURING_MMA_AVAILABLE) && !defined(GGML_USE_HIP)
+}
+
 // has_fusion: x and x_gate are the up and gate weights.
 template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1, bool has_fusion>
 static __device__ __forceinline__ void mul_mat_q_process_tile(
@@ -978,7 +1116,8 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         const float * __restrict__ y_scale, const ggml_glu_op glu_op, const float glu_limit,
         const float * __restrict__ x_scale, const float * __restrict__ gate_scale,
         const int stride_row_x, const int ncols_y, const int stride_col_dst,
-        const int tile_x_i_max, const int tile_y_j_sup, const int kb0_start, const int kb0_stop) {
+        const int tile_x_i_max, const int tile_y_j_sup, const int kb0_start, const int kb0_stop,
+        const ggml_cuda_mmq_q_out & q_out = {}, const int q_row0 = 0, const int q_col0 = 0) {
     static_assert(!(fixup && has_fusion), "the fused gate/up path does not split K");
     static_assert(!(fallback && has_fusion), "the fused gate/up path needs nrows_x % 128 == 0");
 
@@ -1049,10 +1188,20 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         __syncthreads();
     }
 
-    if (fixup) {
-        write_back(sum, ids_dst, tmp_fixup + blockIdx.x*(J*I), y_scale, I, I, J, glu_op, glu_limit, x_scale, gate_scale);
+    if constexpr (has_fusion) {
+        if (q_out.write_dst) {
+            write_back(sum, ids_dst, dst, y_scale, stride_col_dst, tile_x_i_max, tile_y_j_sup, glu_op, glu_limit, x_scale, gate_scale);
+        }
+        if (q_out.q) {
+            ggml_cuda_mmq_write_glu_q<type, J, prec_src1>(sum, y_scale, tile_y_j_sup, glu_op, glu_limit, x_scale, gate_scale, q_out, q_row0, q_col0);
+        }
     } else {
-        write_back(sum, ids_dst, dst, y_scale, stride_col_dst, tile_x_i_max, tile_y_j_sup, glu_op, glu_limit, x_scale, gate_scale);
+        GGML_UNUSED_VARS(q_out, q_row0, q_col0);
+        if (fixup) {
+            write_back(sum, ids_dst, tmp_fixup + blockIdx.x*(J*I), y_scale, I, I, J, glu_op, glu_limit, x_scale, gate_scale);
+        } else {
+            write_back(sum, ids_dst, dst, y_scale, stride_col_dst, tile_x_i_max, tile_y_j_sup, glu_op, glu_limit, x_scale, gate_scale);
+        }
     }
 }
 
@@ -1096,7 +1245,8 @@ static __global__ void mul_mat_q(
         const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst, const int stride_row_x, const int ncols_y, const int stride_col_dst,
         const uint3 channel_ratio, const uint3 nchannels_y, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const uint3 sample_ratio, const uint3 nsamples_y, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
-        const uint3 ntj, const uint3 ntizw, const uint32_t kbc_q, const uint32_t kbc_r, const uint3 sk_grid_fd) {
+        const uint3 ntj, const uint3 ntizw, const uint32_t kbc_q, const uint32_t kbc_r, const uint3 sk_grid_fd,
+        const ggml_cuda_mmq_q_out q_out) {
 
 #ifdef TURING_MMA_AVAILABLE
     constexpr bool fusion_available = true;
@@ -1257,7 +1407,7 @@ static __global__ void mul_mat_q(
         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, has_fusion>
             (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
              glu_op, glu_limit, x_scale_tile, gate_scale_tile, stride_row_x, ncols_y, stride_col_dst,
-             tile_x_i_max, col_high - col_low, 0, blocks_per_ne00.z);
+             tile_x_i_max, col_high - col_low, 0, blocks_per_ne00.z, q_out, it*I_dst, col_low);
         return;
     }
 
@@ -1580,6 +1730,7 @@ struct mmq_args {
     int64_t ntj;
     int J_best; // Tile width in ne11(dense)/ne12(MoE) direction to use for optimal performance.
     ggml_cuda_mm_fusion_args_device fusion = {}; // gate != nullptr selects the fused gate/up/GLU path
+    ggml_cuda_mmq_q_out q_out = {}; // fused gate/up/GLU inline Q8_1 emission
 };
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {
@@ -1601,7 +1752,8 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1);
     GGML_ASSERT(config.nthreads % warp_size == 0);
     const int nwarps = config.nthreads / warp_size;
-    const int nbytes_shared = mmq_get_nbytes_shared(config, cc);
+    const int nbytes_shared = std::max<int>(mmq_get_nbytes_shared(config, cc),
+        has_fusion ? (int) (config.J*sizeof(int) + config.J*(config.I/2 + 4)*sizeof(float)) : 0);
 
     const dim3 block_dims(warp_size, nwarps, 1);
 
@@ -1640,7 +1792,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-             ntj_fd, make_uint3(0, 0, 0), 0u, 0u, make_uint3(1, 0, 1));
+             ntj_fd, make_uint3(0, 0, 0), 0u, 0u, make_uint3(1, 0, 1), args.q_out);
         return;
     }
 
@@ -1672,7 +1824,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-             ntj_fd, make_uint3(0, 0, 0), 0u, 0u, make_uint3(1, 0, 1));
+             ntj_fd, make_uint3(0, 0, 0), 0u, 0u, make_uint3(1, 0, 1), ggml_cuda_mmq_q_out{});
         return;
     }
 
@@ -1732,7 +1884,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
          blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
          channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
          sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-         ntj_fd, ntizw_fd, kbc_q, kbc_r, sk_grid_fd);
+         ntj_fd, ntizw_fd, kbc_q, kbc_r, sk_grid_fd, ggml_cuda_mmq_q_out{});
 
     if (!fixup_needed) {
         return;

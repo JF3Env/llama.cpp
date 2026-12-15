@@ -2224,6 +2224,12 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
 
+    if (ctx.mmq_glu_pending == dst) {
+        ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
+        GGML_ASSERT(ctx.mmq_glu_pending == nullptr);
+        return false;
+    }
+
     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
         return false;
     }
@@ -2360,6 +2366,12 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     if (scale_fold) {
         fusion.x_scale   = ggml_get_src_scale(dst, 0);
         fusion.prec_src1 = ggml_prec_get_src(dst, 1);
+    }
+
+    if (ctx.mmq_glu_pending == dst) {
+        ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, scale_fold ? &fusion : nullptr);
+        GGML_ASSERT(ctx.mmq_glu_pending == nullptr);
+        return scale_fold;
     }
 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
@@ -3404,20 +3416,28 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         // With the use of CUDA graphs, the execution will be performed by the graph launch.
         if (!use_cuda_graph || cuda_graph_update_required) {
             struct q8_1_cache_scope {
+                ggml_backend_cuda_context * ctx;
                 ggml_cuda_q8_1_cache & cache;
-                q8_1_cache_scope(ggml_cuda_q8_1_cache & c, bool is_capturing) : cache(c) {
+                q8_1_cache_scope(ggml_backend_cuda_context * cx, bool is_capturing) : ctx(cx), cache(cx->q8_1_cache) {
                     cache.invalidate_all();
                     cache.graph_active = true;
                     cache.capturing    = is_capturing;
                     cache.stream_safe  = true;
+                    ctx->mmq_glu_skip_for  = nullptr;
+                    ctx->mmq_glu_pending   = nullptr;
+                    ctx->mmq_glu_ds_layout = -1;
                 }
                 ~q8_1_cache_scope() {
+                    GGML_ASSERT(ctx->mmq_glu_pending == nullptr);
+                    ctx->mmq_glu_skip_for  = nullptr;
+                    ctx->mmq_glu_pending   = nullptr;
+                    ctx->mmq_glu_ds_layout = -1;
                     cache.invalidate_all();
                     cache.graph_active = false;
                     cache.capturing    = false;
                     cache.stream_safe  = false;
                 }
-            } q8_1_scope(cuda_ctx->q8_1_cache, use_cuda_graph && cuda_graph_update_required);
+            } q8_1_scope(cuda_ctx, use_cuda_graph && cuda_graph_update_required);
 
             [[maybe_unused]] int prev_i = 0;
 
@@ -3546,7 +3566,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
                 cuda_ctx->q8_1_cache.stream_safe = q8_stream_safe;
 
-                int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                int nodes_to_skip = (ggml_cuda_fusion_disabled() || cuda_ctx->mmq_glu_pending == node) ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                if (cuda_ctx->mmq_glu_pending != nullptr) {
+                    for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
+                        GGML_ASSERT(cgraph->nodes[j] != cuda_ctx->mmq_glu_pending);
+                    }
+                }
 
                 // only the first node of a fused group can join
                 for (int j = i + 1; j <= i + nodes_to_skip; ++j) {

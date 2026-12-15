@@ -3025,6 +3025,89 @@ void * ggml_cuda_q8_1_try_acquire_producer(
         GGML_CUDA_Q8_1_FEW_NONE, /*allow_few_3d=*/false).mmvq;
 }
 
+static void ggml_cuda_mmq_glu_q_out_setup(
+        ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int glu_idx,
+        const ggml_tensor * ids, int & ds_layout_out, const ggml_tensor * & skip_for_out) {
+    ds_layout_out = -1;
+    skip_for_out  = nullptr;
+
+    if (!cuda_ctx->q8_1_cache.graph_active || !cuda_ctx->q8_1_cache.stream_safe ||
+            !cuda_ctx->stream_context().concurrent_events.empty() || cuda_ctx->mmq_glu_pending != nullptr) {
+        return;
+    }
+
+    const ggml_tensor * glu = cgraph->nodes[glu_idx];
+    if (glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) ||
+            glu->ne[0] % MATRIX_ROW_PADDING != 0 || glu->ne[3] != 1 || (ids == nullptr && glu->ne[2] != 1)) {
+        return;
+    }
+
+    uintptr_t glu_lo = 0, glu_hi = 0;
+    ggml_cuda_q8_1_cache::tensor_byte_span(glu, glu_lo, glu_hi);
+    uintptr_t ids_lo = 0, ids_hi = 0;
+    if (ids != nullptr) {
+        ggml_cuda_q8_1_cache::tensor_byte_span(ids, ids_lo, ids_hi);
+    }
+
+    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    const ggml_op want_op = ids ? GGML_OP_MUL_MAT_ID : GGML_OP_MUL_MAT;
+
+    for (int j = glu_idx + 1; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * cand = cgraph->nodes[j];
+        if (cand->src[1] == glu) {
+            const ggml_tensor * s0 = cand->src[0];
+            if (cand->op != want_op || (ids && cand->src[2] != ids) ||
+                    (cand->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+                    ggml_get_op_params_i32(cand, 1) != GGML_HINT_NONE ||
+                    cand->type != GGML_TYPE_F32 || cand->ne[3] != 1 || (!ids && cand->ne[2] != 1) ||
+                    s0 == nullptr || s0->type == GGML_TYPE_NVFP4 || s0->type == GGML_TYPE_F8_E4M3) {
+                return;
+            }
+            const bool bad_padding_clear = !ids &&
+                ggml_backend_buffer_get_usage(s0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+                ggml_nbytes(s0) != ggml_backend_buffer_get_alloc_size(s0->buffer, s0) && s0->view_src != nullptr;
+            if (bad_padding_clear) {
+                return;
+            }
+            if (ggml_cuda_mmq_get_prec_src1(s0->type, ggml_prec_get_src(cand, 1), cc) != GGML_PREC_Q8) {
+                return;
+            }
+            const bool use_mmq_few = ggml_cuda_should_use_mmq_few(s0, glu, ids, cand, cc);
+            const bool use_mmvq = ids
+                ? (cand->ne[2] <= get_mmvq_mmid_max_batch(s0->type, cc))
+                : ggml_cuda_should_use_mmvq(s0->type, cc, cand->ne[1]);
+            const bool use_mmq = ggml_cuda_should_use_mmq(
+                s0->type, cc, ids ? cand->ne[2] : cand->ne[1], ids ? s0->ne[2] : 0);
+            if (use_mmq_few || use_mmvq || !use_mmq) {
+                return;
+            }
+            ds_layout_out = (int) mmq_get_q8_1_ds_layout(s0->type);
+            if (!(glu->flags & GGML_TENSOR_FLAG_OUTPUT) && j < cgraph->n_nodes - 1 &&
+                    ggml_node_get_use_count(cgraph, glu_idx) == 1) {
+                skip_for_out = cand;
+            }
+            return;
+        }
+        // Reject if another op reads glu first or can invalidate SLOT_MMQ_GLU_OUT before down runs.
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (cand->src[s] == glu) {
+                return;
+            }
+        }
+        if (ggml_cuda_is_view_or_noop(cand)) {
+            continue;
+        }
+        if (cand->op == GGML_OP_GLU || !ggml_cuda_q8_1_cache::op_writes_only_dst(cand->op)) {
+            return;
+        }
+        uintptr_t lo = 0, hi = 0;
+        ggml_cuda_q8_1_cache::tensor_byte_span(cand, lo, hi);
+        if ((lo < glu_hi && glu_lo < hi) || (ids_lo < ids_hi && lo < ids_hi && ids_lo < hi)) {
+            return;
+        }
+    }
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
@@ -3441,7 +3524,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
                 fusion_data.prec_src1  = ggml_prec_get_src(up, 1);
 
+                ggml_cuda_mmq_glu_q_out_setup(
+                    cuda_ctx, cgraph, i + 2, ids, cuda_ctx->mmq_glu_ds_layout, cuda_ctx->mmq_glu_skip_for);
                 ggml_cuda_mul_mat_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                cuda_ctx->mmq_glu_ds_layout = -1;
+                cuda_ctx->mmq_glu_skip_for  = nullptr;
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
                 break;
