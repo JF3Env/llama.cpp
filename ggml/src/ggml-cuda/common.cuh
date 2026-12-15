@@ -1522,7 +1522,8 @@ struct ggml_cuda_q8_1_cache {
         SLOT_MMQ_D2S6    = 3,
         SLOT_MMQ_FEW_D4  = 4,
         SLOT_MMQ_FEW_DS4 = 5,
-        NUM_SLOTS        = 6,
+        SLOT_MMQ_GLU_OUT = 6,
+        NUM_SLOTS        = 7,
     };
 
     static constexpr int    MMVQ_WAYS    = 4;
@@ -1530,6 +1531,7 @@ struct ggml_cuda_q8_1_cache {
 
     struct key_t {
         const void * src_data    = nullptr;
+        const void * ids_data    = nullptr;
         ggml_type    src_type    = GGML_TYPE_COUNT;
         int64_t      ne10        = 0;
         int64_t      ne11        = 0;
@@ -1543,6 +1545,7 @@ struct ggml_cuda_q8_1_cache {
 
         bool operator==(const key_t & o) const {
             return src_data    == o.src_data    &&
+                   ids_data    == o.ids_data    &&
                    src_type    == o.src_type    &&
                    ne10        == o.ne10        &&
                    ne11        == o.ne11        &&
@@ -1564,6 +1567,8 @@ struct ggml_cuda_q8_1_cache {
         bool      just_produced = false;
         uintptr_t src_lo        = 0;
         uintptr_t src_hi        = 0;
+        uintptr_t aux_lo        = 0;
+        uintptr_t aux_hi        = 0;
         uint64_t  last_use      = 0;
         key_t     key           = {};
     };
@@ -1590,7 +1595,8 @@ struct ggml_cuda_q8_1_cache {
             case SLOT_MMVQ:        return MMVQ_WAY_CAP;
             case SLOT_MMQ_D4:
             case SLOT_MMQ_DS4:
-            case SLOT_MMQ_D2S6:    return 20 * 1024 * 1024;
+            case SLOT_MMQ_D2S6:
+            case SLOT_MMQ_GLU_OUT: return 20 * 1024 * 1024;
             case SLOT_MMQ_FEW_D4:
             case SLOT_MMQ_FEW_DS4: return  2 * 1024 * 1024;
             default:               return 0;
@@ -1745,7 +1751,9 @@ struct ggml_cuda_q8_1_cache {
 
     void invalidate_range(uintptr_t lo, uintptr_t hi) {
         for (int i = 0; i < NUM_SLOTS; ++i) {
-            if (slots[i].valid && !slots[i].just_produced && lo < slots[i].src_hi && slots[i].src_lo < hi) {
+            if (slots[i].valid && !slots[i].just_produced &&
+                    ((lo < slots[i].src_hi && slots[i].src_lo < hi) ||
+                     (slots[i].aux_lo < slots[i].aux_hi && lo < slots[i].aux_hi && slots[i].aux_lo < hi))) {
                 slots[i].valid = false;
             }
         }
@@ -1861,7 +1869,8 @@ struct ggml_cuda_q8_1_cache {
         return s.ptr;
     }
 
-    void * acquire_slot_producer(int slot_idx, int device, const ggml_tensor * dst, const key_t & key, size_t nbytes) {
+    void * acquire_slot_producer(int slot_idx, int device, const ggml_tensor * dst, const key_t & key, size_t nbytes,
+            const ggml_tensor * aux = nullptr) {
         if (!graph_active || !stream_safe || is_disabled() || slot_idx <= SLOT_MMVQ || slot_idx >= NUM_SLOTS) {
             return nullptr;
         }
@@ -1894,13 +1903,36 @@ struct ggml_cuda_q8_1_cache {
         if (lo >= hi) {
             return nullptr;
         }
+        uintptr_t alo = 0, ahi = 0;
+        if (aux != nullptr) {
+            tensor_byte_span(aux, alo, ahi);
+            if (alo >= ahi) {
+                return nullptr;
+            }
+        }
         invalidate_range(lo, hi);
         s.valid         = true;
         s.just_produced = true;
         s.key           = key;
         s.src_lo        = lo;
         s.src_hi        = hi;
+        s.aux_lo        = alo;
+        s.aux_hi        = ahi;
         return s.ptr;
+    }
+
+    void * lookup_slot(int slot_idx, int device, const key_t & key, size_t nbytes) const {
+        if (!graph_active || !stream_safe || is_disabled() || slot_idx <= SLOT_MMVQ || slot_idx >= NUM_SLOTS) {
+            return nullptr;
+        }
+        if (ggml_cuda_get_device() != device) {
+            return nullptr;
+        }
+        const slot_t & s = slots[slot_idx];
+        if (s.valid && s.ptr != nullptr && nbytes > 0 && nbytes <= s.cap && s.key == key) {
+            return s.ptr;
+        }
+        return nullptr;
     }
 
     void * lookup_or_acquire(
@@ -1978,6 +2010,8 @@ struct ggml_cuda_q8_1_cache {
         s.key           = key;
         s.src_lo        = lo;
         s.src_hi        = hi;
+        s.aux_lo        = 0;
+        s.aux_hi        = 0;
         return s.ptr;
     }
 
@@ -2055,6 +2089,10 @@ struct ggml_backend_cuda_context {
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
     std::unique_ptr<ggml_cuda_internal_async> internal_async;
     ggml_cuda_q8_1_cache q8_1_cache;
+    // fused gate/up MMQ -> down projection inline block_q8_1_mmq handoff
+    const ggml_tensor * mmq_glu_skip_for = nullptr;
+    const ggml_tensor * mmq_glu_pending  = nullptr;
+    int                 mmq_glu_ds_layout = -1;
 
     ~ggml_backend_cuda_context();
 
