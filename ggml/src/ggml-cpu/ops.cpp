@@ -2219,6 +2219,27 @@ static void ggml_compute_forward_fill_f16(const ggml_compute_params * params, gg
     }
 }
 
+static void ggml_compute_forward_fill_bf16(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_bf16_t c = GGML_FP32_TO_BF16(ggml_get_op_params_f32(dst, 0));
+
+    GGML_TENSOR_LOCALS(int64_t, ne, dst, ne);
+    GGML_TENSOR_LOCALS(size_t,  nb, dst, nb);
+
+    const auto [ir0, ir1] = get_thread_range(params, dst);
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t i03 = ir/(ne2*ne1);
+        const int64_t i02 = (ir - i03*ne2*ne1)/ne1;
+        const int64_t i01 = (ir - i03*ne2*ne1 - i02*ne1);
+
+        ggml_bf16_t * dst_ptr = (ggml_bf16_t *) ((char *) dst->data + i03*nb3 + i02*nb2 + i01*nb1);
+
+        for (int64_t i0 = 0; i0 < ne0; ++i0) {
+            dst_ptr[i0] = c;
+        }
+    }
+}
+
 void ggml_compute_forward_fill(const ggml_compute_params * params, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
 
@@ -2230,6 +2251,10 @@ void ggml_compute_forward_fill(const ggml_compute_params * params, ggml_tensor *
         case GGML_TYPE_F16:
             {
                 ggml_compute_forward_fill_f16(params, dst);
+            } break;
+        case GGML_TYPE_BF16:
+            {
+                ggml_compute_forward_fill_bf16(params, dst);
             } break;
         default:
             {
@@ -11337,8 +11362,9 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
     const int64_t K = ggml_get_op_params_i32(dst, 0);
     GGML_ASSERT(K >= 1);
-    // per-seq stride in floats (seq s starts at state + s * seq_stride)
-    const int64_t state_seq_stride = src_state->nb[3] / sizeof(float);
+    // per-seq stride in elements (seq s starts at state + s * seq_stride)
+    const size_t  state_el_size    = ggml_type_size(src_state->type);
+    const int64_t state_seq_stride = src_state->nb[3] / state_el_size;
 
     // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
     const ggml_tensor * src_pk    = dst->src[6];
@@ -11365,7 +11391,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     // snapshot slot mapping: slot 0 = most recent state, slot s = s tokens back.
     // When n_tokens < K only slots 0..n_tokens-1 are written; older slots are caller-owned.
 
-    const float * state_in_base = (const float *)src_state->data;
+    const char * state_in_base = (const char *)src_state->data;
 
   //const int64_t rq1 = nev1 / neq1;
   //const int64_t rk1 = nev1 / nek1;
@@ -11392,8 +11418,23 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
 
         // copy input state into the working buffer and operate in-place
         // state layout [S_v, S_v, H, n_seqs]: seq iv3 starts at iv3 * state_seq_stride.
-        const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
-        memcpy(s_out, s_in, S_v * S_v * sizeof(float));
+        const int64_t s_in_elem = iv3 * state_seq_stride + iv1 * S_v * S_v;
+        if (src_state->type == GGML_TYPE_F32) {
+            const float * s_in = (const float *) state_in_base + s_in_elem;
+            memcpy(s_out, s_in, S_v * S_v * sizeof(float));
+        } else if (src_state->type == GGML_TYPE_F16) {
+            const ggml_fp16_t * s_in = (const ggml_fp16_t *) state_in_base + s_in_elem;
+            for (int64_t i = 0; i < S_v * S_v; ++i) {
+                s_out[i] = GGML_FP16_TO_FP32(s_in[i]);
+            }
+        } else if (src_state->type == GGML_TYPE_BF16) {
+            const ggml_bf16_t * s_in = (const ggml_bf16_t *) state_in_base + s_in_elem;
+            for (int64_t i = 0; i < S_v * S_v; ++i) {
+                s_out[i] = GGML_BF16_TO_FP32(s_in[i]);
+            }
+        } else {
+            GGML_ABORT("unsupported gated_delta_net state type");
+        }
 
         if (src_pk) {
             const int64_t n_r = ((const int32_t *) src_n_rep->data)[iv3];
