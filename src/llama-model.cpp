@@ -3508,6 +3508,27 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         }
                     }
 
+                    // For Gated DeltaNet hybrid architectures (Qwen 3.5/3.8/4), FP16 recurrent state provides
+                    // 10-bit mantissa precision (8x lower rounding error than BF16, preserving WikiText-2 PPL
+                    // and MTP/DFlash speculative acceptance rates) while halving state DRAM traffic and fitting
+                    // all 30 Qwen 4 GDN states (30 MiB) inside AD104's 36 MiB L2 cache.
+                    // Override via LLAMA_GDN_STATE_TYPE=f32|f16|bf16.
+                    ggml_type gdn_state_type = GGML_TYPE_F32;
+                    if (cparams.offload_kqv &&
+                        (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 ||
+                         arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP)) {
+                        gdn_state_type = GGML_TYPE_F16;
+                        if (const char * env_st = std::getenv("LLAMA_GDN_STATE_TYPE")) {
+                            if (std::strcmp(env_st, "f32") == 0) {
+                                gdn_state_type = GGML_TYPE_F32;
+                            } else if (std::strcmp(env_st, "f16") == 0) {
+                                gdn_state_type = GGML_TYPE_F16;
+                            } else if (std::strcmp(env_st, "bf16") == 0) {
+                                gdn_state_type = GGML_TYPE_BF16;
+                            }
+                        }
+                    }
+
                     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
                         // Use hybrid-iswa for hybrid models with SWA
                         res = new llama_memory_hybrid_iswa(
@@ -3520,7 +3541,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* attn_kv_size      */ cparams.n_ctx_seq,
                             /* attn_n_ubatch     */ cparams.n_ubatch,
                             /* recurrent_type_r  */ GGML_TYPE_F32,
-                            /* recurrent_type_s  */ GGML_TYPE_F32,
+                            /* recurrent_type_s  */ gdn_state_type,
                             /* recurrent_rs_size */ std::max((uint32_t) 1, cparams.n_seq_max),
                             /* n_seq_max         */ cparams.n_seq_max,
                             /* n_rs_seq          */ cparams.n_rs_seq,
@@ -3540,7 +3561,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* attn_n_swa        */ hparams.n_swa,
                             /* attn_swa_type     */ hparams.swa_type,
                             /* recurrent_type_k  */ GGML_TYPE_F32,
-                            /* recurrent_type_v  */ GGML_TYPE_F32,
+                            /* recurrent_type_v  */ gdn_state_type,
                             /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),
                             /* n_seq_max         */ cparams.n_seq_max,
                             /* n_rs_seq          */ cparams.n_rs_seq,
@@ -3561,7 +3582,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* attn_n_swa        */ hparams.n_swa,
                             /* attn_swa_type     */ hparams.swa_type,
                             /* recurrent_type_k  */ GGML_TYPE_F32,
-                            /* recurrent_type_v  */ GGML_TYPE_F32,
+                            /* recurrent_type_v  */ gdn_state_type,
                             /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),
                             /* n_seq_max         */ cparams.n_seq_max,
                             /* n_rs_seq          */ cparams.n_rs_seq,

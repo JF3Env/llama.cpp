@@ -1,8 +1,10 @@
 #include "gated_delta_net.cuh"
 #include "gated-delta-net-mma.cuh"
 #include "ggml-cuda/common.cuh"
+#include "ggml-cuda/convert.cuh"
 
 #include <cstdint>
+#include <cstring>
 
 constexpr int gdn_cols_per_warp = 4;
 
@@ -28,7 +30,104 @@ struct gdn_replay_args {
     float           qk_scale;
     const float *   dt;
     const float *   a;
+    ggml_type       state_in_type;
+    ggml_type       state_out_type;
 };
+
+static __device__ __forceinline__ float gdn_load_state_scalar(const void * ptr, int64_t idx, ggml_type t) {
+    if (t == GGML_TYPE_BF16) {
+        return ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(ptr)[idx]);
+    }
+    if (t == GGML_TYPE_F16) {
+        return __half2float(reinterpret_cast<const half *>(ptr)[idx]);
+    }
+    return reinterpret_cast<const float *>(ptr)[idx];
+}
+
+static __device__ __forceinline__ void gdn_store_state_scalar(void * ptr, int64_t idx, float val, ggml_type t) {
+    if (t == GGML_TYPE_BF16) {
+        reinterpret_cast<nv_bfloat16 *>(ptr)[idx] = ggml_cuda_cast<nv_bfloat16>(val);
+    } else if (t == GGML_TYPE_F16) {
+        reinterpret_cast<half *>(ptr)[idx] = __float2half_rn(val);
+    } else {
+        reinterpret_cast<float *>(ptr)[idx] = val;
+    }
+}
+
+template <typename state_t>
+static __device__ __forceinline__ float4 gdn_load_state4(const state_t * ptr, int idx4);
+
+template <>
+__device__ __forceinline__ float4 gdn_load_state4<float>(const float * ptr, int idx4) {
+    return reinterpret_cast<const float4 *>(ptr)[idx4];
+}
+
+template <>
+__device__ __forceinline__ float4 gdn_load_state4<half>(const half * ptr, int idx4) {
+    const uint2 u = reinterpret_cast<const uint2 *>(ptr)[idx4];
+    half2 h0, h1;
+    memcpy(&h0, &u.x, sizeof(h0));
+    memcpy(&h1, &u.y, sizeof(h1));
+    const float2 f0 = __half22float2(h0);
+    const float2 f1 = __half22float2(h1);
+    return make_float4(f0.x, f0.y, f1.x, f1.y);
+}
+
+template <>
+__device__ __forceinline__ float4 gdn_load_state4<nv_bfloat16>(const nv_bfloat16 * ptr, int idx4) {
+    const uint2 u = reinterpret_cast<const uint2 *>(ptr)[idx4];
+#if defined(GGML_USE_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    nv_bfloat162 b0, b1;
+    memcpy(&b0, &u.x, sizeof(b0));
+    memcpy(&b1, &u.y, sizeof(b1));
+    const float2 f0 = __bfloat1622float2(b0);
+    const float2 f1 = __bfloat1622float2(b1);
+    return make_float4(f0.x, f0.y, f1.x, f1.y);
+#else
+    nv_bfloat16 b[4];
+    memcpy(b, &u, sizeof(b));
+    return make_float4(ggml_cuda_cast<float>(b[0]), ggml_cuda_cast<float>(b[1]),
+                       ggml_cuda_cast<float>(b[2]), ggml_cuda_cast<float>(b[3]));
+#endif
+}
+
+template <typename state_t>
+static __device__ __forceinline__ void gdn_store_state4(state_t * ptr, int idx4, float4 v);
+
+template <>
+__device__ __forceinline__ void gdn_store_state4<float>(float * ptr, int idx4, float4 v) {
+    reinterpret_cast<float4 *>(ptr)[idx4] = v;
+}
+
+template <>
+__device__ __forceinline__ void gdn_store_state4<half>(half * ptr, int idx4, float4 v) {
+    const half2 h0 = __float22half2_rn(make_float2(v.x, v.y));
+    const half2 h1 = __float22half2_rn(make_float2(v.z, v.w));
+    uint2 u;
+    memcpy(&u.x, &h0, sizeof(h0));
+    memcpy(&u.y, &h1, sizeof(h1));
+    reinterpret_cast<uint2 *>(ptr)[idx4] = u;
+}
+
+template <>
+__device__ __forceinline__ void gdn_store_state4<nv_bfloat16>(nv_bfloat16 * ptr, int idx4, float4 v) {
+#if defined(GGML_USE_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const nv_bfloat162 b0 = __float22bfloat162_rn(make_float2(v.x, v.y));
+    const nv_bfloat162 b1 = __float22bfloat162_rn(make_float2(v.z, v.w));
+    uint2 u;
+    memcpy(&u.x, &b0, sizeof(b0));
+    memcpy(&u.y, &b1, sizeof(b1));
+    reinterpret_cast<uint2 *>(ptr)[idx4] = u;
+#else
+    nv_bfloat16 b[4] = {
+        ggml_cuda_cast<nv_bfloat16>(v.x), ggml_cuda_cast<nv_bfloat16>(v.y),
+        ggml_cuda_cast<nv_bfloat16>(v.z), ggml_cuda_cast<nv_bfloat16>(v.w)
+    };
+    uint2 u;
+    memcpy(&u, b, sizeof(u));
+    reinterpret_cast<uint2 *>(ptr)[idx4] = u;
+#endif
+}
 
 // the scale of rms_norm_f32<float, 32, 1, true> for a row of 128 values, with the same order of the sums
 static __device__ __forceinline__ float gdn_rms_norm_scale(const float * row, const int lane, const float eps) {
@@ -47,9 +146,9 @@ gated_delta_net_cuda(const float * q,
                                      const float * v,
                                      const float * g,
                                      const float * beta,
-                                     const float * curr_state,
+                                     const void *  curr_state,
                                      float *       dst,
-                                     float *       state,
+                                     void *        state,
                                      int64_t       H,
                                      int64_t       n_tokens,
                                      int64_t       n_seqs,
@@ -92,10 +191,8 @@ gated_delta_net_cuda(const float * q,
 
     // input state holds s0 only: [S_v, S_v, H, n_seqs] — seq stride is D = H * S_v * S_v.
     // output state layout (per-slot D * n_seqs) — same per-(seq,head) offset as before.
-    const int64_t state_in_offset      = sequence * H * S_v * S_v + h_idx * S_v * S_v;
+    const int64_t state_in_offset      = sequence * H * S_v * S_v + h_idx * S_v * S_v + col * S_v;
     const int64_t state_out_offset     = (sequence * H + h_idx) * S_v * S_v;
-    state += state_out_offset;
-    curr_state += state_in_offset + col * S_v;
     attn_data += (sequence * n_tokens * H + h_idx) * S_v;
 
     float         s_shard[rows_per_lane];
@@ -105,7 +202,7 @@ gated_delta_net_cuda(const float * q,
 #pragma unroll
     for (int r = 0; r < rows_per_lane; r++) {
         const int i = r * lanes_per_col + lane_in_col;
-        s_shard[r]  = curr_state[i];
+        s_shard[r]  = gdn_load_state_scalar(curr_state, state_in_offset + i, rep.state_in_type);
     }
 
     if constexpr (replay) {
@@ -150,7 +247,7 @@ gated_delta_net_cuda(const float * q,
         if (rep.keep) {
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
-                state[col * S_v + r * lanes_per_col + lane_in_col] = s_shard[r];
+                gdn_store_state_scalar(state, state_out_offset + col * S_v + r * lanes_per_col + lane_in_col, s_shard[r], rep.state_out_type);
             }
         }
     }
@@ -291,11 +388,11 @@ gated_delta_net_cuda(const float * q,
             // When n_tokens < K only slots 0..n_tokens-1 are written; older slots are caller-owned.
             const int target_slot = (int) n_tokens - 1 - t;
             if (target_slot >= 0 && target_slot < K) {
-                float * curr_state = state + target_slot * state_slot_stride;
+                const int64_t slot_off = state_out_offset + target_slot * state_slot_stride + col * S_v;
 #pragma unroll
                 for (int r = 0; r < rows_per_lane; r++) {
                     const int i = r * lanes_per_col + lane_in_col;
-                    curr_state[col * S_v + i] = s_shard[r];
+                    gdn_store_state_scalar(state, slot_off + i, s_shard[r], rep.state_out_type);
                 }
             }
         }
@@ -307,8 +404,8 @@ gated_delta_net_cuda(const float * q,
         }
 #pragma unroll
         for (int r = 0; r < rows_per_lane; r++) {
-            const int i          = r * lanes_per_col + lane_in_col;
-            state[col * S_v + i] = s_shard[r];
+            const int i = r * lanes_per_col + lane_in_col;
+            gdn_store_state_scalar(state, state_out_offset + col * S_v + i, s_shard[r], rep.state_out_type);
         }
     }
 }
@@ -334,17 +431,17 @@ struct gdn_vec4_chunk_smem {
 };
 struct gdn_vec4_empty_smem {};
 
-template <bool keep_rs_t, bool replay = false, int cols_per_warp = 2, bool prologue = false, bool single_token = false, int max_warps = 4>
+template <typename state_t, bool keep_rs_t, bool replay = false, int cols_per_warp = 2, bool prologue = false, bool single_token = false, int max_warps = 4>
 __global__ void __launch_bounds__(32 * max_warps, max_warps == 8 ? 3 : (cols_per_warp == 2 ? 8 : 6))
 gated_delta_net_cuda_vec4(
-        const float * __restrict__ q,
-        const float * __restrict__ k,
-        const float * __restrict__ v,
-        const float * __restrict__ g,
-        const float * __restrict__ beta,
-        const float * __restrict__ curr_state,
-        float *       __restrict__ dst,
-        float *       __restrict__ state,
+        const float *   __restrict__ q,
+        const float *   __restrict__ k,
+        const float *   __restrict__ v,
+        const float *   __restrict__ g,
+        const float *   __restrict__ beta,
+        const state_t * __restrict__ curr_state,
+        float *         __restrict__ dst,
+        state_t *       __restrict__ state,
         int64_t       H,
         int64_t       n_tokens,
         int64_t       n_seqs,
@@ -387,15 +484,15 @@ gated_delta_net_cuda_vec4(
 
     const int64_t state_in_offset  = (sequence * H + h_idx) * S_v * S_v;
     const int64_t state_out_offset = (sequence * H + h_idx) * S_v * S_v;
-    const float4 * curr_state4 = (const float4 *) (curr_state + state_in_offset + col * S_v);
-    float4 *       state4      = (float4 *)       (state      + state_out_offset + col * S_v);
+    const state_t * curr_state_col = curr_state + state_in_offset  + col * S_v;
+    state_t *       state_col      = state      + state_out_offset + col * S_v;
 
     float4 s_shard[vec_per_lane];
 
     ggml_cuda_pdl_sync();
 #pragma unroll
     for (int r = 0; r < vec_per_lane; r++) {
-        s_shard[r] = curr_state4[r * lanes_per_col + lane_in_col];
+        s_shard[r] = gdn_load_state4(curr_state_col, r * lanes_per_col + lane_in_col);
     }
 
     constexpr bool use_smem_prologue = !single_token && prologue;
@@ -493,7 +590,7 @@ gated_delta_net_cuda_vec4(
         if (rep.keep) {
 #pragma unroll
             for (int r = 0; r < vec_per_lane; r++) {
-                state4[r * lanes_per_col + lane_in_col] = s_shard[r];
+                gdn_store_state4(state_col, r * lanes_per_col + lane_in_col, s_shard[r]);
             }
         }
     }
@@ -755,10 +852,10 @@ gated_delta_net_cuda_vec4(
         if constexpr (keep_rs_t) {
             const int target_slot = (int) n_tokens - 1 - t;
             if (target_slot >= 0 && target_slot < K) {
-                float4 * snap4 = (float4 *) (state + state_out_offset + target_slot * state_slot_stride + col * S_v);
+                state_t * snap_col = state + state_out_offset + target_slot * state_slot_stride + col * S_v;
 #pragma unroll
                 for (int r = 0; r < vec_per_lane; r++) {
-                    snap4[r * lanes_per_col + lane_in_col] = s_shard[r];
+                    gdn_store_state4(snap_col, r * lanes_per_col + lane_in_col, s_shard[r]);
                 }
             }
         }
@@ -771,7 +868,7 @@ gated_delta_net_cuda_vec4(
         }
 #pragma unroll
         for (int r = 0; r < vec_per_lane; r++) {
-            state4[r * lanes_per_col + lane_in_col] = s_shard[r];
+            gdn_store_state4(state_col, r * lanes_per_col + lane_in_col, s_shard[r]);
         }
     }
 #else
@@ -781,11 +878,79 @@ gated_delta_net_cuda_vec4(
 #endif
 }
 
+template <typename state_t, bool keep_rs_t, bool replay>
+static bool try_launch_gated_delta_net_vec4(
+        const float * q_d, const float * k_d, const float * v_d,
+        const float * g_d, const float * b_d, const state_t * s_d,
+        float * dst_d, state_t * state_d,
+        int64_t S_v,   int64_t H, int64_t n_tokens, int64_t n_seqs,
+        int64_t sq1,   int64_t sq2, int64_t sq3,
+        int64_t sv1,   int64_t sv2, int64_t sv3,
+        int64_t sb1,   int64_t sb2, int64_t sb3,
+        const uint3 neqk1_magic, const uint3 rq3_magic,
+        float scale, int64_t state_slot_stride, int K, const gdn_replay_args & rep,
+        int warp_size, int nsm, cudaStream_t stream, bool prologue) {
+    constexpr uintptr_t state_align_mask = sizeof(state_t) * 4 - 1;
+    const bool vec4_ok = (S_v == 128) && (warp_size == 32) &&
+        (((uintptr_t) q_d     & 15) == 0) && (((uintptr_t) k_d     & 15) == 0) &&
+        (((uintptr_t) s_d     & state_align_mask) == 0) && (((uintptr_t) state_d & state_align_mask) == 0) &&
+        ((sq1 & 3) == 0) && ((sq2 & 3) == 0) && ((sq3 & 3) == 0) && ((state_slot_stride & 3) == 0) &&
+        (!replay || ((((uintptr_t) rep.pk & 15) == 0) && ((rep.sk1 & 3) == 0) && ((rep.sk2 & 3) == 0) && ((rep.sk3 & 3) == 0) &&
+            (!rep.st[0] || ((((uintptr_t) rep.st[0] & 15) == 0) && ((rep.st2[0] & 3) == 0) && ((rep.st3[0] & 3) == 0)))));
+    if (!vec4_ok) {
+        return false;
+    }
+    if constexpr (!replay && !keep_rs_t) {
+        if (n_tokens == 1) {
+            constexpr int cpw = 2;
+            int num_warps = 4;
+            while (num_warps > 1 && H * n_seqs * (S_v / (cpw * num_warps)) < nsm) { num_warps /= 2; }
+            const dim3 grid_dims(H, n_seqs, S_v / (cpw * num_warps));
+            const dim3 block_dims(32, num_warps, 1);
+            const ggml_cuda_kernel_launch_params lp(grid_dims, block_dims, 0, stream);
+            if (prologue) {
+                ggml_cuda_kernel_launch(gated_delta_net_cuda_vec4<state_t, false, false, 2, true, true>, lp,
+                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs,
+                    sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+            } else {
+                ggml_cuda_kernel_launch(gated_delta_net_cuda_vec4<state_t, false, false, 2, false, true>, lp,
+                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs,
+                    sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+            }
+            return true;
+        }
+    }
+    constexpr int cpw = 4;
+    if constexpr (!keep_rs_t) {
+        if (prologue) {
+            int num_warps = 8;
+            while (num_warps > 1 && H * n_seqs * (S_v / (cpw * num_warps)) < nsm) { num_warps /= 2; }
+            const dim3 grid_dims(H, n_seqs, S_v / (cpw * num_warps));
+            const dim3 block_dims(32, num_warps, 1);
+            const ggml_cuda_kernel_launch_params lp(grid_dims, block_dims, 0, stream);
+            ggml_cuda_kernel_launch(gated_delta_net_cuda_vec4<state_t, false, replay, 4, true, false, 8>, lp,
+                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs,
+                sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+            return true;
+        }
+    }
+    int num_warps = 4;
+    while (num_warps > 1 && H * n_seqs * (S_v / (cpw * num_warps)) < nsm) { num_warps /= 2; }
+    const dim3 grid_dims(H, n_seqs, S_v / (cpw * num_warps));
+    const dim3 block_dims(32, num_warps, 1);
+    const ggml_cuda_kernel_launch_params lp(grid_dims, block_dims, 0, stream);
+    GGML_ASSERT(!prologue);
+    ggml_cuda_kernel_launch(gated_delta_net_cuda_vec4<state_t, keep_rs_t, replay, 4, false, false, 4>, lp,
+        q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs,
+        sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+    return true;
+}
+
 template <bool KDA, bool keep_rs_t, bool replay = false>
 static void launch_gated_delta_net(
         const float * q_d, const float * k_d, const float * v_d,
-        const float * g_d, const float * b_d, const float * s_d,
-        float * dst_d, float * state_d,
+        const float * g_d, const float * b_d, const void * s_d,
+        float * dst_d, void * state_d,
         int64_t S_v,   int64_t H, int64_t n_tokens, int64_t n_seqs,
         int64_t sq1,   int64_t sq2, int64_t sq3,
         int64_t sv1,   int64_t sv2, int64_t sv3,
@@ -802,61 +967,30 @@ static void launch_gated_delta_net(
     const uint3 rq3_magic   = init_fastdiv_values(rq3);
 
     if constexpr (!KDA) {
-        const bool vec4_ok = (S_v == 128) && (warp_size == 32) &&
-            (((uintptr_t) q_d     & 15) == 0) && (((uintptr_t) k_d     & 15) == 0) &&
-            (((uintptr_t) s_d     & 15) == 0) && (((uintptr_t) state_d & 15) == 0) &&
-            ((sq1 & 3) == 0) && ((sq2 & 3) == 0) && ((sq3 & 3) == 0) && ((state_slot_stride & 3) == 0) &&
-            (!replay || ((((uintptr_t) rep.pk & 15) == 0) && ((rep.sk1 & 3) == 0) && ((rep.sk2 & 3) == 0) && ((rep.sk3 & 3) == 0) &&
-                (!rep.st[0] || ((((uintptr_t) rep.st[0] & 15) == 0) && ((rep.st2[0] & 3) == 0) && ((rep.st3[0] & 3) == 0)))));
-        if (vec4_ok) {
-            if constexpr (!replay && !keep_rs_t) {
-                if (n_tokens == 1) {
-                    // Single-token decode is DRAM latency/occupancy-bound: 2 cols/warp doubles grid CTAs & warp occupancy.
-                    constexpr int cpw = 2;
-                    int num_warps = 4;
-                    while (num_warps > 1 && H * n_seqs * (S_v / (cpw * num_warps)) < nsm) { num_warps /= 2; }
-                    const dim3 grid_dims(H, n_seqs, S_v / (cpw * num_warps));
-                    const dim3 block_dims(32, num_warps, 1);
-                    const ggml_cuda_kernel_launch_params lp(grid_dims, block_dims, 0, stream);
-                    if (prologue) {
-                        ggml_cuda_kernel_launch(gated_delta_net_cuda_vec4<false, false, 2, true, true>, lp,
-                            q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs,
-                            sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
-                    } else {
-                        ggml_cuda_kernel_launch(gated_delta_net_cuda_vec4<false, false, 2, false, true>, lp,
-                            q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs,
-                            sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
-                    }
-                    return;
-                }
+        if (rep.state_in_type == rep.state_out_type) {
+            if (rep.state_in_type == GGML_TYPE_F32 &&
+                try_launch_gated_delta_net_vec4<float, keep_rs_t, replay>(
+                    q_d, k_d, v_d, g_d, b_d, (const float *) s_d, dst_d, (float *) state_d,
+                    S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
+                    neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, warp_size, nsm, stream, prologue)) {
+                return;
             }
-            // Multi-token / replay decode is compute/shuffle-bound: 4 cols/warp halves redundant q/k loads & MUFU ops.
-            constexpr int cpw = 4;
             if constexpr (!keep_rs_t) {
-                if (prologue) {
-                    // Cooperative SMEM prologue: 8 warps/CTA (32 cols/CTA) gives 1 warp/token for T_CHUNK=8,
-                    // full-warp 128B coalesced v loads, and 2x fewer redundant k/q loads per head.
-                    int num_warps = 8;
-                    while (num_warps > 1 && H * n_seqs * (S_v / (cpw * num_warps)) < nsm) { num_warps /= 2; }
-                    const dim3 grid_dims(H, n_seqs, S_v / (cpw * num_warps));
-                    const dim3 block_dims(32, num_warps, 1);
-                    const ggml_cuda_kernel_launch_params lp(grid_dims, block_dims, 0, stream);
-                    ggml_cuda_kernel_launch(gated_delta_net_cuda_vec4<false, replay, 4, true, false, 8>, lp,
-                        q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs,
-                        sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+                if (rep.state_in_type == GGML_TYPE_BF16 &&
+                    try_launch_gated_delta_net_vec4<nv_bfloat16, false, replay>(
+                        q_d, k_d, v_d, g_d, b_d, (const nv_bfloat16 *) s_d, dst_d, (nv_bfloat16 *) state_d,
+                        S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
+                        neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, warp_size, nsm, stream, prologue)) {
+                    return;
+                }
+                if (rep.state_in_type == GGML_TYPE_F16 &&
+                    try_launch_gated_delta_net_vec4<half, false, replay>(
+                        q_d, k_d, v_d, g_d, b_d, (const half *) s_d, dst_d, (half *) state_d,
+                        S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
+                        neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, warp_size, nsm, stream, prologue)) {
                     return;
                 }
             }
-            int num_warps = 4;
-            while (num_warps > 1 && H * n_seqs * (S_v / (cpw * num_warps)) < nsm) { num_warps /= 2; }
-            const dim3 grid_dims(H, n_seqs, S_v / (cpw * num_warps));
-            const dim3 block_dims(32, num_warps, 1);
-            const ggml_cuda_kernel_launch_params lp(grid_dims, block_dims, 0, stream);
-            GGML_ASSERT(!prologue);
-            ggml_cuda_kernel_launch(gated_delta_net_cuda_vec4<keep_rs_t, replay, 4, false, false, 4>, lp,
-                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs,
-                sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
-            return;
         }
     }
 
@@ -929,7 +1063,7 @@ static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tens
         (const float *) v->data,
         (const float *) g->data,
         (const float *) beta->data,
-        (const float *) state->data,
+        (const void *) state->data,
         (float *) dst->data,
         nullptr,
         H,
@@ -948,6 +1082,8 @@ static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tens
         (int64_t) (beta->nb[3] / sizeof(float)),
         1.0f / sqrtf((float) S_v),
         g->ne[0] == 1 && ggml_get_op_params_i32(dst, 0) < v->ne[2] && S_v == 128 && q->ne[0] == 128,
+        state->type,
+        GGML_TYPE_F32,
     };
 }
 
@@ -961,7 +1097,8 @@ bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor 
         return cache.in_dst[0] != nullptr;
     }
     ggml_cuda_gdn_mma_args args = ggml_cuda_gdn_mma_args_from_tensor(dst);
-    args.state_out = cache.data;
+    args.state_out      = cache.data;
+    args.state_out_type = cache.state_type;
     return !ggml_cuda_gdn_mma_supported(device, args);
 }
 
@@ -1004,7 +1141,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
     const float * g_d = pro ? pro->alpha : (const float *) src_g->data;
     const float * b_d = pro ? pro->beta  : (const float *) src_beta->data;
 
-    const float * s_d   = (const float *) src_state->data;
+    const void *  s_d   = src_state->data;
     float *       dst_d = (float *) dst->data;
 
     GGML_ASSERT(ggml_is_contiguous_rows(src_q));
@@ -1036,16 +1173,20 @@ static void ggml_cuda_op_gated_delta_net_impl(
     const bool keep_rs = K > 1;
 
     // recurrent state -> gdn_out tail (after attention scores), or the cache when fusing
-    float * state_d           = dst_d + S_v * H * n_tokens * n_seqs;
-    int64_t state_slot_stride = S_v * S_v * H * n_seqs;
+    void *    state_d           = dst_d + S_v * H * n_tokens * n_seqs;
+    int64_t   state_slot_stride = S_v * S_v * H * n_seqs;
+    ggml_type state_out_type    = GGML_TYPE_F32;
     if (cache != nullptr) {
         state_d           = cache->data;
         state_slot_stride = cache->slot_stride;
+        state_out_type    = cache->state_type;
     }
 
     const ggml_tensor * src_pend  = dst->src[6];
 
     gdn_replay_args rep = {};
+    rep.state_in_type   = src_state->type;
+    rep.state_out_type  = state_out_type;
     if (src_pend) {
         const ggml_tensor * src_pv  = dst->src[7];
         const ggml_tensor * src_pgb = dst->src[8];
@@ -1101,7 +1242,8 @@ static void ggml_cuda_op_gated_delta_net_impl(
 
     if (!src_pend) {
         ggml_cuda_gdn_mma_args args = ggml_cuda_gdn_mma_args_from_tensor(dst);
-        args.state_out = state_d;
+        args.state_out      = state_d;
+        args.state_out_type = state_out_type;
         if (ggml_cuda_gdn_mma_launch(ctx.device, args, stream)) {
             return;
         }
@@ -1109,8 +1251,10 @@ static void ggml_cuda_op_gated_delta_net_impl(
         // the chunked kernels (not KDA) do not replay: replay the pending tokens into the state output, then
         // run the new tokens from there in place (each thread reads and writes the same state elements)
         ggml_cuda_gdn_mma_args args = ggml_cuda_gdn_mma_args_from_tensor(dst);
-        args.state     = state_d;
-        args.state_out = state_d;
+        args.state          = state_d;
+        args.state_in_type  = state_out_type;
+        args.state_out      = state_d;
+        args.state_out_type = state_out_type;
         if (ggml_cuda_gdn_mma_supported(ctx.device, args)) {
             gdn_replay_args rep_only = rep;
             rep_only.keep = true;

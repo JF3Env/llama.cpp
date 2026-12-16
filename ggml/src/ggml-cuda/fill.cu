@@ -58,6 +58,12 @@ void ggml_cuda_op_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             ggml_cuda_kernel_launch(fill_kernel<half>, lp, (half *) dst_d, k, ggml_cuda_cast<half>(value));
             break;
         }
+        case GGML_TYPE_BF16: {
+            const int64_t num_blocks = (k + CUDA_FILL_BLOCK_SIZE - 1) / CUDA_FILL_BLOCK_SIZE;
+            const ggml_cuda_kernel_launch_params lp((dim3) num_blocks, CUDA_FILL_BLOCK_SIZE, 0, stream);
+            ggml_cuda_kernel_launch(fill_kernel<nv_bfloat16>, lp, (nv_bfloat16 *) dst_d, k, ggml_cuda_cast<nv_bfloat16>(value));
+            break;
+        }
         default:
             GGML_ABORT("unsupported type");
     }
