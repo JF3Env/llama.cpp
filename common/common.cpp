@@ -1720,6 +1720,71 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     if (params.tensor_buft_overrides.empty()) {
         mparams.tensor_buft_overrides = NULL;
     } else {
+#if defined(__linux__)
+        // On Linux, cudaHostRegister fails on read-only mmap'd weights, preventing in-graph GPU MoE caching.
+        // Promote --cpu-moe to the GPU's pinned host buffer (e.g. CUDA_Host) when MoE cache is enabled and RAM allows,
+        // keeping non-expert CPU tensors (such as PLE tables) zero-copy mmap'd.
+        if (params.moe_cache_size > 0 && params.moe_cache_cpu_share == 0.0f &&
+                params.load_mode == LLAMA_LOAD_MODE_AUTO && !params.no_host) {
+            ggml_backend_buffer_type_t host_buft = nullptr;
+            if (!params.devices.empty()) {
+                for (auto * dev : params.devices) {
+                    if (dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                        host_buft = ggml_backend_dev_host_buffer_type(dev);
+                        if (host_buft != nullptr) {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                    auto * dev = ggml_backend_dev_get(i);
+                    if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                        host_buft = ggml_backend_dev_host_buffer_type(dev);
+                        if (host_buft != nullptr) {
+                            break;
+                        }
+                    }
+                }
+            }
+            if (host_buft != nullptr) {
+                size_t mem_total = 0;
+                size_t mem_avail = 0;
+                {
+                    std::ifstream f("/proc/meminfo");
+                    std::string key, unit;
+                    size_t kib = 0;
+                    while (f >> key >> kib) {
+                        std::getline(f, unit);
+                        if (key == "MemTotal:") {
+                            mem_total = kib * 1024;
+                        } else if (key == "MemAvailable:") {
+                            mem_avail = kib * 1024;
+                        }
+                    }
+                }
+                const size_t margin = 4ull * 1024 * 1024 * 1024;
+                const size_t budget = (mem_total / 2 > margin && mem_avail > margin)
+                    ? std::min(mem_total / 2, mem_avail - margin) : 0;
+                std::error_code ec;
+                const uintmax_t fsize = params.model.path.empty() ? 0 : std::filesystem::file_size(params.model.path, ec);
+                if (budget > 0 && !ec && fsize > 0 && fsize <= budget) {
+                    bool promoted = false;
+                    for (auto & ov : params.tensor_buft_overrides) {
+                        if (ov.pattern != nullptr && ov.buft == ggml_backend_cpu_buffer_type() &&
+                                std::strcmp(ov.pattern, LLM_FFN_EXPS_REGEX) == 0) {
+                            ov.buft = host_buft;
+                            promoted = true;
+                        }
+                    }
+                    if (promoted) {
+                        LOG_INF("%s: Linux MoE cache: using %s for MoE experts while keeping other CPU tensors mmap'd\n",
+                            __func__, ggml_backend_buft_name(host_buft));
+                    }
+                }
+            }
+        }
+#endif
         GGML_ASSERT(params.tensor_buft_overrides.back().pattern == nullptr && "Tensor buffer overrides not terminated with empty pattern");
         mparams.tensor_buft_overrides = params.tensor_buft_overrides.data();
     }
