@@ -3295,6 +3295,16 @@ static int ggml_cuda_graph_chunk_size() {
     return chunk_size;
 }
 
+// smaller initial chunk reduces host cudaGraphLaunch latency before the GPU begins executing
+// layer 0, overlapping subsequent chunk launches with GPU work (0 = uniform chunk_size)
+static int ggml_cuda_graph_first_chunk_size() {
+    static const int first_chunk = [] {
+        const char * env = getenv("GGML_CUDA_GRAPH_FIRST_CHUNK_SIZE");
+        return env != nullptr ? atoi(env) : 64;
+    }();
+    return first_chunk;
+}
+
 // end the capture of chunk `idx`, update or create its executable and launch it
 static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
     cudaGraph_t cuda_graph = nullptr;
@@ -3386,10 +3396,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     bool                         should_launch_concurrent_events = false;
 
 #ifdef USE_CUDA_GRAPH
-    ggml_cuda_graph * graph      = use_cuda_graph ? cuda_ctx->cuda_graph(graph_key) : nullptr;
-    const int         chunk_size = ggml_cuda_graph_chunk_size();
-    int               chunk_end  = chunk_size;
-    size_t            n_chunks   = 0;
+    ggml_cuda_graph * graph       = use_cuda_graph ? cuda_ctx->cuda_graph(graph_key) : nullptr;
+    const int         chunk_size  = ggml_cuda_graph_chunk_size();
+    const int         first_chunk = ggml_cuda_graph_first_chunk_size();
+    int               chunk_end   = (chunk_size > 0 && first_chunk > 0 && first_chunk < chunk_size) ? first_chunk : chunk_size;
+    size_t            n_chunks    = 0;
 #endif // USE_CUDA_GRAPH
 
     const auto try_launch_concurrent_event = [&](const ggml_tensor * node) {
@@ -3512,7 +3523,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     cuda_ctx->q8_1_cache.invalidate_all();
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
-                    chunk_end = i + chunk_size;
+                    const int next_chunk = (n_chunks == 1 && first_chunk > 0 && first_chunk < chunk_size)
+                        ? std::min(chunk_size, std::max(first_chunk * 4, 256))
+                        : chunk_size;
+                    chunk_end = i + next_chunk;
                 }
 #endif // USE_CUDA_GRAPH
                 if (is_concurrent_event_active) {
