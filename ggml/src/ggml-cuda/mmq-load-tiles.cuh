@@ -1989,11 +1989,46 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
     constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
     int   * x_qs = (int   *)  x_tile;
     float * x_df = (float *) (x_qs + MMQ_TILE_NE_K*2);
+
+    // 16 threads per row (each loads uint2 = 2x int32 of qs -> 2x int2 STS.64); lanes 0..3 also emit float2 x_df.
+    constexpr int threads_per_row = MMQ_ITER_K / (8 * QR4_XS);
+    constexpr int nrows = warp_size / threads_per_row;
+    const int kqsx = threadIdx.x % threads_per_row;
+    const int k0   = 8 * (kqsx >> 1) + 2 * (kqsx & 1);
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
+        int i = i0 + threadIdx.y*nrows + threadIdx.x/threads_per_row;
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_iq4_xs * bxi = ggml_cuda_mmq_x_row<block_iq4_xs, has_fusion>(x, x_gate, kbx0, i, stride);
+        const uint2 q = ((const uint2 *) bxi->qs)[kqsx];
+        const int2 v0 = get_int_from_table_16((int) q.x, kvalues_iq4nl);
+        const int2 v1 = get_int_from_table_16((int) q.y, kvalues_iq4nl);
+
+        *(int2 *) (x_qs + i*sram_stride + k0 + 0) = make_int2(v0.x, v1.x);
+        *(int2 *) (x_qs + i*sram_stride + k0 + 4) = make_int2(v0.y, v1.y);
+
+        if (kqsx < 4) {
+            const uint2    hdr      = *(const uint2 *) bxi;
+            const half2    d_h2     = *reinterpret_cast<const half2 *>(&hdr.x);
+            const float    d        = __low2float(d_h2);
+            const uint32_t scales_h = hdr.x >> 16;
+            const uint32_t scales_l = hdr.y;
+            const int s0  = 2 * kqsx;
+            const int s1  = 2 * kqsx + 1;
+            const int ls0 = ((scales_l >> (4 * s0)) & 0x0F) | (((scales_h >> (2 * s0)) & 0x03) << 4);
+            const int ls1 = ((scales_l >> (4 * s1)) & 0x0F) | (((scales_h >> (2 * s1)) & 0x03) << 4);
+            ((float2 *) &x_df[i*sram_stride])[kqsx] = make_float2(d * (ls0 - 32), d * (ls1 - 32));
+        }
+    }
 #else
     constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_IQ4_XS, I);
     int   * x_qs = (int   *)  x_tile;
     float * x_df = (float *) (x_qs + txs.qs);
-#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
 
     constexpr int threads_per_row = MMQ_ITER_K / (4 * QR4_XS);
     constexpr int nrows = warp_size / threads_per_row;
@@ -2013,13 +2048,8 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
         const int2 v = get_int_from_table_16(aux_q4, kvalues_iq4nl);
         const int k0 = 8 * (kqsx / 4) + kqsx % 4;
 
-#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-        x_qs[i*sram_stride + k0 + 0] = v.x;
-        x_qs[i*sram_stride + k0 + 4] = v.y;
-#else
         x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0 + 0] = v.x;
         x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0 + 4] = v.y;
-#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     }
 
     constexpr int rows_per_warp = warp_size / 8;
@@ -2038,12 +2068,9 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
         const int ls = ((bxi->scales_l[(threadIdx.x % 8)/2] >> (4*(threadIdx.x % 2))) & 0x0F)
             | (((bxi->scales_h >> (2*(threadIdx.x % 8))) & 0x03) << 4);
 
-#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-        x_df[i*sram_stride             + threadIdx.x % 8] = d * (ls - 32);
-#else
         x_df[i*(MMQ_TILE_NE_K/4) + i/4 + threadIdx.x % 8] = d * (ls - 32);
-#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     }
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
 }
 
 template <ggml_type type, int J, bool fallback, bool has_fusion> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_iq4_nl(

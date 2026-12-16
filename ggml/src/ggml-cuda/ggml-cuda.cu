@@ -3406,6 +3406,34 @@ static void ggml_cuda_q8_1_cache_on_node_written(ggml_cuda_q8_1_cache & cache, c
         case GGML_OP_FLASH_ATTN_EXT:
             ggml_cuda_q8_1_cache_invalidate_tensor(cache, node);
             return;
+        case GGML_OP_CUSTOM:
+            if (const char * id = ggml_internal_op_id(node)) {
+                if (strcmp(id, "ggml_internal_saxpy") == 0 || strcmp(id, "ggml_internal_top_k_rows") == 0) {
+                    ggml_cuda_q8_1_cache_invalidate_tensor(cache, node);
+                    return;
+                }
+                if (strcmp(id, "ggml_internal_cache_assign") == 0) {
+                    ggml_cuda_q8_1_cache_invalidate_tensor(cache, node);
+                    for (int s = 1; s <= 5; ++s) {
+                        ggml_cuda_q8_1_cache_invalidate_tensor(cache, node->src[s]);
+                    }
+                    return;
+                }
+                if (strcmp(id, "ggml_internal_cache_fill") == 0) {
+                    ggml_cuda_q8_1_cache_invalidate_tensor(cache, node);
+                    ggml_cuda_q8_1_cache_invalidate_tensor(cache, node->src[1]);
+                    return;
+                }
+                if (strcmp(id, "ggml_internal_cache_book") == 0) {
+                    ggml_cuda_q8_1_cache_invalidate_tensor(cache, node);
+                    for (int s = 2; s <= 4; ++s) {
+                        ggml_cuda_q8_1_cache_invalidate_tensor(cache, node->src[s]);
+                    }
+                    return;
+                }
+            }
+            cache.on_node_written(node);
+            return;
         default:
             cache.on_node_written(node);
             return;
@@ -3609,7 +3637,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
-                const bool q8_stream_safe = (cuda_ctx->curr_stream_no == 0) && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx);
+                // internal_async side streams (cache_fill / cache_book) only touch MoE weight banks and cache state, never F32 activations or q8_1_cache
+                const bool q8_stream_safe = (cuda_ctx->curr_stream_no == 0) && !is_concurrent_event_active;
                 if (!q8_stream_safe) {
                     cuda_ctx->q8_1_cache.invalidate_all();
                 }
