@@ -1447,23 +1447,31 @@ static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
     const block_iq4_xs * bq4 = (const block_iq4_xs *) vbq + kbx;
+    const uint2 * qs2 = (const uint2 *) (bq4->qs + 4 * iqs);
+    const uint2 q01   = qs2[0];
+    const uint2 q23   = qs2[1];
+    const int aux_q4[4] = { (int) q01.x, (int) q01.y, (int) q23.x, (int) q23.y };
+    const block_q8_1 & bq8 = bq8_1[iqs/4];
 
     int sumi = 0;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const int aux_q4 = get_int_b4(bq4->qs, iqs + j);
-        const int2 v = get_int_from_table_16(aux_q4, kvalues_iq4nl);
+        const int2 v = get_int_from_table_16(aux_q4[j], kvalues_iq4nl);
 
-        const int u0 = get_int_b4(bq8_1[iqs/4].qs, j + 0);
-        const int u1 = get_int_b4(bq8_1[iqs/4].qs, j + 4);
+        const int u0 = get_int_b4(bq8.qs, j + 0);
+        const int u1 = get_int_b4(bq8.qs, j + 4);
 
         sumi = ggml_cuda_dp4a(v.x, u0, sumi);
         sumi = ggml_cuda_dp4a(v.y, u1, sumi);
     }
 
-    const int ls = ((bq4->scales_l[iqs/8] >> (iqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (iqs/2)) & 0x03) << 4);
+    const uint2    hdr      = *(const uint2 *) bq4;
+    const uint32_t scales_h = hdr.x >> 16;
+    const uint32_t scales_l = hdr.y;
+    const int ls = ((scales_l >> (4 * (iqs >> 2))) & 0x0F) | (((scales_h >> (iqs >> 1)) & 0x03) << 4);
     sumi *= ls - 32;
 
-    const float d = __half2float(bq4->d) * __low2float(bq8_1[iqs/4].ds);
+    const half2 d_h2 = *reinterpret_cast<const half2 *>(&hdr.x);
+    const float d = __low2float(d_h2) * __low2float(bq8.ds);
     return d * sumi;
 }

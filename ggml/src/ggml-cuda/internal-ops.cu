@@ -172,14 +172,18 @@ static __device__ int cache_class_of(const cache_state & st, const int32_t key) 
 
 // an empty slot, else the least recently used slot of each list not selected by this layer with the max age/2^class
 // called by a warp, lane c searches list c
-static __device__ int32_t cache_victim(const cache_state & st, const int il, const int32_t * s_slot, const int lane) {
+static __device__ int32_t cache_victim(const cache_state & st, const uint3 n_expert_fd, const int il, const int32_t * s_slot, const int lane) {
     int32_t s     = -1;
     int64_t score = -1; // no candidate
     bool    empty = false;
     if (lane < st.n_class) {
         for (s = st.head[lane]; s >= 0; s = st.next[s]) {
             const int32_t key = st.key_of[s];
-            if (key < 0 || key / st.n_expert != il || s_slot[key % st.n_expert] == -2) {
+            if (key < 0) {
+                break;
+            }
+            const uint2 dm = fast_div_modulo((uint32_t) key, n_expert_fd);
+            if ((int) dm.x != il || s_slot[dm.y] == -2) {
                 break;
             }
         }
@@ -188,7 +192,8 @@ static __device__ int32_t cache_victim(const cache_state & st, const int il, con
             empty = key < 0;
             if (!empty) {
                 // age/2^class, times 2^(n_class - 1)
-                score = (st.clock[key / st.n_expert] - st.last_use[key]) << (st.n_class - 1 - lane);
+                const uint32_t key_layer = fastdiv((uint32_t) key, n_expert_fd);
+                score = (st.clock[key_layer] - st.last_use[key]) << (st.n_class - 1 - lane);
             }
         }
     }
@@ -198,8 +203,8 @@ static __device__ int32_t cache_victim(const cache_state & st, const int il, con
     }
     // the max score, the lower class on ties
     int src = lane;
-#pragma unroll
-    for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
+    const int red_start = st.n_class <= 8 ? 4 : (st.n_class <= 16 ? 8 : WARP_SIZE / 2);
+    for (int offset = red_start; offset > 0; offset >>= 1) {
         const int64_t score_o = __shfl_xor_sync(0xffffffff, score, offset, WARP_SIZE);
         const int     src_o   = __shfl_xor_sync(0xffffffff, src,   offset, WARP_SIZE);
         if (score_o > score || (score_o == score && src_o < src)) {
@@ -214,7 +219,7 @@ static __device__ int32_t cache_victim(const cache_state & st, const int il, con
 // one block, the list updates are serial
 static __global__ void cache_assign(
         const int32_t * ids_ptr, int32_t * dst_ptr, const cache_state st,
-        const int il, const int n_ids, const int n_tokens) {
+        const uint3 n_expert_fd, const int il, const int n_ids, const int n_tokens) {
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
     int32_t       * GGML_CUDA_RESTRICT dst = dst_ptr;
 
@@ -229,8 +234,54 @@ static __global__ void cache_assign(
     int32_t * s_ids   = s_miss  + n_ids;       // [n_ids]
     __shared__ int n_uniq;
     __shared__ int n_miss;
+    __shared__ int s_all_hit;
 
     int32_t * map = st.map + (int64_t) il*st.n_expert;
+
+    ggml_cuda_pdl_sync();
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    // Fast all-hit path for small ubatches (n_ids <= 32): skip SMEM init, L1 list prefetch, and victim search.
+    if (n_ids <= WARP_SIZE) {
+        if (threadIdx.x < WARP_SIZE) {
+            const int lane   = threadIdx.x;
+            const bool valid = lane < n_ids;
+            const int32_t e  = valid ? ids[lane] : -1;
+            const int32_t s  = valid ? map[e] : 0;
+            const unsigned int miss_mask = __ballot_sync(0xffffffff, valid && s < 0);
+            if (lane == 0) {
+                s_all_hit = (miss_mask == 0);
+            }
+            if (miss_mask == 0) {
+                const unsigned int active = n_ids == WARP_SIZE ? 0xffffffffu : ((1u << n_ids) - 1u);
+                bool is_first = false;
+                if (valid) {
+                    dst[0*n_ids + lane] = s;
+                    dst[1*n_ids + lane] = -1;
+                    dst[2*n_ids + lane] = s;
+                    dst[3*n_ids + lane] = -1;
+                    const unsigned int same = __match_any_sync(active, e);
+                    is_first = (__ffs(same) - 1 == lane);
+                }
+                const unsigned int first_mask = __ballot_sync(0xffffffff, is_first);
+                if (is_first) {
+                    const int k = __popc(first_mask & ((1u << lane) - 1u));
+                    st.log[3 + 2*k + 0] = e;
+                    st.log[3 + 2*k + 1] = s;
+                }
+                if (lane == 0) {
+                    st.log[0] = __popc(first_mask);
+                    st.log[1] = 0;
+                    st.log[2] = n_tokens;
+                }
+            }
+        }
+        __syncthreads();
+        if (s_all_hit) {
+            return;
+        }
+    }
+#endif
 
     // the kernels between two layers evict the lists from the caches, load them in parallel before the serial updates
     for (int i = 32*threadIdx.x; i < 4*st.n_slots + 2*st.n_class; i += 32*blockDim.x) {
@@ -242,9 +293,6 @@ static __global__ void cache_assign(
         s_first[e] = 0;
     }
     __syncthreads();
-
-    // the kernel reads the ids and the state from here on
-    ggml_cuda_pdl_sync();
 
     for (int i = threadIdx.x; i < n_ids; i += blockDim.x) {
         const int32_t e = ids[i];
@@ -307,7 +355,7 @@ static __global__ void cache_assign(
         for (int i = 0; i < n_miss; ++i) {
             const int32_t k = s_miss[i];
             const int32_t e = s_uniq[k];
-            const int32_t v = cache_victim(st, il, s_slot, lane);
+            const int32_t v = cache_victim(st, n_expert_fd, il, s_slot, lane);
             if (lane == 0 && v >= 0) {
                 if (st.key_of[v] >= 0) {
                     st.map[st.key_of[v]] = -1;
@@ -399,10 +447,11 @@ static void ggml_cuda_internal_cache_assign(ggml_backend_cuda_context & ctx, ggm
     const int32_t       il  = dst->op_params[GGML_INTERNAL_OP_PARAMS + 0];
 
     const cache_state st = cache_state_init(dst, dst->src[1], dst->src[2], dst->src[3], dst->src[4], dst->src[5], dst->src[6]);
+    const uint3 n_expert_fd = init_fastdiv_values((uint32_t) st.n_expert);
 
     const ggml_cuda_kernel_launch_params launch_params(dim3(1), dim3(CUDA_CACHE_BLOCK_SIZE), ggml_cuda_internal_cache_assign_smem(dst), ctx.stream());
     ggml_cuda_kernel_launch(cache_assign, launch_params,
-        (const int32_t *) ids->data, (int32_t *) dst->data, st, il, (int) ggml_nelements(ids), (int) ggml_nrows(ids));
+        (const int32_t *) ids->data, (int32_t *) dst->data, st, n_expert_fd, il, (int) ggml_nelements(ids), (int) ggml_nrows(ids));
 }
 
 // few blocks: the source is read over the bus, more loads in flight do not make it faster
@@ -432,19 +481,19 @@ static __global__ void cache_fill(
             int4       * d4 = (int4 *) d;
             n_vec = row_size/16;
             int64_t i = i0;
-            // several loads in flight
+            // several streaming loads in flight (avoid polluting L2 with host PCIe lines)
             for (; i + 3*di < n_vec; i += 4*di) {
-                const int4 a0 = s4[i + 0*di];
-                const int4 a1 = s4[i + 1*di];
-                const int4 a2 = s4[i + 2*di];
-                const int4 a3 = s4[i + 3*di];
+                const int4 a0 = __ldcs(s4 + i + 0*di);
+                const int4 a1 = __ldcs(s4 + i + 1*di);
+                const int4 a2 = __ldcs(s4 + i + 2*di);
+                const int4 a3 = __ldcs(s4 + i + 3*di);
                 d4[i + 0*di] = a0;
                 d4[i + 1*di] = a1;
                 d4[i + 2*di] = a2;
                 d4[i + 3*di] = a3;
             }
             for (; i < n_vec; i += di) {
-                d4[i] = s4[i];
+                d4[i] = __ldcs(s4 + i);
             }
         }
         for (int64_t i = 16*n_vec + i0; i < row_size; i += di) {

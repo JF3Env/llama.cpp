@@ -3,6 +3,7 @@
 #include "dsv4-hc.cuh"
 #include "q8_1-few-store.cuh"
 #include "quantize.cuh"
+#include "unary.cuh"
 
 
 static constexpr int DSV4_HC = 4;
@@ -398,13 +399,55 @@ static __device__ __forceinline__ float dsv4_hc_q4k_dot(
     return dm4f.x * sumf_d - dm4f.y * sumf_m;
 }
 
-// Fused MUL_MAT(w_up [QK_K, DSV4_HC*n_embd] Q4_K, lo) -> DSV4_HC_PRE(gated, hc = 4) of qwen4exp (+ Q8_1 of the output).
-// The gate never goes through memory. 16 lanes cover one Q4_K block (qi/vdr = 32/2) exactly like the half-warp MMVQ path,
-// each half-warp computes the 4 streams of 2 elements, a CTA of 8 warps the 32 contiguous elements of one Q8_1 block.
-template <int q8_mode, int nw>
+// Q6_K x Q8_1 partial dot of one lane, matching vec_dot_q6_K_q8_1 (vecdotq.cuh) bit for bit.
+static __device__ __forceinline__ void dsv4_hc_q6k_load_y(
+        const block_q8_1 * __restrict__ bq8_1, const int iqs,
+        int (&u)[2 * QR6_K], int (&sumu)[QR6_K], float (&d8)[QR6_K]) {
+    const int bq8_offset = 2 * QR6_K * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 4);
+    const int q8_off     = iqs % QI8_1;
+#pragma unroll
+    for (int i = 0; i < QR6_K; ++i) {
+        const block_q8_1 * bq8i = bq8_1 + bq8_offset + 2 * i;
+        d8[i]        = __low2float(bq8i->ds);
+        u[2 * i + 0] = get_int_b4(bq8i->qs, q8_off + 0);
+        u[2 * i + 1] = get_int_b4(bq8i->qs, q8_off + 1);
+        sumu[i]      = ggml_cuda_dp4a(0xE0E0E0E0, u[2 * i + 1], ggml_cuda_dp4a(0xE0E0E0E0, u[2 * i + 0], 0));
+    }
+}
+
+static __device__ __forceinline__ float dsv4_hc_q6k_dot(
+        const block_q6_K * __restrict__ bq6_K, const int (&u)[2 * QR6_K], const int (&sumu)[QR6_K],
+        const float (&d8)[QR6_K], const int iqs) {
+    const int scale_offset = (QI6_K / 4) * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 8);
+    const int vh_shift     = 2 * ((iqs % (QI6_K / 2)) / (QI6_K / 4));
+    const int qh_off       = (QI6_K / 4) * (iqs / (QI6_K / 2)) + iqs % (QI6_K / 4);
+    const int vl0          = get_int_b2(bq6_K->ql, iqs + 0);
+    const int vl1          = get_int_b2(bq6_K->ql, iqs + 1);
+    const int vh0          = get_int_b2(bq6_K->qh, qh_off + 0) >> vh_shift;
+    const int vh1          = get_int_b2(bq6_K->qh, qh_off + 1) >> vh_shift;
+    const int8_t * scales  = bq6_K->scales + scale_offset;
+
+    float sumf = 0.0f;
+#pragma unroll
+    for (int i = 0; i < QR6_K; ++i) {
+        const int vil0 = (vl0 >> (4 * i)) & 0x0F0F0F0F;
+        const int vih0 = ((vh0 >> (4 * i)) << 4) & 0x30303030;
+        const int vil1 = (vl1 >> (4 * i)) & 0x0F0F0F0F;
+        const int vih1 = ((vh1 >> (4 * i)) << 4) & 0x30303030;
+        int sumi = sumu[i];
+        sumi = ggml_cuda_dp4a(vil0 | vih0, u[2 * i + 0], sumi);
+        sumi = ggml_cuda_dp4a(vil1 | vih1, u[2 * i + 1], sumi);
+        sumf += d8[i] * (sumi * (int) scales[4 * i]);
+    }
+    return __half2float(bq6_K->d) * sumf;
+}
+
+// Fused [SCALE -> [VIEW] -> SILU ->] MUL_MAT(w_up [QK_K, DSV4_HC*n_embd] Q4_K/Q6_K, lo) -> DSV4_HC_PRE(gated, hc = 4) (+ Q8_1).
+// lo_mode: 0 = pre-quantized lo_q8 in global memory, 1 = inline scale+silu->SMEM Q8_1, 2 = same + write scale_dst from blockIdx.x == 0.
+template <ggml_type wtype, int q8_mode, int nw, int lo_mode = 0>
 __launch_bounds__(nw*WARP_SIZE, 1)
-static __global__ void dsv4_hc_pre_q4k_k256_fused(
-        const block_q4_K * __restrict__ w,
+static __global__ void dsv4_hc_pre_k256_fused(
+        const void * __restrict__ w_void,
         const block_q8_1 * __restrict__ lo_q8,
         const int64_t lo_stride,
         const float * __restrict__ x,
@@ -417,11 +460,20 @@ static __global__ void dsv4_hc_pre_q4k_k256_fused(
         const float   scale,
         block_q8_1 * __restrict__ q8_1_dst,
         int4 * __restrict__       few_d4,
-        int4 * __restrict__       few_ds4) {
+        int4 * __restrict__       few_ds4,
+        const float * __restrict__ lo_raw = nullptr,
+        float * __restrict__       scale_dst = nullptr,
+        const float   scale_lo = 1.0f,
+        const float   bias_lo  = 0.0f,
+        const int     ne_scale = 0) {
+    static_assert(wtype == GGML_TYPE_Q4_K || wtype == GGML_TYPE_Q6_K, "unsupported weight type");
+    static_assert(lo_mode == 0 || nw >= QK_K / QK8_1, "need at least QK_K/QK8_1 warps for inline Q8_1");
+    static_assert(lo_mode != 2 || nw > QK_K / QK8_1, "need an extra warp to write scale_dst tail");
     __shared__ float s_out[32];
+    __shared__ block_q8_1 s_lo[lo_mode != 0 ? (QK_K / QK8_1) : 1];
 
-    constexpr int vdr       = 2;           // VDR_Q4_K_Q8_1_MMVQ
-    constexpr int k_threads = QI4_K / vdr; // 16
+    constexpr int vdr       = 2;           // VDR_Q4_K / VDR_Q6_K
+    constexpr int k_threads = QI4_K / vdr; // 16 (identical for Q4_K and Q6_K)
     constexpr int n_per_grp = 32 / (nw * (WARP_SIZE / k_threads));
     static_assert(n_per_grp >= 1 && n_per_grp * nw * (WARP_SIZE / k_threads) == 32, "one Q8_1 block per CTA");
 
@@ -437,7 +489,47 @@ static __global__ void dsv4_hc_pre_q4k_k256_fused(
     int   u[2 * QR4_K];
     int   sumu[QR4_K];
     float d8[QR4_K];
-    dsv4_hc_q4k_load_y(lo_q8 + it * lo_stride, iqs, u, sumu, d8);
+    if constexpr (lo_mode != 0) {
+        const int wy = threadIdx.y;
+        const float * lo_in = lo_raw + (int64_t) it * ne_scale;
+        if (wy < QK_K / QK8_1) {
+            const int idx = wy * WARP_SIZE + lane;
+            const float s = scale_lo * lo_in[idx] + bias_lo;
+            if constexpr (lo_mode == 2) {
+                if (blockIdx.x == 0) {
+                    scale_dst[(int64_t) it * ne_scale + idx] = s;
+                }
+            }
+            const float v = ggml_cuda_op_silu_single(s);
+            float amax = fabsf(v);
+            amax = warp_reduce_max<QK8_1>(amax);
+            const float  d = amax / 127.0f;
+            const int8_t q = amax == 0.0f ? 0 : (int8_t) roundf(v / d);
+            s_lo[wy].qs[lane] = q;
+            if (lane == 0) {
+                s_lo[wy].ds = make_half2(d, 0.0f);
+            }
+        } else if constexpr (lo_mode == 2) {
+            if (blockIdx.x == 0) {
+                const int tid = wy * WARP_SIZE + lane;
+                for (int idx = tid; idx < ne_scale; idx += (nw - QK_K / QK8_1) * WARP_SIZE) {
+                    scale_dst[(int64_t) it * ne_scale + idx] = scale_lo * lo_in[idx] + bias_lo;
+                }
+            }
+        }
+        __syncthreads();
+        if constexpr (wtype == GGML_TYPE_Q4_K) {
+            dsv4_hc_q4k_load_y(s_lo, iqs, u, sumu, d8);
+        } else {
+            dsv4_hc_q6k_load_y(s_lo, iqs, u, sumu, d8);
+        }
+    } else {
+        if constexpr (wtype == GGML_TYPE_Q4_K) {
+            dsv4_hc_q4k_load_y(lo_q8 + it * lo_stride, iqs, u, sumu, d8);
+        } else {
+            dsv4_hc_q6k_load_y(lo_q8 + it * lo_stride, iqs, u, sumu, d8);
+        }
+    }
 
     float g[n_per_grp][DSV4_HC];
 #pragma unroll
@@ -445,7 +537,12 @@ static __global__ void dsv4_hc_pre_q4k_k256_fused(
         const int i0 = blockIdx.x * 32 + grp * n_per_grp + e;
 #pragma unroll
         for (int c = 0; c < DSV4_HC; ++c) {
-            g[e][c] = dsv4_hc_q4k_dot(w + ((int64_t) c * n_embd + i0), u, sumu, d8, iqs);
+            const int64_t row = (int64_t) c * n_embd + i0;
+            if constexpr (wtype == GGML_TYPE_Q4_K) {
+                g[e][c] = dsv4_hc_q4k_dot((const block_q4_K *) w_void + row, u, sumu, d8, iqs);
+            } else {
+                g[e][c] = dsv4_hc_q6k_dot((const block_q6_K *) w_void + row, u, sumu, d8, iqs);
+            }
         }
     }
 #pragma unroll
@@ -1027,7 +1124,7 @@ bool ggml_cuda_dsv4_hc_pre_q4k_fused_supported(const ggml_tensor * mm, const ggm
     if (mm->op != GGML_OP_MUL_MAT || hc_pre->op != GGML_OP_DSV4_HC_PRE || ggml_get_op_params_i32(hc_pre, 1) == 0) {
         return false;
     }
-    if (w->type != GGML_TYPE_Q4_K || w->ne[0] != QK_K || w->ne[2] != 1 || w->ne[3] != 1 || !ggml_is_contiguous(w)) {
+    if ((w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q6_K) || w->ne[0] != QK_K || w->ne[2] != 1 || w->ne[3] != 1 || !ggml_is_contiguous(w)) {
         return false;
     }
     if (lo->type != GGML_TYPE_F32 || lo->ne[0] != QK_K || lo->ne[2] != 1 || lo->ne[3] != 1 || lo->nb[0] != sizeof(float)) {
@@ -1049,7 +1146,7 @@ bool ggml_cuda_dsv4_hc_pre_q4k_fused_supported(const ggml_tensor * mm, const ggm
 }
 
 void ggml_cuda_op_dsv4_hc_pre_q4k_fused(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, ggml_tensor * hc_pre,
-        const ggml_cuda_q8_1_targets & q8_1_targets) {
+        const ggml_cuda_q8_1_targets & q8_1_targets, ggml_tensor * scale_node, bool write_scale_dst) {
     GGML_ASSERT(ggml_cuda_dsv4_hc_pre_q4k_fused_supported(mm, hc_pre));
     const ggml_tensor * w  = mm->src[0];
     const ggml_tensor * lo = mm->src[1];
@@ -1059,24 +1156,46 @@ void ggml_cuda_op_dsv4_hc_pre_q4k_fused(ggml_backend_cuda_context & ctx, const g
     const int64_t n_embd   = x->ne[0];
     const int64_t n_tokens = x->ne[2];
 
-    // Q8_1 of lo exactly as ggml_cuda_mul_mat_vec_q obtains it (the producer usually left it in the cache).
-    const int64_t ne10        = lo->ne[0];
-    const int64_t ne11        = lo->ne[1];
-    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    const size_t  nbytes_lo   = ne11 * ne10_padded * sizeof(block_q8_1) / QK8_1;
     ggml_cuda_pool_alloc<char> lo_pool(ctx.pool());
-    size_t nbytes_key = 0;
-    const ggml_cuda_q8_1_cache::key_t key = ggml_cuda_q8_1_cache::make_mmvq_key(lo, nbytes_key);
-    GGML_ASSERT(nbytes_key == nbytes_lo);
-    bool hit = false;
-    void * lo_q8 = ctx.q8_1_cache.lookup_or_acquire(ggml_cuda_q8_1_cache::SLOT_MMVQ, ctx.device, lo, key, nbytes_lo, hit);
-    if (lo_q8 == nullptr) {
-        lo_pool.alloc(nbytes_lo);
-        lo_q8 = lo_pool.get();
-    }
-    if (!hit) {
-        const int64_t s11 = lo->nb[1] / sizeof(float);
-        quantize_row_q8_1_cuda(lo->data, lo->type, lo_q8, ne10, s11, s11 * ne11, s11 * ne11, ne10_padded, ne11, 1, 1, stream);
+    const block_q8_1 * lod      = nullptr;
+    int64_t            los      = 0;
+    const float *      lo_raw   = nullptr;
+    float *            scale_d  = nullptr;
+    float              scale_lo = 1.0f;
+    float              bias_lo  = 0.0f;
+    int                ne_scale = 0;
+
+    if (scale_node != nullptr) {
+        const ggml_tensor * scale_src = scale_node->src[0];
+        GGML_ASSERT(scale_src != nullptr && scale_src->type == GGML_TYPE_F32 && scale_node->type == GGML_TYPE_F32);
+        GGML_ASSERT(ggml_is_contiguous(scale_src) && ggml_is_contiguous(scale_node));
+        GGML_ASSERT(scale_node->ne[0] >= QK_K && ggml_nrows(scale_node) == n_tokens);
+        memcpy(&scale_lo, (const float *) scale_node->op_params + 0, sizeof(float));
+        memcpy(&bias_lo,  (const float *) scale_node->op_params + 1, sizeof(float));
+        lo_raw   = (const float *) scale_src->data;
+        scale_d  = write_scale_dst ? (float *) scale_node->data : nullptr;
+        ne_scale = (int) scale_node->ne[0];
+    } else {
+        // Q8_1 of lo exactly as ggml_cuda_mul_mat_vec_q obtains it (the producer usually left it in the cache).
+        const int64_t ne10        = lo->ne[0];
+        const int64_t ne11        = lo->ne[1];
+        const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+        const size_t  nbytes_lo   = ne11 * ne10_padded * sizeof(block_q8_1) / QK8_1;
+        size_t nbytes_key = 0;
+        const ggml_cuda_q8_1_cache::key_t key = ggml_cuda_q8_1_cache::make_mmvq_key(lo, nbytes_key);
+        GGML_ASSERT(nbytes_key == nbytes_lo);
+        bool hit = false;
+        void * lo_q8 = ctx.q8_1_cache.lookup_or_acquire(ggml_cuda_q8_1_cache::SLOT_MMVQ, ctx.device, lo, key, nbytes_lo, hit);
+        if (lo_q8 == nullptr) {
+            lo_pool.alloc(nbytes_lo);
+            lo_q8 = lo_pool.get();
+        }
+        if (!hit) {
+            const int64_t s11 = lo->nb[1] / sizeof(float);
+            quantize_row_q8_1_cuda(lo->data, lo->type, lo_q8, ne10, s11, s11 * ne11, s11 * ne11, ne10_padded, ne11, 1, 1, stream);
+        }
+        lod = (const block_q8_1 *) lo_q8;
+        los = ne10_padded / QK8_1;
     }
 
     const int64_t sx1 = x->nb[1] / sizeof(float);
@@ -1088,23 +1207,48 @@ void ggml_cuda_op_dsv4_hc_pre_q4k_fused(ggml_backend_cuda_context & ctx, const g
     constexpr int nw = 16; // 16 warps: one Q8_1 block per CTA, 1 element per half-warp (8 warps: 4.53 us vs 4.30 us)
     const dim3 block_dims(WARP_SIZE, nw, 1);
     const ggml_cuda_kernel_launch_params lp(grid_dims, block_dims, 0, stream);
-    const block_q4_K * wd   = (const block_q4_K *) w->data;
-    const block_q8_1 * lod  = (const block_q8_1 *) lo_q8;
-    const int64_t      los  = ne10_padded / QK8_1;
-    const float *      xd   = (const float *) x->data;
-    float *            dd   = (float *) hc_pre->data;
-    if (q8_1_targets.has_mmq()) {
-        ggml_cuda_kernel_launch(dsv4_hc_pre_q4k_k256_fused<3, nw>, lp, wd, lod, los, xd, dd, (int) n_embd, (int) n_tokens,
-            sx1, sx2, sd1, scale, (block_q8_1 *) q8_1_targets.mmvq, q8_1_targets.mmq_d4, q8_1_targets.mmq_ds4);
-    } else if (q8_1_targets.has_few()) {
-        ggml_cuda_kernel_launch(dsv4_hc_pre_q4k_k256_fused<2, nw>, lp, wd, lod, los, xd, dd, (int) n_embd, (int) n_tokens,
-            sx1, sx2, sd1, scale, (block_q8_1 *) q8_1_targets.mmvq, q8_1_targets.few_d4, q8_1_targets.few_ds4);
-    } else if (q8_1_targets.mmvq != nullptr) {
-        ggml_cuda_kernel_launch(dsv4_hc_pre_q4k_k256_fused<1, nw>, lp, wd, lod, los, xd, dd, (int) n_embd, (int) n_tokens,
-            sx1, sx2, sd1, scale, (block_q8_1 *) q8_1_targets.mmvq, (int4 *) nullptr, (int4 *) nullptr);
+    const void *  wd = w->data;
+    const float * xd = (const float *) x->data;
+    float *       dd = (float *) hc_pre->data;
+
+    auto dispatch_q8 = [&](auto wt_tag, auto lo_tag) {
+        constexpr ggml_type WT = decltype(wt_tag)::value;
+        constexpr int       LM = decltype(lo_tag)::value;
+        if (q8_1_targets.has_mmq()) {
+            ggml_cuda_kernel_launch(dsv4_hc_pre_k256_fused<WT, 3, nw, LM>, lp, wd, lod, los, xd, dd, (int) n_embd, (int) n_tokens,
+                sx1, sx2, sd1, scale, (block_q8_1 *) q8_1_targets.mmvq, q8_1_targets.mmq_d4, q8_1_targets.mmq_ds4,
+                lo_raw, scale_d, scale_lo, bias_lo, ne_scale);
+        } else if (q8_1_targets.has_few()) {
+            ggml_cuda_kernel_launch(dsv4_hc_pre_k256_fused<WT, 2, nw, LM>, lp, wd, lod, los, xd, dd, (int) n_embd, (int) n_tokens,
+                sx1, sx2, sd1, scale, (block_q8_1 *) q8_1_targets.mmvq, q8_1_targets.few_d4, q8_1_targets.few_ds4,
+                lo_raw, scale_d, scale_lo, bias_lo, ne_scale);
+        } else if (q8_1_targets.mmvq != nullptr) {
+            ggml_cuda_kernel_launch(dsv4_hc_pre_k256_fused<WT, 1, nw, LM>, lp, wd, lod, los, xd, dd, (int) n_embd, (int) n_tokens,
+                sx1, sx2, sd1, scale, (block_q8_1 *) q8_1_targets.mmvq, (int4 *) nullptr, (int4 *) nullptr,
+                lo_raw, scale_d, scale_lo, bias_lo, ne_scale);
+        } else {
+            ggml_cuda_kernel_launch(dsv4_hc_pre_k256_fused<WT, 0, nw, LM>, lp, wd, lod, los, xd, dd, (int) n_embd, (int) n_tokens,
+                sx1, sx2, sd1, scale, (block_q8_1 *) nullptr, (int4 *) nullptr, (int4 *) nullptr,
+                lo_raw, scale_d, scale_lo, bias_lo, ne_scale);
+        }
+    };
+
+    auto dispatch_lo = [&](auto wt_tag) {
+        if (scale_node != nullptr) {
+            if (write_scale_dst) {
+                dispatch_q8(wt_tag, std::integral_constant<int, 2>{});
+            } else {
+                dispatch_q8(wt_tag, std::integral_constant<int, 1>{});
+            }
+        } else {
+            dispatch_q8(wt_tag, std::integral_constant<int, 0>{});
+        }
+    };
+
+    if (w->type == GGML_TYPE_Q4_K) {
+        dispatch_lo(std::integral_constant<ggml_type, GGML_TYPE_Q4_K>{});
     } else {
-        ggml_cuda_kernel_launch(dsv4_hc_pre_q4k_k256_fused<0, nw>, lp, wd, lod, los, xd, dd, (int) n_embd, (int) n_tokens,
-            sx1, sx2, sd1, scale, (block_q8_1 *) nullptr, (int4 *) nullptr, (int4 *) nullptr);
+        dispatch_lo(std::integral_constant<ggml_type, GGML_TYPE_Q6_K>{});
     }
 }
 

@@ -1545,7 +1545,10 @@ static __global__ void mul_mat_vec_q(
     constexpr int hw_unroll = (half_warp && small_k && ncols_dst == 1 && !has_fusion &&
                                rows_per_cuda_block == 2 * nwarps && warp_size == 32 && (qi / vdr <= 16) &&
                                (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K)) ? 2 : 1;
-    constexpr int cta_rows  = rows_per_cuda_block * hw_unroll;
+    constexpr int sk_unroll = (!half_warp && small_k && ncols_dst == 1 && !has_fusion &&
+                               rows_per_cuda_block == nwarps && warp_size == 32 &&
+                               type == GGML_TYPE_Q4_K) ? 4 : 1;
+    constexpr int cta_rows  = rows_per_cuda_block * hw_unroll * sk_unroll;
 
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
 
@@ -1912,6 +1915,55 @@ static __global__ void mul_mat_vec_q(
         const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
         constexpr int blocks_per_iter_warp = vdr * warp_size / qi;
         const int kqs = vdr * (threadIdx.x % (qi/vdr));
+
+        if constexpr (sk_unroll == 4) {
+            const uint32_t row_base = row0 + threadIdx.y * 4;
+            if (row_base >= nrows_x) {
+                return;
+            }
+            const int kbx_base = sample_x*stride_sample_x + channel_x*stride_channel_x;
+            float acc0 = 0.0f;
+            float acc1 = 0.0f;
+            float acc2 = 0.0f;
+            float acc3 = 0.0f;
+            const bool v1 = row_base + 1 < nrows_x;
+            const bool v2 = row_base + 2 < nrows_x;
+            const bool v3 = row_base + 3 < nrows_x;
+            for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter_warp) {
+                const int kby = kbx * (qk/QK8_1);
+                int   u[2 * QR4_K];
+                int   sumu[QR4_K];
+                float d8[QR4_K];
+                mmvq_load_q8_1_for_q45_K<type>(&y[kby], kqs, u, sumu, d8);
+                acc0 += mmvq_vec_dot_q45_K_u<type>(vx, u, sumu, d8, kbx_base + (int) (row_base + 0) * (int) stride_row_x + kbx, kqs);
+                if (v1) {
+                    acc1 += mmvq_vec_dot_q45_K_u<type>(vx, u, sumu, d8, kbx_base + (int) (row_base + 1) * (int) stride_row_x + kbx, kqs);
+                }
+                if (v2) {
+                    acc2 += mmvq_vec_dot_q45_K_u<type>(vx, u, sumu, d8, kbx_base + (int) (row_base + 2) * (int) stride_row_x + kbx, kqs);
+                }
+                if (v3) {
+                    acc3 += mmvq_vec_dot_q45_K_u<type>(vx, u, sumu, d8, kbx_base + (int) (row_base + 3) * (int) stride_row_x + kbx, kqs);
+                }
+            }
+            acc0 = warp_reduce_sum<warp_size, true>(acc0);
+            acc1 = warp_reduce_sum<warp_size, true>(acc1);
+            acc2 = warp_reduce_sum<warp_size, true>(acc2);
+            acc3 = warp_reduce_sum<warp_size, true>(acc3);
+            if (threadIdx.x == 0) {
+                float * dst_p = dst + sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row_base;
+                if (v3 && ((((uintptr_t) dst_p) & 15) == 0)) {
+                    *(float4 *) dst_p = make_float4(acc0, acc1, acc2, acc3);
+                } else {
+                    dst_p[0] = acc0;
+                    if (v1) { dst_p[1] = acc1; }
+                    if (v2) { dst_p[2] = acc2; }
+                    if (v3) { dst_p[3] = acc3; }
+                }
+            }
+            GGML_UNUSED_VARS(tid, blocks_per_iter, stride_col_dst, use_gate, use_bias, use_gate_bias, use_scale, use_gate_scale, active_glu, glu_limit, gate_bias, x_bias, x_scale, gate_scale);
+            return;
+        }
 
         auto run_row = [&](const uint32_t row, const int kbx_row) {
             float acc = 0.0f;
@@ -2865,6 +2917,16 @@ static void mul_mat_vec_q_switch_ncols_dst(
                     const int rpb_hw    = calc_rows_per_block(type, c_ncols_dst, table_id, c_small_k, nwarps_hw, c_half_warp);
                     if (!has_fusion && warp_size == 32 && rpb_hw == 2 * nwarps_hw) {
                         const int cta_rows = 2 * rpb_hw;
+                        dims.first.x = (nrows_x + cta_rows - 1) / cta_rows;
+                    }
+                }
+                if constexpr (!c_half_warp && c_small_k && type == GGML_TYPE_Q4_K) {
+                    const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+                                            fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+                    const int nwarps_sk = calc_nwarps(type, c_ncols_dst, table_id, c_small_k, c_halve_iters);
+                    const int rpb_sk    = calc_rows_per_block(type, c_ncols_dst, table_id, c_small_k, nwarps_sk, c_half_warp);
+                    if (!has_fusion && warp_size == 32 && rpb_sk == nwarps_sk) {
+                        const int cta_rows = 4 * rpb_sk;
                         dims.first.x = (nrows_x + cta_rows - 1) / cta_rows;
                     }
                 }

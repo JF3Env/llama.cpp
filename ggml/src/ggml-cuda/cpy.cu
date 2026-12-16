@@ -310,10 +310,78 @@ static __global__ void cpy_scalar_contiguous(const char * cx, char * cdst, const
     dst[i] = ggml_cuda_cast<dst_t>(x[i]);
 }
 
+template<typename dst_t>
+static __global__ void cpy_f32_lowp_vec4(const float4 * __restrict__ x4, uint2 * __restrict__ dst2, const int64_t ne4) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= ne4) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+    const float4 v = x4[i];
+    uint2 out;
+    if constexpr (std::is_same_v<dst_t, half>) {
+        const half2 h0 = __float22half2_rn(make_float2(v.x, v.y));
+        const half2 h1 = __float22half2_rn(make_float2(v.z, v.w));
+        memcpy(&out.x, &h0, sizeof(out.x));
+        memcpy(&out.y, &h1, sizeof(out.y));
+    } else {
+        const nv_bfloat162 b0 = ggml_cuda_cast<nv_bfloat162>(make_float2(v.x, v.y));
+        const nv_bfloat162 b1 = ggml_cuda_cast<nv_bfloat162>(make_float2(v.z, v.w));
+        memcpy(&out.x, &b0, sizeof(out.x));
+        memcpy(&out.y, &b1, sizeof(out.y));
+    }
+    dst2[i] = out;
+}
+
+template<typename src_t>
+static __global__ void cpy_lowp_f32_vec4(const uint2 * __restrict__ x2, float4 * __restrict__ dst4, const int64_t ne4) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= ne4) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+    const uint2 raw = x2[i];
+    float2 f0, f1;
+    if constexpr (std::is_same_v<src_t, half>) {
+        f0 = __half22float2(*reinterpret_cast<const half2 *>(&raw.x));
+        f1 = __half22float2(*reinterpret_cast<const half2 *>(&raw.y));
+    } else {
+        f0 = ggml_cuda_cast<float2>(*reinterpret_cast<const nv_bfloat162 *>(&raw.x));
+        f1 = ggml_cuda_cast<float2>(*reinterpret_cast<const nv_bfloat162 *>(&raw.y));
+    }
+    dst4[i] = make_float4(f0.x, f0.y, f1.x, f1.y);
+}
+
 template<typename src_t, typename dst_t>
 static void ggml_cpy_scalar_contiguous_cuda(
     const char * cx, char * cdst, const int64_t ne,
 cudaStream_t stream) {
+    if constexpr (std::is_same_v<src_t, float> && (std::is_same_v<dst_t, half> || std::is_same_v<dst_t, nv_bfloat16>)) {
+        if ((ne % 4) == 0 && (((uintptr_t) cx) & 15) == 0 && (((uintptr_t) cdst) & 7) == 0) {
+            const int64_t ne4 = ne / 4;
+            constexpr int bs  = 256;
+            const int64_t num_blocks = (ne4 + bs - 1) / bs;
+            if (num_blocks > 0 && num_blocks <= INT_MAX) {
+                const ggml_cuda_kernel_launch_params lp((dim3) num_blocks, bs, 0, stream);
+                ggml_cuda_kernel_launch(cpy_f32_lowp_vec4<dst_t>, lp, (const float4 *) cx, (uint2 *) cdst, ne4);
+                return;
+            }
+        }
+    }
+    if constexpr ((std::is_same_v<src_t, half> || std::is_same_v<src_t, nv_bfloat16>) && std::is_same_v<dst_t, float>) {
+        if ((ne % 4) == 0 && (((uintptr_t) cx) & 7) == 0 && (((uintptr_t) cdst) & 15) == 0) {
+            const int64_t ne4 = ne / 4;
+            constexpr int bs  = 256;
+            const int64_t num_blocks = (ne4 + bs - 1) / bs;
+            if (num_blocks > 0 && num_blocks <= INT_MAX) {
+                const ggml_cuda_kernel_launch_params lp((dim3) num_blocks, bs, 0, stream);
+                ggml_cuda_kernel_launch(cpy_lowp_f32_vec4<src_t>, lp, (const uint2 *) cx, (float4 *) cdst, ne4);
+                return;
+            }
+        }
+    }
 
     const int64_t num_blocks = (ne + CUDA_CPY_BLOCK_SIZE - 1) / CUDA_CPY_BLOCK_SIZE;
     GGML_ASSERT(num_blocks <= INT_MAX);
