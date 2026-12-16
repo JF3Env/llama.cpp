@@ -420,6 +420,21 @@ struct common_params_speculative {
         return synth_len != -1.0 || !synth_rates.empty();
     }
 
+    // opt-in lossless 8-gram suffix tail extension for neural speculative drafting (e.g. coding/editing agents):
+    // set LLAMA_SPEC_SUFFIX_EXT=8 (clamped [0, 16]); default 0 avoids widening recurrent replay buffers and
+    // dynamic CUDA graph transitions on non-repetitive prose.
+    static int32_t suffix_ext_max() {
+        static const int32_t val = [] {
+            const char * env = std::getenv("LLAMA_SPEC_SUFFIX_EXT");
+            if (env == nullptr) {
+                return 0;
+            }
+            const int v = std::atoi(env);
+            return v < 0 ? 0 : (v > 16 ? 16 : v);
+        }();
+        return val;
+    }
+
     uint32_t need_n_rs_seq() const {
         bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
             return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
@@ -430,7 +445,8 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
 
-        return needs_rs_seq ? draft.n_max : 0u;
+        const uint32_t ext = (!has_synth() && needs_rs_seq) ? (uint32_t) suffix_ext_max() : 0u;
+        return needs_rs_seq ? ((uint32_t) std::max(0, draft.n_max) + ext) : 0u;
     }
 };
 

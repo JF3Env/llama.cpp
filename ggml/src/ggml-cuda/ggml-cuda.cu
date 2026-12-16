@@ -902,6 +902,16 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
 
     auto it = cuda_graphs.find(first_node_ptr);
     if (it == cuda_graphs.end()) {
+        constexpr size_t max_cached_graphs = 4;
+        if (cuda_graphs.size() >= max_cached_graphs) {
+            auto oldest = cuda_graphs.begin();
+            for (auto it2 = std::next(oldest); it2 != cuda_graphs.end(); ++it2) {
+                if (it2->second->last_used_time < oldest->second->last_used_time) {
+                    oldest = it2;
+                }
+            }
+            cuda_graphs.erase(oldest);
+        }
         it = cuda_graphs.emplace(first_node_ptr, std::make_unique<ggml_cuda_graph>()).first;
     }
     it->second->last_used_time = time_now;
@@ -3166,7 +3176,32 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 }
 
 static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
-    return cgraph->nodes[0];
+    static const bool shape_key_enabled = [] {
+        const char * env = getenv("GGML_CUDA_GRAPH_SHAPE_KEY");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if (!shape_key_enabled || cgraph->n_nodes <= 0) {
+        return cgraph->nodes[0];
+    }
+    auto mix64 = [](uint64_t h, uint64_t v) -> uint64_t {
+        h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        return h;
+    };
+    uint64_t h = (uint64_t) (uintptr_t) cgraph->nodes[0];
+    const int n = cgraph->n_nodes;
+    h = mix64(h, (uint64_t) n);
+    const int head_n = n < 8 ? n : 8;
+    for (int i = 0; i < head_n; ++i) {
+        const ggml_tensor * t = cgraph->nodes[i];
+        h = mix64(h, (uint64_t) t->op);
+        h = mix64(h, (uint64_t) t->ne[0] ^ ((uint64_t) t->ne[1] << 21) ^ ((uint64_t) t->ne[2] << 42));
+    }
+    for (int i = std::max(head_n, n - 4); i < n; ++i) {
+        const ggml_tensor * t = cgraph->nodes[i];
+        h = mix64(h, (uint64_t) t->op);
+        h = mix64(h, (uint64_t) t->ne[0] ^ ((uint64_t) t->ne[1] << 21) ^ ((uint64_t) t->ne[2] << 42));
+    }
+    return (const void *) (uintptr_t) h;
 }
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {

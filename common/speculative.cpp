@@ -2917,7 +2917,94 @@ struct common_speculative {
     std::vector<common_speculative_impl *> impl_last;
 
     std::vector<double> synth_probs;
+
+    // max lossless 8-gram suffix tokens appended after neural drafts (0 when disabled or synth active)
+    int32_t suffix_ext_max = 0;
 };
+
+static bool common_speculative_is_neural_draft(common_speculative_type type) {
+    return type == COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE  ||
+           type == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
+           type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
+           type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
+           type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
+           type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+           type == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
+}
+
+// Zero-cost lossless 8-gram suffix tail extension (verified by the target model):
+// looks up the last 8 tokens of [prompt, id_last, result...] in the recent history window
+// and extends result in quantized +4/+8 steps so target verify batch sizes stay bounded
+// within the shape-keyed CUDA graph cache while preventing short false matches on prose.
+static void common_speculative_extend_suffix_ngram(
+        const llama_tokens & hist,
+        llama_token          id_last,
+        llama_tokens &       result,
+        int32_t              max_total,
+        int32_t              max_ext) {
+    constexpr int32_t n_key   = 8;
+    constexpr int32_t step    = 4;
+    const int32_t cur_len = (int32_t) result.size();
+    const int32_t room    = std::min(max_ext, max_total - cur_len);
+    if (room < step || cur_len <= 0) {
+        return;
+    }
+
+    const int64_t H = (int64_t) hist.size();
+    const int64_t L = H + 1 + cur_len;
+    if (H < n_key || L < n_key + step) {
+        return;
+    }
+
+    auto tok_at = [&](int64_t idx) -> llama_token {
+        if (idx < H) {
+            return hist[(size_t) idx];
+        }
+        if (idx == H) {
+            return id_last;
+        }
+        return result[(size_t) (idx - H - 1)];
+    };
+
+    llama_token q[n_key];
+    for (int32_t k = 0; k < n_key; ++k) {
+        q[k] = tok_at(L - n_key + k);
+    }
+
+    // Scan recent history (up to 4096 tokens back) for the most recent exact 8-gram match
+    // with at least step continuation tokens strictly before result starts.
+    const int64_t end_p   = H + 1 - n_key - step;
+    const int64_t start_p = std::max<int64_t>(0, end_p - 4096);
+    if (end_p < 0) {
+        return;
+    }
+
+    for (int64_t p = end_p; p >= start_p; --p) {
+        if (tok_at(p + n_key - 1) != q[n_key - 1] || tok_at(p) != q[0]) {
+            continue;
+        }
+        bool match = true;
+        for (int32_t k = 1; k < n_key - 1; ++k) {
+            if (tok_at(p + k) != q[k]) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            const int64_t avail = (H + 1) - (p + n_key);
+            int32_t n_add = (int32_t) std::min<int64_t>(room, avail);
+            // Quantize to multiples of 4 (+4, +8, +12, +16) to keep CUDA graph shapes bounded.
+            n_add = (n_add / step) * step;
+            if (n_add >= step) {
+                result.reserve((size_t) (cur_len + n_add));
+                for (int32_t k = 0; k < n_add; ++k) {
+                    result.push_back(tok_at(p + n_key + k));
+                }
+            }
+            return;
+        }
+    }
+}
 
 static common_ngram_map get_common_ngram_map(
         common_speculative_type type,
@@ -3053,6 +3140,7 @@ static uint32_t common_get_enabled_speculative_configs(const std::vector<common_
 
 int32_t common_speculative_n_max(const common_params_speculative * spec) {
     int32_t n_max = 0;
+    const int32_t ext = spec->has_synth() ? 0 : common_params_speculative::suffix_ext_max();
 
     for (const auto type : spec->types) {
         switch (type) {
@@ -3063,7 +3151,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
             case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
-                n_max = std::max(n_max, std::max(0, spec->draft.n_max));
+                n_max = std::max(n_max, std::max(0, spec->draft.n_max) + ext);
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
                 n_max = std::max(n_max, (int32_t) spec->ngram_simple.size_m);
@@ -3097,7 +3185,8 @@ int32_t common_speculative_n_max(const common_speculative * spec) {
     }
 
     for (const auto & impl : spec->impls) {
-        n_max = std::max(n_max, std::max(0, impl->n_max));
+        const int32_t ext = common_speculative_is_neural_draft(impl->type) ? spec->suffix_ext_max : 0;
+        n_max = std::max(n_max, std::max(0, impl->n_max) + ext);
     }
 
     return n_max;
@@ -3514,15 +3603,19 @@ common_speculative * common_speculative_init(common_params_speculative & params,
     }
 
     common_speculative_ptr result(new common_speculative {
-        /* .dparams     = */ common_speculative_draft_params_vec(n_seq),
-        /* .impls       = */ std::move(impls),
-        /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
-        /* .synth_probs = */ {},
+        /* .dparams        = */ common_speculative_draft_params_vec(n_seq),
+        /* .impls          = */ std::move(impls),
+        /* .impl_last      = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
+        /* .synth_probs    = */ {},
+        /* .suffix_ext_max = */ 0,
     });
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
     const int32_t n_max_effective  = common_speculative_n_max(result.get());
     const auto rates = common_speculative_synth_rates_resolve(&params, n_max_effective);
+    if (rates.empty()) {
+        result->suffix_ext_max = common_params_speculative::suffix_ext_max();
+    }
 
     std::vector<std::string> rates_str;
     rates_str.reserve(rates.size());
@@ -3635,6 +3728,16 @@ void common_speculative_draft(common_speculative * spec) {
             // a new draft has been sampled
             if (dp.drafting && !result.empty()) {
                 dp.drafting = false;
+
+                if (spec->suffix_ext_max > 0 && spec->synth_probs.empty() &&
+                        (dp.result_q == nullptr || dp.result_q->empty()) &&
+                        dp.prompt != nullptr && common_speculative_is_neural_draft(impl->type)) {
+                    const int32_t max_total = dp.n_max > 0
+                        ? std::min<int32_t>(dp.n_max, impl->n_max + spec->suffix_ext_max)
+                        : (impl->n_max + spec->suffix_ext_max);
+                    common_speculative_extend_suffix_ngram(
+                            *dp.prompt, dp.id_last, result, max_total, spec->suffix_ext_max);
+                }
 
                 if (dp.n_max > 0) {
                     if (!result.empty() && (int) result.size() > dp.n_max) {
