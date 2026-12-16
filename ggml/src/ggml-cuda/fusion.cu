@@ -3111,6 +3111,46 @@ static void ggml_cuda_mmq_glu_q_out_setup(
     }
 }
 
+static bool ggml_cuda_fuse_hc_pre_q4k_enabled() {
+    static const bool enabled = [] {
+        const char * env = std::getenv("GGML_CUDA_FUSE_HC_PRE_Q4K");
+        return env == nullptr || std::atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+// MUL_MAT(w_up) [-> up to 3 VIEW/RESHAPE] -> DSV4_HC_PRE(gated) whose gate is that MUL_MAT. Returns the DSV4_HC_PRE index or -1.
+static int ggml_cuda_match_hc_pre_q4k(const ggml_cgraph * cgraph, int i) {
+    const ggml_tensor * mm = cgraph->nodes[i];
+    if (mm->op != GGML_OP_MUL_MAT || mm->src[0]->type != GGML_TYPE_Q4_K) {
+        return -1;
+    }
+    int j = i + 1;
+    while (j < cgraph->n_nodes && j <= i + 3 &&
+            (cgraph->nodes[j]->op == GGML_OP_VIEW || cgraph->nodes[j]->op == GGML_OP_RESHAPE)) {
+        ++j;
+    }
+    if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_DSV4_HC_PRE) {
+        return -1;
+    }
+    const ggml_tensor * hc   = cgraph->nodes[j];
+    const ggml_tensor * gate = hc->src[1];
+    bool wired = gate == mm;
+    for (int k = i + 1; k < j; ++k) {
+        const ggml_tensor * v = cgraph->nodes[k];
+        if (v->src[0] == mm || v->view_src == mm) {
+            if (v != gate) {
+                return -1;
+            }
+            wired = true;
+        }
+    }
+    if (!wired || hc->src[0] == mm || hc->src[0] == gate || hc->src[0]->src[0] == mm) {
+        return -1;
+    }
+    return ggml_cuda_dsv4_hc_pre_q4k_fused_supported(mm, hc) ? j : -1;
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
@@ -3138,6 +3178,29 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     // a scaled matmul only takes part in the gate/up/GLU fusion, which passes its weight scale on
     const bool scaled_mm = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0);
+
+    // MUL_MAT(w_up Q4_K, K = QK_K) [-> VIEW/RESHAPE] -> DSV4_HC_PRE(gated): the gate never goes through memory
+    if (node->op == GGML_OP_MUL_MAT && !scaled_mm && ggml_cuda_fuse_hc_pre_q4k_enabled()) {
+        const int j = ggml_cuda_match_hc_pre_q4k(cgraph, i);
+        if (j > i) {
+            ggml_op ops[5];
+            int     n_ops = 0;
+            for (int k = i; k <= j; ++k) {
+                ops[n_ops++] = cgraph->nodes[k]->op;
+            }
+            const int out_idx = j;
+            if (ggml_can_fuse_subgraph(cgraph, i, n_ops, ops, &out_idx, 1)) {
+                ggml_tensor * hc = cgraph->nodes[j];
+                ggml_cuda_q8_1_targets q8_1_targets = {};
+                if (hc->ne[0] % QK_K == 0 && ggml_is_contiguous(hc)) {
+                    q8_1_targets = ggml_cuda_q8_1_try_acquire_producer_targets(
+                        cuda_ctx, cgraph, j, hc, /*require_pad_multiple=*/true, GGML_CUDA_Q8_1_FEW_DIRECT, /*allow_few_3d=*/false);
+                }
+                ggml_cuda_op_dsv4_hc_pre_q4k_fused(*cuda_ctx, node, hc, q8_1_targets);
+                return j - i;
+            }
+        }
+    }
 
     if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().concurrent_events.empty() &&
             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
@@ -4727,6 +4790,16 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
         ggml_cuda_gather_gdn_prologue(cgraph, i, params);
+    }
+    // Keep w_up and lo alive until DSV4_HC_PRE for the fused gate (its output never aliases them).
+    if (ggml_cuda_fuse_hc_pre_q4k_enabled()) {
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const int j = ggml_cuda_match_hc_pre_q4k(cgraph, i);
+            if (j > i) {
+                add_alloc_deps(i, j);
+                i = j;
+            }
+        }
     }
     // Move an independent gate MUL_MAT ahead of [RMS_NORM, MUL(w)] when it feeds [RESHAPE -> UNARY -> MUL(norm, gated)]
     // (e.g. Qwen3.8/Qwen3Next GDN output norm+gate), enabling single-kernel norm+gate+Q8_1 fusion.

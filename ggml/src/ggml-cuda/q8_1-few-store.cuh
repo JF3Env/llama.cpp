@@ -387,6 +387,10 @@ static __device__ __forceinline__ void ggml_cuda_store_mmq_warp32(
 void ggml_cuda_op_rms_norm_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_q8_1_targets & q8_1_targets);
 void ggml_cuda_op_rms_norm_fused_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor, const ggml_cuda_q8_1_targets & q8_1_targets);
 void ggml_cuda_op_dsv4_hc_pre_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_q8_1_targets & q8_1_targets);
+// fused MUL_MAT(w_up Q4_K [QK_K, 4*n_embd], lo) -> DSV4_HC_PRE(gated, hc = 4), n_tokens == 1 (+ optional Q8_1)
+bool ggml_cuda_dsv4_hc_pre_q4k_fused_supported(const ggml_tensor * mm, const ggml_tensor * hc_pre);
+void ggml_cuda_op_dsv4_hc_pre_q4k_fused(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, ggml_tensor * hc_pre,
+        const ggml_cuda_q8_1_targets & q8_1_targets);
 bool ggml_cuda_op_dsv4_hc_post_rms_norm_mul_q8_1(ggml_backend_cuda_context & ctx,
         ggml_tensor * hc_post_dst, const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out,
         const ggml_tensor * rms_node, const ggml_tensor * norm_w, ggml_tensor * norm_dst,
