@@ -16,7 +16,7 @@ The summary table is an index in numeric ID order. If a cell disagrees with the 
 
 ## Hardware constraints and disproved hypotheses
 
-Hardware ceilings (`DEF-003`, `DEF-006`, `DEF-007`, `DEF-008`, `DEF-009`), host toolchain/CLI rules (`DEF-011`, `DEF-012`, `DEF-013`, `DEF-015`), and reverted optimization experiments (`DEF-017` through `DEF-027`) are tracked in this ledger alongside software bugs (`DEF-001`, `DEF-002`, `DEF-004`, `DEF-005`, `DEF-010`, `DEF-016`) so that negative results and silicon laws survive session boundaries. Sources: `profiling/RTX4070_OPTIMIZATION_REPORT.md`, `profiling/HANDOVER_WAVE9.md`, and `profiling/wave14/` JSON/nsys archives.
+Hardware ceilings (`DEF-003`, `DEF-006`, `DEF-007`, `DEF-008`, `DEF-009`), host toolchain/CLI rules (`DEF-011`, `DEF-012`, `DEF-013`, `DEF-015`), and reverted optimization experiments (`DEF-017` through `DEF-029`) are tracked in this ledger alongside software bugs (`DEF-001`, `DEF-002`, `DEF-004`, `DEF-005`, `DEF-010`, `DEF-016`) so that negative results and silicon laws survive session boundaries. Sources: `profiling/RTX4070_OPTIMIZATION_REPORT.md`, `profiling/HANDOVER_WAVE9.md`, and `profiling/wave14/` JSON/nsys archives.
 
 ## Summary
 
@@ -49,3 +49,5 @@ Hardware ceilings (`DEF-003`, `DEF-006`, `DEF-007`, `DEF-008`, `DEF-009`), host 
 | [DEF-025](defects/DEF-025.md) | 2026-12-13 | negative experiment, L2 persistence window and PTX L1/L2 evict_first hints | WONTFIX |
 | [DEF-026](defects/DEF-026.md) | 2026-12-13 | negative experiment, consumer Q8_1, wide small_k, MoE rows_innermost, and atomicAdd router fusion | WONTFIX |
 | [DEF-027](defects/DEF-027.md) | 2026-12-16 | negative experiment, IQ4_XS 1-row/warp and 32-row/CTA inline Q8_1, Q8_0 sk_unroll=4, dsv4_hc Q6_K nw=8 | WONTFIX |
+| [DEF-028](defects/DEF-028.md) | 2026-12-16 | negative simulation, causal LFU expert eviction vs ClassLRU on UD-IQ4_XS | WONTFIX |
+| [DEF-029](defects/DEF-029.md) | 2026-12-16 | negative experiment, CPU execution of MoE cache misses and host KV (-nkvo) on UD-IQ4_XS | WONTFIX |
