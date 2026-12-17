@@ -1724,7 +1724,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
         // On Linux, cudaHostRegister fails on read-only mmap'd weights, preventing in-graph GPU MoE caching.
         // Promote --cpu-moe to the GPU's pinned host buffer (e.g. CUDA_Host) when MoE cache is enabled and RAM allows,
         // keeping non-expert CPU tensors (such as PLE tables) zero-copy mmap'd.
-        if (params.moe_cache_size > 0 && params.moe_cache_cpu_share == 0.0f &&
+        if (params.moe_cache_size > 0 &&
                 params.load_mode == LLAMA_LOAD_MODE_AUTO && !params.no_host) {
             ggml_backend_buffer_type_t host_buft = nullptr;
             if (!params.devices.empty()) {

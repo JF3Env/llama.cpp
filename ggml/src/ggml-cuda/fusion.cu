@@ -3009,7 +3009,8 @@ ggml_cuda_q8_1_targets ggml_cuda_q8_1_try_acquire_producer_targets(
         if (cand->op == GGML_OP_CUSTOM) {
             const char * id = ggml_internal_op_id(cand);
             if (id != nullptr) {
-                if (strcmp(id, "ggml_internal_saxpy") == 0 || strcmp(id, "ggml_internal_top_k_rows") == 0) {
+                if (strcmp(id, "ggml_internal_saxpy") == 0 || strcmp(id, "ggml_internal_top_k_rows") == 0 ||
+                        strcmp(id, "ggml_internal_host_call") == 0 || strcmp(id, "ggml_internal_host_add") == 0) {
                     if (overlaps_prod(cand)) {
                         break;
                     }
@@ -3019,6 +3020,9 @@ ggml_cuda_q8_1_targets ggml_cuda_q8_1_try_acquire_producer_targets(
                     bool hit = overlaps_prod(cand);
                     for (int s = 1; s <= 5 && !hit; ++s) {
                         hit = overlaps_prod(cand->src[s]);
+                    }
+                    if (!hit && cand->src[7] != nullptr) {
+                        hit = overlaps_prod(cand->src[7]);
                     }
                     if (hit) {
                         break;
