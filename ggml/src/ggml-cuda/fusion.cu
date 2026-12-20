@@ -2900,7 +2900,7 @@ static int ggml_cuda_try_fuse_kpool_rope_set_rows(ggml_backend_cuda_context * ct
     const bool types_ok = q8_0 ?
         sr->type == GGML_TYPE_Q8_0 && ncols % QK8_0 == 0 && cache->nb[1] % sizeof(block_q8_0) == 0 && sr->nb[1] % sizeof(block_q8_0) == 0 &&
             ggml_cuda_info().devices[ctx->device].warp_size == QK8_0 :
-        (cache->type == GGML_TYPE_F16 || cache->type == GGML_TYPE_F32) && (sr->type == GGML_TYPE_F16 || sr->type == GGML_TYPE_F32);
+        cache->type == GGML_TYPE_F16 && sr->type == GGML_TYPE_F16;
     if (scale->src[0] != acc || ggml_get_op_params_f32(scale, 1) != 0.0f || rms->src[0] != scale || norm_w == nullptr || norm_w == rms ||
             r3->src[0] != mul || r3->ne[0] != ncols || r3->ne[1] != 1 || r3->ne[2] != n_new || r3->ne[3] != 1 ||
             rope->src[0] != r3 || rope->src[1]->type != GGML_TYPE_I32 ||
@@ -2997,13 +2997,13 @@ static int ggml_cuda_try_fuse_concat_fill_set_rows(ggml_backend_cuda_context * c
     ggml_tensor *       sr     = cgraph->nodes[idx_sr];
     const ggml_tensor * src0   = concat->src[0];
     const ggml_tensor * idxs   = sr->src[1];
-    const bool dst_type_ok = sr->type == GGML_TYPE_F16 || sr->type == GGML_TYPE_F32 || sr->type == GGML_TYPE_BF16 ||
+    const bool dst_type_ok = sr->type == GGML_TYPE_F16 ||
         (sr->type == GGML_TYPE_Q8_0 && src0->ne[0] % QK8_0 == 0 && fill->ne[0] % QK8_0 == 0 && sr->nb[1] % sizeof(block_q8_0) == 0 &&
          ggml_cuda_info().devices[ctx->device].warp_size == QK8_0);
     if (ggml_get_op_params_i32(concat, 0) != 0 || concat->src[1] != fill || src0 == fill ||
             cgraph->nodes[i + 2]->src[0] != concat || view->src[0] != cgraph->nodes[i + 2] || sr->src[0] != view ||
             fill->type != GGML_TYPE_F32 || src0->type != GGML_TYPE_F32 || concat->type != GGML_TYPE_F32 || view->type != GGML_TYPE_F32 ||
-            !dst_type_ok || (idxs->type != GGML_TYPE_I64 && idxs->type != GGML_TYPE_I32) || !ggml_is_contiguous(idxs) ||
+            !dst_type_ok || idxs->type != GGML_TYPE_I64 || !ggml_is_contiguous(idxs) ||
             src0->nb[0] != sizeof(float) || src0->ne[2] != 1 || src0->ne[3] != 1 ||
             fill->ne[1] != src0->ne[1] || fill->ne[2] != 1 || fill->ne[3] != 1 ||
             !ggml_is_contiguous(view) || view->ne[0] != src0->ne[0] + fill->ne[0] || view->ne[1] != src0->ne[1] || view->ne[2] != 1 || view->ne[3] != 1 ||

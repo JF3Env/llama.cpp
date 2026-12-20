@@ -245,13 +245,13 @@ bool ggml_cuda_op_fwht(ggml_backend_cuda_context & ctx, const ggml_tensor * src,
 }
 
 #if !defined(GGML_USE_HIP)
-// Fused warp-level FWHT + Q8_0 quantization scatter into KV cache:
-// reg[i] across 32 warp lanes is already one exact 32-element block_q8_0, avoiding SMEM, barriers, and intermediate F32 DRAM traffic.
-template <int N, typename T, typename idx_t>
+// one warp per row: FWHT, then quantize to Q8_0 and store in the cache row idxs[token]
+// reg[i] over the 32 lanes of the warp is one block_q8_0
+template <int N>
 __launch_bounds__(4 * QK8_0, 1)
 static __global__ void fwht_cuda_set_rows_q8_0(
-        const T * __restrict__ src,
-        const idx_t * __restrict__ idxs,
+        const float * __restrict__ src,
+        const int64_t * __restrict__ idxs,
         block_q8_0 * __restrict__ dst,
         const int64_t n_heads,
         const int64_t n_tokens,
@@ -270,11 +270,11 @@ static __global__ void fwht_cuda_set_rows_q8_0(
     ggml_cuda_pdl_lc();
 
     for (int64_t tok = (int64_t) blockIdx.y; tok < n_tokens; tok += (int64_t) gridDim.y) {
-        const T * src_row = src + (tok * n_heads + head) * N;
+        const float * src_row = src + (tok * n_heads + head) * N;
         float reg[el_w];
 #pragma unroll
         for (int i = 0; i < el_w; ++i) {
-            reg[i] = ggml_cuda_cast<float>(src_row[i * QK8_0 + lane]) * scale;
+            reg[i] = src_row[i * QK8_0 + lane] * scale;
         }
 
 #pragma unroll
@@ -302,7 +302,7 @@ static __global__ void fwht_cuda_set_rows_q8_0(
             }
         }
 
-        const int64_t dst_row = (int64_t) idxs[tok];
+        const int64_t dst_row = idxs[tok];
         block_q8_0 * dst_head = dst + dst_row * s1_blk + head * el_w;
 #pragma unroll
         for (int i = 0; i < el_w; ++i) {
@@ -318,34 +318,6 @@ static __global__ void fwht_cuda_set_rows_q8_0(
     }
 }
 
-template <typename T, typename idx_t>
-static void fwht_set_rows_q8_0_launch(
-        const T * src_d, const idx_t * idxs_d, block_q8_0 * dst_d,
-        const int n, const int64_t n_heads, const int64_t n_tokens, const int64_t s1_blk, cudaStream_t stream) {
-    constexpr int rows_per_block = 4;
-    const dim3 block_dims(QK8_0, rows_per_block, 1);
-    const dim3 grid_dims((unsigned int) ((n_heads + rows_per_block - 1) / rows_per_block),
-                         (unsigned int) std::min<int64_t>(n_tokens, 65535), 1);
-    const ggml_cuda_kernel_launch_params lp(grid_dims, block_dims, 0, stream);
-    const float scale = 1.0f / sqrtf((float) n);
-
-    switch (n) {
-        case 64:
-            ggml_cuda_kernel_launch(fwht_cuda_set_rows_q8_0<64, T, idx_t>, lp, src_d, idxs_d, dst_d, n_heads, n_tokens, s1_blk, scale);
-            return;
-        case 128:
-            ggml_cuda_kernel_launch(fwht_cuda_set_rows_q8_0<128, T, idx_t>, lp, src_d, idxs_d, dst_d, n_heads, n_tokens, s1_blk, scale);
-            return;
-        case 256:
-            ggml_cuda_kernel_launch(fwht_cuda_set_rows_q8_0<256, T, idx_t>, lp, src_d, idxs_d, dst_d, n_heads, n_tokens, s1_blk, scale);
-            return;
-        case 512:
-            ggml_cuda_kernel_launch(fwht_cuda_set_rows_q8_0<512, T, idx_t>, lp, src_d, idxs_d, dst_d, n_heads, n_tokens, s1_blk, scale);
-            return;
-        default:
-            GGML_ABORT("unsupported FWHT Q8_0 width %d", n);
-    }
-}
 #endif
 
 bool ggml_cuda_op_fwht_set_rows_q8_0_supported(
@@ -364,7 +336,7 @@ bool ggml_cuda_op_fwht_set_rows_q8_0_supported(
         return false;
     }
     const ggml_tensor * src = fwht->src[1];
-    if (src == nullptr || (src->type != GGML_TYPE_F32 && src->type != GGML_TYPE_F16)) {
+    if (src == nullptr || src->type != GGML_TYPE_F32) {
         return false;
     }
     const int64_t n = fwht->ne[0];
@@ -387,7 +359,7 @@ bool ggml_cuda_op_fwht_set_rows_q8_0_supported(
         return false;
     }
     const ggml_tensor * idxs = set_rows->src[1];
-    if (idxs == nullptr || (idxs->type != GGML_TYPE_I64 && idxs->type != GGML_TYPE_I32) || !ggml_is_contiguous(idxs) ||
+    if (idxs == nullptr || idxs->type != GGML_TYPE_I64 || !ggml_is_contiguous(idxs) ||
             idxs->ne[0] != view->ne[1] || idxs->ne[1] != 1 || idxs->ne[2] != 1 || idxs->ne[3] != 1) {
         return false;
     }
@@ -404,27 +376,29 @@ void ggml_cuda_op_fwht_set_rows_q8_0(
     GGML_UNUSED_VARS(ctx, fwht, view, set_rows);
     GGML_ABORT("fwht_set_rows_q8_0 not supported on HIP");
 #else
-    const ggml_tensor * src  = fwht->src[1];
-    const ggml_tensor * idxs = set_rows->src[1];
-    const int     n        = (int) fwht->ne[0];
-    const int64_t n_chunks = view->ne[0] / n;
-    const int64_t n_tokens = view->ne[1];
-    const int64_t s1_blk   = set_rows->nb[1] / sizeof(block_q8_0);
-    block_q8_0 *  dst_d    = (block_q8_0 *) set_rows->data;
-    cudaStream_t  stream   = ctx.stream();
+    const float   * src_d    = (const float *) fwht->src[1]->data;
+    const int64_t * idxs_d   = (const int64_t *) set_rows->src[1]->data;
+    block_q8_0    * dst_d    = (block_q8_0 *) set_rows->data;
+    const int       n        = (int) fwht->ne[0];
+    const int64_t   n_heads  = view->ne[0] / n;
+    const int64_t   n_tokens = view->ne[1];
+    const int64_t   s1_blk   = set_rows->nb[1] / sizeof(block_q8_0);
+    const float     scale    = 1.0f / sqrtf((float) n);
 
-    if (src->type == GGML_TYPE_F32) {
-        if (idxs->type == GGML_TYPE_I64) {
-            fwht_set_rows_q8_0_launch((const float *) src->data, (const int64_t *) idxs->data, dst_d, n, n_chunks, n_tokens, s1_blk, stream);
-        } else {
-            fwht_set_rows_q8_0_launch((const float *) src->data, (const int32_t *) idxs->data, dst_d, n, n_chunks, n_tokens, s1_blk, stream);
-        }
-    } else {
-        if (idxs->type == GGML_TYPE_I64) {
-            fwht_set_rows_q8_0_launch((const half *) src->data, (const int64_t *) idxs->data, dst_d, n, n_chunks, n_tokens, s1_blk, stream);
-        } else {
-            fwht_set_rows_q8_0_launch((const half *) src->data, (const int32_t *) idxs->data, dst_d, n, n_chunks, n_tokens, s1_blk, stream);
-        }
+    constexpr int rows_per_block = 4;
+    const dim3 block_dims(QK8_0, rows_per_block, 1);
+    const dim3 grid_dims((unsigned int) ((n_heads + rows_per_block - 1) / rows_per_block), (unsigned int) std::min<int64_t>(n_tokens, 65535), 1);
+    const ggml_cuda_kernel_launch_params lp(grid_dims, block_dims, 0, ctx.stream());
+
+    auto launch = [&](auto width) {
+        ggml_cuda_kernel_launch(fwht_cuda_set_rows_q8_0<decltype(width)::value>, lp, src_d, idxs_d, dst_d, n_heads, n_tokens, s1_blk, scale);
+    };
+    switch (n) {
+        case  64: launch(std::integral_constant<int,  64>{}); break;
+        case 128: launch(std::integral_constant<int, 128>{}); break;
+        case 256: launch(std::integral_constant<int, 256>{}); break;
+        case 512: launch(std::integral_constant<int, 512>{}); break;
+        default: GGML_ABORT("unsupported FWHT Q8_0 width %d", n);
     }
 #endif
 }

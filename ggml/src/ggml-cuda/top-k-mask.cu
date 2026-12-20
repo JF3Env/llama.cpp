@@ -225,9 +225,8 @@ static __global__ void top_k_rows_kernel(
 }
 
 #ifdef GGML_CUDA_USE_CUB
-// Parallel block radix-sort path for top_k_rows when n_top <= BLOCK_SIZE * ITEMS_PER_THREAD:
-// replaces the O(n_top * n_res) all-pairs rank loop with O(n_top) CUB BlockRadixSort in shared memory
-// and emits dst_row[e] in fully coalesced order with 1 block per row.
+// one block per row: sort the picks with a block radix sort, then write the row in order
+// for up to BLOCK_SIZE * ITEMS_PER_THREAD picks
 template <typename T, int BLOCK_SIZE, int ITEMS_PER_THREAD, bool dual_i32 = false>
 static __global__ void top_k_rows_kernel_cub_sort(
         const int32_t * top_k, const float * score, const int32_t * blocks, const int32_t * extra, T * dst,
@@ -262,9 +261,7 @@ static __global__ void top_k_rows_kernel_cub_sort(
 
     ggml_cuda_pdl_sync();
 
-    // Coalesced load of picks into smem, then blocked register load for BlockRadixSort.
-    // When all picks are valid non-negative indices in [0, n_pick), bound radix sort to
-    // [0, bit_width(n_pick)) instead of all 32 bits (e.g. 3 passes vs 8 passes at d=8192).
+    // if all picks are in [0, n_pick), the sort only needs the low bit_width(n_pick) bits
     bool all_in_range = true;
 #pragma unroll
     for (int i = 0; i < ITEMS_PER_THREAD; ++i) {
@@ -372,14 +369,12 @@ static __global__ void top_k_rows_grouped_kernel(
     // the list stores the cell once, the mask stores each row's visibility of it
     auto emit = [&](const int64_t e, int32_t c, const uint32_t rows) {
         c = c >= 0 && c < n_kv ? c : -1;
-        if constexpr (dual_i32) {
-            dst_i32[g*sdi1 + i2*sdi2 + i3*sdi3 + e] = c;
-            for (int j = 0; j < n_group; ++j) {
-                dst[(g*n_group + j)*sd1 + i2*sd2 + i3*sd3 + e] = ggml_cuda_cast<T>(c >= 0 && ((rows >> j) & 1) ? 0.0f : -INFINITY);
-            }
-        } else if constexpr (std::is_same_v<T, int32_t>) {
+        if constexpr (std::is_same_v<T, int32_t>) {
             dst[g*sd1 + i2*sd2 + i3*sd3 + e] = c;
         } else {
+            if constexpr (dual_i32) {
+                dst_i32[g*sdi1 + i2*sdi2 + i3*sdi3 + e] = c;
+            }
             for (int j = 0; j < n_group; ++j) {
                 dst[(g*n_group + j)*sd1 + i2*sd2 + i3*sd3 + e] = ggml_cuda_cast<T>(c >= 0 && ((rows >> j) & 1) ? 0.0f : -INFINITY);
             }
@@ -539,11 +534,11 @@ static void top_k_rows_grouped_cuda(ggml_backend_cuda_context & ctx, ggml_tensor
     const dim3 grid_dims(n_groups, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
-    const int64_t n_top_v   = top_k->ne[0];
-    const int64_t n_blk_v   = blocks ? blocks->ne[0] : 1;
-    const int64_t n_extra_v = extra ? extra->ne[0] : 0;
-    GGML_ASSERT(n_group * n_top_v   <= UINT32_MAX);
-    GGML_ASSERT(n_group * n_extra_v <= UINT32_MAX);
+    const int64_t n_top   = top_k->ne[0];
+    const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
+    const int64_t n_extra = extra ? extra->ne[0] : 0;
+    GGML_ASSERT(n_group * n_top   <= UINT32_MAX);
+    GGML_ASSERT(n_group * n_extra <= UINT32_MAX);
 
     ggml_cuda_kernel_launch(top_k_rows_grouped_kernel<T, CUDA_TOP_K_MASK_BLOCK_SIZE, dual_i32>, launch_params,
             (const int32_t *) top_k->data,
@@ -554,8 +549,8 @@ static void top_k_rows_grouped_cuda(ggml_backend_cuda_context & ctx, ggml_tensor
             dual_i32 ? (int32_t *) dst_i32->data : nullptr,
             rows_of.get(),
             n_res, top_k->ne[1], init_fastdiv_values(n_grp1), init_fastdiv_values(top_k->ne[2]), n_kv, n_group,
-            n_top_v, init_fastdiv_values(n_top_v > 0 ? n_top_v : 1), n_pick, n_blk_v, init_fastdiv_values(n_blk_v),
-            n_extra_v, init_fastdiv_values(n_extra_v > 0 ? n_extra_v : 1),
+            n_top, init_fastdiv_values(std::max<int64_t>(n_top, 1)), n_pick, n_blk, init_fastdiv_values(n_blk),
+            n_extra, init_fastdiv_values(std::max<int64_t>(n_extra, 1)),
             dst->nb[1]/sizeof(T), dst->nb[2]/sizeof(T), dst->nb[3]/sizeof(T),
             dual_i32 ? dst_i32->nb[1]/si : 0, dual_i32 ? dst_i32->nb[2]/si : 0, dual_i32 ? dst_i32->nb[3]/si : 0,
             top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
@@ -587,13 +582,15 @@ static void top_k_rows_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
     const size_t si = sizeof(int32_t);
     const size_t sf = sizeof(float);
 
-    const int64_t n_blk_v = blocks ? blocks->ne[0] : 1;
+    const int64_t n_top   = top_k->ne[0];
+    const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
+    const int64_t n_extra = extra ? extra->ne[0] : 0;
 #ifdef GGML_CUDA_USE_CUB
-    if (top_k->ne[0] > 0 && top_k->ne[0] <= 2048) {
-        const dim3 grid_dims_s(ggml_nrows(dst), 1, 1);
-        if (top_k->ne[0] <= 512) {
-            const ggml_cuda_kernel_launch_params lp(grid_dims_s, dim3(256, 1, 1), 0, ctx.stream());
-            ggml_cuda_kernel_launch(top_k_rows_kernel_cub_sort<T, 256, 2, dual_i32>, lp,
+    if (n_top > 0 && n_top <= 2048) {
+        auto launch = [&](auto block_size, auto items_per_thread) {
+            constexpr int bs = decltype(block_size)::value;
+            const ggml_cuda_kernel_launch_params lp(dim3(ggml_nrows(dst), 1, 1), dim3(bs, 1, 1), 0, ctx.stream());
+            ggml_cuda_kernel_launch(top_k_rows_kernel_cub_sort<T, bs, decltype(items_per_thread)::value, dual_i32>, lp,
                     (const int32_t *) top_k->data,
                     score  ? (const float   *) score->data  : nullptr,
                     blocks ? (const int32_t *) blocks->data : nullptr,
@@ -601,30 +598,18 @@ static void top_k_rows_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
                     (T *) dst->data,
                     dual_i32 ? (int32_t *) dst_i32->data : nullptr,
                     n_res, init_fastdiv_values(dst->ne[1]), init_fastdiv_values(dst->ne[2]), n_kv,
-                    top_k->ne[0], n_pick, n_blk_v, init_fastdiv_values(n_blk_v), extra ? extra->ne[0] : 0,
+                    n_top, n_pick, n_blk, init_fastdiv_values(n_blk), n_extra,
                     dst->nb[1]/sizeof(T), dst->nb[2]/sizeof(T), dst->nb[3]/sizeof(T),
                     dual_i32 ? dst_i32->nb[1]/si : 0, dual_i32 ? dst_i32->nb[2]/si : 0, dual_i32 ? dst_i32->nb[3]/si : 0,
                     top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
                     score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,
                     blocks ? blocks->nb[0]/si : 0, blocks ? blocks->nb[1]/si : 0,
                     extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0);
+        };
+        if (n_top <= 512) {
+            launch(std::integral_constant<int, 256>{}, std::integral_constant<int, 2>{});
         } else {
-            const ggml_cuda_kernel_launch_params lp(grid_dims_s, dim3(512, 1, 1), 0, ctx.stream());
-            ggml_cuda_kernel_launch(top_k_rows_kernel_cub_sort<T, 512, 4, dual_i32>, lp,
-                    (const int32_t *) top_k->data,
-                    score  ? (const float   *) score->data  : nullptr,
-                    blocks ? (const int32_t *) blocks->data : nullptr,
-                    extra  ? (const int32_t *) extra->data  : nullptr,
-                    (T *) dst->data,
-                    dual_i32 ? (int32_t *) dst_i32->data : nullptr,
-                    n_res, init_fastdiv_values(dst->ne[1]), init_fastdiv_values(dst->ne[2]), n_kv,
-                    top_k->ne[0], n_pick, n_blk_v, init_fastdiv_values(n_blk_v), extra ? extra->ne[0] : 0,
-                    dst->nb[1]/sizeof(T), dst->nb[2]/sizeof(T), dst->nb[3]/sizeof(T),
-                    dual_i32 ? dst_i32->nb[1]/si : 0, dual_i32 ? dst_i32->nb[2]/si : 0, dual_i32 ? dst_i32->nb[3]/si : 0,
-                    top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
-                    score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,
-                    blocks ? blocks->nb[0]/si : 0, blocks ? blocks->nb[1]/si : 0,
-                    extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0);
+            launch(std::integral_constant<int, 512>{}, std::integral_constant<int, 4>{});
         }
         return;
     }
@@ -641,7 +626,7 @@ static void top_k_rows_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
     GGML_ASSERT((n_res + block_size - 1)/block_size <= 65535);
     const dim3 block_dims(block_size, 1, 1);
     const dim3 grid_dims(ggml_nrows(dst), (n_res + block_size - 1)/block_size, 1);
-    const size_t smem = top_k->ne[0]*sizeof(int32_t);
+    const size_t smem = n_top*sizeof(int32_t);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, smem, ctx.stream());
 
     ggml_cuda_kernel_launch(top_k_rows_kernel<T>, launch_params,
@@ -651,7 +636,7 @@ static void top_k_rows_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
             extra  ? (const int32_t *) extra->data  : nullptr,
             (T *) dst->data,
             n_res, init_fastdiv_values(dst->ne[1]), init_fastdiv_values(dst->ne[2]), n_kv,
-            top_k->ne[0], n_pick, n_blk_v, init_fastdiv_values(n_blk_v), extra ? extra->ne[0] : 0,
+            n_top, n_pick, n_blk, init_fastdiv_values(n_blk), n_extra,
             dst->nb[1]/sizeof(T), dst->nb[2]/sizeof(T), dst->nb[3]/sizeof(T),
             top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
             score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,

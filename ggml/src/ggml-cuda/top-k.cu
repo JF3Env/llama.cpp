@@ -263,10 +263,8 @@ static __global__ void top_k_iota_kernel(int * __restrict__ dst, const int k, co
     }
 }
 
-// Single-block in-register 4-pass 8-bit MSB radix Top-K for ncols <= BLOCK_SIZE * IPT.
-// Eliminates multi-kernel CUB DeviceTopK / global radix histogram traffic and emits
-// the k selected column indices in strictly ascending column order (lowest index wins ties),
-// allowing downstream top_k_rows_kernel_cub_sort to bypass its BlockRadixSort pass.
+// one block per row, the row in registers: a 4-pass radix select on 8 bits per pass, for ncols <= BLOCK_SIZE * IPT
+// it writes the k columns in ascending order, the lowest column wins a tie; top_k_rows then needs no sort
 template <int BLOCK_SIZE, int IPT>
 static __global__ void top_k_block_radix_kernel(
         const float * __restrict__ src,
@@ -447,6 +445,12 @@ static __global__ void top_k_block_radix_kernel(
     }
 }
 
+template <int block_size, int ipt>
+static void top_k_block_radix_cuda(const float * src, int * dst, int64_t ncols, int64_t nrows, int64_t k, cudaStream_t stream) {
+    const ggml_cuda_kernel_launch_params lp(dim3((unsigned int) std::min<int64_t>(nrows, 65535), 1, 1), dim3(block_size, 1, 1), 0, stream);
+    ggml_cuda_kernel_launch(top_k_block_radix_kernel<block_size, ipt>, lp, src, dst, (int) ncols, nrows, (int) k);
+}
+
 static void top_k_radix_cuda(
         ggml_cuda_pool & pool,
         const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
@@ -548,33 +552,26 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int device = ggml_cuda_get_device();
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    // Single-block in-register 4-pass radix Top-K for ncols <= 8192: replaces 4-kernel CUB DeviceTopK
-    // (small nrows) and 10-kernel global radix select (multi-row) with 1 zero-temp-storage launch
-    // whose output is sorted in ascending column order.
     if (ncols <= 8192 && ggml_cuda_info().devices[device].warp_size == 32) {
-        const dim3 grid_dims((unsigned int) std::min<int64_t>(nrows, 65535), 1, 1);
+        // for few rows, 512 threads per row use more of the GPU
         if (nrows <= ggml_cuda_info().devices[device].nsm && ncols > 1024) {
-            const ggml_cuda_kernel_launch_params lp(grid_dims, dim3(512, 1, 1), 0, stream);
             if (ncols <= 2048) {
-                ggml_cuda_kernel_launch(top_k_block_radix_kernel<512, 4>,  lp, src0_d, dst_d, (int) ncols, nrows, (int) k);
+                top_k_block_radix_cuda<512, 4>(src0_d, dst_d, ncols, nrows, k, stream);
             } else if (ncols <= 4096) {
-                ggml_cuda_kernel_launch(top_k_block_radix_kernel<512, 8>,  lp, src0_d, dst_d, (int) ncols, nrows, (int) k);
+                top_k_block_radix_cuda<512, 8>(src0_d, dst_d, ncols, nrows, k, stream);
             } else {
-                ggml_cuda_kernel_launch(top_k_block_radix_kernel<512, 16>, lp, src0_d, dst_d, (int) ncols, nrows, (int) k);
+                top_k_block_radix_cuda<512, 16>(src0_d, dst_d, ncols, nrows, k, stream);
             }
+        } else if (ncols <= 256) {
+            top_k_block_radix_cuda<256, 1>(src0_d, dst_d, ncols, nrows, k, stream);
+        } else if (ncols <= 1024) {
+            top_k_block_radix_cuda<256, 4>(src0_d, dst_d, ncols, nrows, k, stream);
+        } else if (ncols <= 2048) {
+            top_k_block_radix_cuda<256, 8>(src0_d, dst_d, ncols, nrows, k, stream);
+        } else if (ncols <= 4096) {
+            top_k_block_radix_cuda<256, 16>(src0_d, dst_d, ncols, nrows, k, stream);
         } else {
-            const ggml_cuda_kernel_launch_params lp(grid_dims, dim3(256, 1, 1), 0, stream);
-            if (ncols <= 256) {
-                ggml_cuda_kernel_launch(top_k_block_radix_kernel<256, 1>,  lp, src0_d, dst_d, (int) ncols, nrows, (int) k);
-            } else if (ncols <= 1024) {
-                ggml_cuda_kernel_launch(top_k_block_radix_kernel<256, 4>,  lp, src0_d, dst_d, (int) ncols, nrows, (int) k);
-            } else if (ncols <= 2048) {
-                ggml_cuda_kernel_launch(top_k_block_radix_kernel<256, 8>,  lp, src0_d, dst_d, (int) ncols, nrows, (int) k);
-            } else if (ncols <= 4096) {
-                ggml_cuda_kernel_launch(top_k_block_radix_kernel<256, 16>, lp, src0_d, dst_d, (int) ncols, nrows, (int) k);
-            } else {
-                ggml_cuda_kernel_launch(top_k_block_radix_kernel<256, 32>, lp, src0_d, dst_d, (int) ncols, nrows, (int) k);
-            }
+            top_k_block_radix_cuda<256, 32>(src0_d, dst_d, ncols, nrows, k, stream);
         }
         return;
     }
