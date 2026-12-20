@@ -18,6 +18,22 @@ enum ggml_cuda_q8_1_mode : int {
     GGML_CUDA_Q8_1_MMQ_D4  = 5,
     GGML_CUDA_Q8_1_MMQ_DS4 = 6,
     GGML_CUDA_Q8_1_MMQ_ANY = 7,
+    GGML_CUDA_Q8_1_N_MODES = 8,
+};
+
+static constexpr __host__ __device__ bool ggml_cuda_q8_1_mode_rows(int mode) {
+    return mode == GGML_CUDA_Q8_1_MMVQ || mode == GGML_CUDA_Q8_1_FEW_ANY || mode == GGML_CUDA_Q8_1_MMQ_ANY;
+}
+static constexpr __host__ __device__ bool ggml_cuda_q8_1_mode_tiles(int mode) { return mode >= GGML_CUDA_Q8_1_FEW_D4; }
+static constexpr __host__ __device__ bool ggml_cuda_q8_1_mode_mmq(int mode)   { return mode >= GGML_CUDA_Q8_1_MMQ_D4; }
+
+// the coarse mode of kernels that check the pointers at run time
+enum ggml_cuda_q8_1_kind : int {
+    GGML_CUDA_Q8_1_KIND_NONE = 0,
+    GGML_CUDA_Q8_1_KIND_ROWS = 1, // block_q8_1 rows only
+    GGML_CUDA_Q8_1_KIND_FEW  = 2, // MMQ_FEW tiles and block_q8_1 rows, each when its pointer is set
+    GGML_CUDA_Q8_1_KIND_MMQ  = 3, // MMQ tiles and block_q8_1 rows, each when its pointer is set
+    GGML_CUDA_Q8_1_N_KINDS   = 4,
 };
 
 // how a producer output may map onto the src1 of the matmul that reads it
@@ -55,9 +71,9 @@ struct ggml_cuda_q8_1_targets {
         return mmq ? GGML_CUDA_Q8_1_MMQ_ANY : GGML_CUDA_Q8_1_FEW_ANY;
     }
 
-    // for kernels that check the pointers at run time: 0 none, 1 block_q8_1 rows only, 2 MMQ_FEW tiles, 3 MMQ tiles
-    int kind() const {
-        return has_mmq() ? 3 : has_few() ? 2 : mmvq != nullptr ? 1 : 0;
+    ggml_cuda_q8_1_kind kind() const {
+        return has_mmq() ? GGML_CUDA_Q8_1_KIND_MMQ : has_few() ? GGML_CUDA_Q8_1_KIND_FEW :
+            mmvq != nullptr ? GGML_CUDA_Q8_1_KIND_ROWS : GGML_CUDA_Q8_1_KIND_NONE;
     }
 };
 
@@ -104,8 +120,8 @@ static __device__ __forceinline__ void ggml_cuda_zero_mmq_few_pad(
 // Precondition: full 32-lane uniform warps with (col4 & 31) == (threadIdx.x & 31).
 template <bool write_d4, bool write_ds4, bool check_ptrs = false>
 static __device__ __forceinline__ void ggml_cuda_store_mmq_few_vec4_t(
-        int4 * __restrict__ few_d4,
-        int4 * __restrict__ few_ds4,
+        int4 * __restrict__ tile_d4,
+        int4 * __restrict__ tile_ds4,
         const int    col4,
         const int    row,
         const int    ch,
@@ -132,7 +148,7 @@ static __device__ __forceinline__ void ggml_cuda_store_mmq_few_vec4_t(
 
     [[maybe_unused]] half2 ds_h2 = make_half2(0.0f, 0.0f);
     if constexpr (write_ds4) {
-        if (!check_ptrs || few_ds4 != nullptr) {
+        if (!check_ptrs || tile_ds4 != nullptr) {
             const float sum = d * warp_reduce_sum<8, true>((int) qx + (int) qy + (int) qz + (int) qw);
             ds_h2 = make_half2(d, sum);
         }
@@ -157,8 +173,8 @@ static __device__ __forceinline__ void ggml_cuda_store_mmq_few_vec4_t(
     const bool    is_pad   = (row == ne11 - 1) && (g < GGML_CUDA_Q8_1_FEW_NCOLS - 1);
 
     if constexpr (write_d4) {
-        if (!check_ptrs || few_d4 != nullptr) {
-            int4 * yg = few_d4 + yg_off;
+        if (!check_ptrs || tile_d4 != nullptr) {
+            int4 * yg = tile_d4 + yg_off;
             if ((lane16 & 12) == 0) {
                 yg[qs_off] = q_vec;
             }
@@ -171,8 +187,8 @@ static __device__ __forceinline__ void ggml_cuda_store_mmq_few_vec4_t(
         }
     }
     if constexpr (write_ds4) {
-        if (!check_ptrs || few_ds4 != nullptr) {
-            int4 * yg = few_ds4 + yg_off;
+        if (!check_ptrs || tile_ds4 != nullptr) {
+            int4 * yg = tile_ds4 + yg_off;
             if ((lane16 & 12) == 0) {
                 yg[qs_off] = q_vec;
             }
@@ -187,8 +203,8 @@ static __device__ __forceinline__ void ggml_cuda_store_mmq_few_vec4_t(
 }
 
 static __device__ __forceinline__ void ggml_cuda_store_mmq_few_vec4(
-        int4 * __restrict__ few_d4,
-        int4 * __restrict__ few_ds4,
+        int4 * __restrict__ tile_d4,
+        int4 * __restrict__ tile_ds4,
         const int    col4,
         const int    row,
         const int    ch,
@@ -196,13 +212,13 @@ static __device__ __forceinline__ void ggml_cuda_store_mmq_few_vec4(
         const int    ncg,
         const int    ne11,
         const float4 xi) {
-    ggml_cuda_store_mmq_few_vec4_t<true, true, true>(few_d4, few_ds4, col4, row, ch, nunits, ncg, ne11, xi);
+    ggml_cuda_store_mmq_few_vec4_t<true, true, true>(tile_d4, tile_ds4, col4, row, ch, nunits, ncg, ne11, xi);
 }
 
 // Inline bit-exact MMQ_FEW Q8_1 emitter for 1-float-per-thread warps (32 lanes = 32 floats).
 static __device__ __forceinline__ void ggml_cuda_store_mmq_few_warp32(
-        int4 * __restrict__ few_d4,
-        int4 * __restrict__ few_ds4,
+        int4 * __restrict__ tile_d4,
+        int4 * __restrict__ tile_ds4,
         const int   i0,
         const int   row,
         const int   ch,
@@ -218,7 +234,7 @@ static __device__ __forceinline__ void ggml_cuda_store_mmq_few_warp32(
     const float  d     = amax == 0.0f ? 0.0f : 1.0f / d_inv;
 
     half2 ds_h2 = make_half2(0.0f, 0.0f);
-    if (few_ds4 != nullptr) {
+    if (tile_ds4 != nullptr) {
         const float sum = d * warp_reduce_sum<QK8_1, true>((int) q);
         ds_h2 = make_half2(d, sum);
     }
@@ -246,8 +262,8 @@ static __device__ __forceinline__ void ggml_cuda_store_mmq_few_warp32(
     const int     ds_idx_s = 2 * (s & 1);
     const bool    is_pad   = (row == ne11 - 1) && (g < GGML_CUDA_Q8_1_FEW_NCOLS - 1);
 
-    if (few_d4 != nullptr) {
-        int4 * yg = few_d4 + yg_off;
+    if (tile_d4 != nullptr) {
+        int4 * yg = tile_d4 + yg_off;
         ((int *) (yg + qs_base + 4 * g))[qs_sub] = q4;
         if (lane8 == 0) {
             ((float *) (yg + ds_off_s + 4 * (g >> 1)))[ds_idx_s + (g & 1)] = d;
@@ -261,8 +277,8 @@ static __device__ __forceinline__ void ggml_cuda_store_mmq_few_warp32(
             }
         }
     }
-    if (few_ds4 != nullptr) {
-        int4 * yg = few_ds4 + yg_off;
+    if (tile_ds4 != nullptr) {
+        int4 * yg = tile_ds4 + yg_off;
         ((int *) (yg + qs_base + 4 * g))[qs_sub] = q4;
         if (lane8 == 0) {
             ((half2 *) (yg + ds_off_s + 4 * (g >> 1)))[ds_idx_s + (g & 1)] = ds_h2;
