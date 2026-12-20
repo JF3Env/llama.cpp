@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstring>
 #include <iterator>
 #include <stdexcept>
 #include <type_traits>
@@ -338,6 +339,10 @@ struct llama_memory_hybrid_idx::kpool_layout {
         std::vector<std::pair<llama_pos, uint32_t>> cells; // Position and stream local cell pairs, sorted by position.
         std::vector<uint32_t> pools;
 
+        // cells[j].second and the rep cell of each pool, contiguous so the graph inputs copy them in bulk
+        std::vector<int32_t> cell_ids;
+        std::vector<int32_t> rep_ids;
+
         // Where the pool scan stopped, so an append resumes instead of starting over.
         size_t j_next = 0;
     };
@@ -419,6 +424,9 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
         // speculative decoding edits the end of the sequence on each rejected draft, a full rebuild there costs O(n_ctx) per step
         const llama_pos stale = mem_idx_stale[s];
         bool keep = !sq.cells.empty() && !sp.empty() && sq.pos_min == sp.begin()->first && stale > sq.pos_min;
+        // the cells and pools before these counts are unchanged
+        size_t n_cells_same = sq.cells.size();
+        size_t n_pools_same = sq.pools.size();
         if (keep) {
             if (stale != POS_CLEAN) {
                 const auto cut = std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(stale, uint32_t(0)));
@@ -426,6 +434,8 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
                 while (!sq.pools.empty() && sq.pools.back() + kpool > sq.cells.size()) {
                     sq.pools.pop_back();
                 }
+                n_cells_same = sq.cells.size();
+                n_pools_same = sq.pools.size();
                 sq.j_next = sq.pools.empty() ? 0 : sq.pools.back() + kpool;
             }
             auto it = stale == POS_CLEAN ? sp.upper_bound(sq.cells.back()) : sp.lower_bound(std::make_pair(stale, uint32_t(0)));
@@ -440,6 +450,8 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
             sq.cells.assign(sp.begin(), sp.end());
             sq.pools.clear();
             sq.j_next  = 0;
+            n_cells_same = 0;
+            n_pools_same = 0;
             sq.pos_min = sp.empty() ? 0 : sp.begin()->first;
         }
 
@@ -473,6 +485,15 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
             }
         }
         sq.j_next = j;
+
+        sq.cell_ids.resize(n_cells_same);
+        for (size_t i = n_cells_same; i < sq.cells.size(); ++i) {
+            sq.cell_ids.push_back((int32_t) sq.cells[i].second);
+        }
+        sq.rep_ids.resize(n_pools_same);
+        for (size_t i = n_pools_same; i < sq.pools.size(); ++i) {
+            sq.rep_ids.push_back((int32_t) sq.cells[sq.pools[i] + kpool - 1].second);
+        }
 
         lay.n_pool_real += (uint32_t) sq.pools.size();
     }
@@ -883,12 +904,11 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         size_t pi = 0;
         if (by_order && is_rep.empty() && seq_in_ub[s] && ip_all < st.first_new) {
             pi = std::min<size_t>(sq.pools.size(), st.first_new - ip_all);
-            int32_t * out = pidx + (size_t) n_pool_real*kpool;
-            for (size_t j = 0; j < pi*kpool; ++j) {
-                out[j] = (int32_t) sq.cells[j].second;
-            }
+            GGML_ASSERT(sq.cell_ids.size() >= pi*kpool && sq.rep_ids.size() >= pi);
+            memcpy(pidx + (size_t) n_pool_real*kpool, sq.cell_ids.data(), pi*kpool*sizeof(int32_t));
+            const int32_t off = (int32_t) gcell(sq, 0);
             for (size_t j = 0; j < pi; ++j) {
-                pcell[n_pool_real + j] = (int32_t) gcell(sq, out[(j + 1)*kpool - 1]);
+                pcell[n_pool_real + j] = off + sq.rep_ids[j];
             }
             ip_all      += pi;
             n_pool_real += pi;
