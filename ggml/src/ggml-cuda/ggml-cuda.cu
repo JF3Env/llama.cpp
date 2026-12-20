@@ -3589,7 +3589,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #ifdef USE_CUDA_GRAPH
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
-                if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx)) {
+                // side ops stay open across a whole graph in some cases: some nodes later, the cut joins them
+                if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active &&
+                        (!ggml_cuda_internal_async_open(*cuda_ctx) || (i >= chunk_end + 64 && ggml_cuda_internal_async_cut(*cuda_ctx)))) {
                     cuda_ctx->q8_1_cache.invalidate_all();
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));

@@ -115,7 +115,8 @@ struct cache_ref {
 
     // ggml_internal_cache_assign: the result for the selected experts ids [n_used, n_tokens] of layer il
     // share: with a share of share_q/65536 of the misses left to the host and n_zero slots for them
-    std::vector<int32_t> assign(int il, const std::vector<int32_t> & ids, int n_tokens, bool share = false, uint32_t share_q = 0, int n_zero = 0) {
+    // defer (with share): the copied misses are left to the host too
+    std::vector<int32_t> assign(int il, const std::vector<int32_t> & ids, int n_tokens, bool share = false, uint32_t share_q = 0, int n_zero = 0, bool defer = false) {
         const int n_ids = (int) ids.size();
         int32_t * map_l = map.data() + il*n_expert;
 
@@ -236,9 +237,9 @@ struct cache_ref {
             const bool    copied = res[n_ids + first[ids[i]]] >= 0;
             res[i]           = s;
             res[2*n_ids + i] = copied || host ? -1 : s;
-            res[3*n_ids + i] = copied ? s : -1;
+            res[3*n_ids + i] = copied && !defer ? s : -1;
             if (share) {
-                res[4*n_ids + i] = host ? ids[i] : -1;
+                res[4*n_ids + i] = host || (copied && defer) ? ids[i] : -1;
             }
         }
 
@@ -445,9 +446,11 @@ static test_result test_fill(ggml_backend_t backend, ggml_backend_dev_t dev, std
 // ggml_internal_cache_assign, ggml_internal_cache_fill of each bank with its result, ggml_internal_cache_book, then a read of the copied rows
 // n_banks: tensors per expert, n_caches: each with its own state, used in turn
 // share_q: if not 0, the assign leaves this share of the misses to the host, in 1/65536, with n_zero slots for them after the cached ones
+// defer: the assign leaves all the misses to the host (with a share, maybe 0), and no round reads the copied rows: the copies of a round
+// run after the open copies of the rounds before it, and the banks are checked at the end
 static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err, int n_expert, int n_layer, int n_slots, int n_used, int n_tokens, int n_banks, int n_caches,
-        uint32_t share_q, int n_zero) {
-    const bool share    = share_q > 0;
+        uint32_t share_q, int n_zero, bool defer = false) {
+    const bool share    = share_q > 0 || defer;
     const int n_planes  = share ? 5 : 4;
     const int n_class   = 8;
     const int n_decay   = 16;
@@ -529,6 +532,7 @@ static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, st
         if (share) {
             rd.slots->op_params[GGML_INTERNAL_OP_PARAMS + 3] = (int32_t) share_q;
             rd.slots->op_params[GGML_INTERNAL_OP_PARAMS + 4] = n_zero;
+            rd.slots->op_params[GGML_INTERNAL_OP_PARAMS + 5] = defer ? 1 : 0;
         }
 
         // all the copies of a round, then the book op, then the read: as many ops as possible run next to each other
@@ -550,11 +554,16 @@ static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, st
         ggml_build_forward_expand(gf, c.lru_last);
 
         // the rows of the selected experts by their slots in the result of the copies, every other round through a reshape of it
-        if (r % 2 == 1) {
-            filled = ggml_reshape_1d(ctx, filled, n_planes*n_ids);
+        if (!defer) {
+            if (r % 2 == 1) {
+                filled = ggml_reshape_1d(ctx, filled, n_planes*n_ids);
+            }
+            rd.rows = ggml_get_rows(ctx, c.banks[r % n_banks], ggml_view_1d(ctx, filled, n_ids, 0));
+            ggml_build_forward_expand(gf, rd.rows);
+        } else {
+            // the copies read the lookup until the end of the graph
+            ggml_set_output(rd.slots);
         }
-        rd.rows = ggml_get_rows(ctx, c.banks[r % n_banks], ggml_view_1d(ctx, filled, n_ids, 0));
-        ggml_build_forward_expand(gf, rd.rows);
 
         rounds.push_back(rd);
     }
@@ -632,7 +641,7 @@ static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, st
             cache & c = caches[rd.ic];
             const std::string at = "run " + std::to_string(run) + ", round " + std::to_string(r) + ": ";
 
-            const std::vector<int32_t> slots = c.ref.assign(rd.il, ids[r], n_tokens, share, share_q, n_zero);
+            const std::vector<int32_t> slots = c.ref.assign(rd.il, ids[r], n_tokens, share, share_q, n_zero, defer);
             if (share) {
                 n_left += std::count_if(slots.begin() + 4*n_ids, slots.end(), [](int32_t e) { return e >= 0; });
             }
@@ -655,7 +664,9 @@ static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, st
             }
 
             ok = ok && check(err, at + "slots", rd.slots, slots);
-            ok = ok && check(err, at + "rows of the selected experts", rd.rows, rows);
+            if (!defer) {
+                ok = ok && check(err, at + "rows of the selected experts", rd.rows, rows);
+            }
         }
 
         for (int ic = 0; ic < n_caches && ok; ic++) {
@@ -885,14 +896,16 @@ static test_case fill_case(ggml_type type, std::array<int64_t, 3> ne, int dim, i
     } };
 }
 
-static test_case cache_case(int n_expert, int n_layer, int n_slots, int n_used, int n_tokens, int n_banks = 1, int n_caches = 1, float share = 0.0f, int n_zero = 0) {
+static test_case cache_case(int n_expert, int n_layer, int n_slots, int n_used, int n_tokens, int n_banks = 1, int n_caches = 1, float share = 0.0f, int n_zero = 0,
+        bool defer = false) {
     const uint32_t share_q = (uint32_t) std::lround(share*65536.0f);
     const std::string name = "cache: n_expert=" + std::to_string(n_expert) + ", n_layer=" + std::to_string(n_layer) +
         ", n_slots=" + std::to_string(n_slots) + ", n_used=" + std::to_string(n_used) + ", n_tokens=" + std::to_string(n_tokens) +
         ", n_banks=" + std::to_string(n_banks) + ", n_caches=" + std::to_string(n_caches) +
-        (share_q > 0 ? ", share=" + std::to_string(share_q) + "/65536, n_zero=" + std::to_string(n_zero) : "");
+        (share_q > 0 || defer ? ", share=" + std::to_string(share_q) + "/65536, n_zero=" + std::to_string(n_zero) : "") +
+        (defer ? ", defer" : "");
     return { name, [=](ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err) {
-        return test_cache(backend, dev, err, n_expert, n_layer, n_slots, n_used, n_tokens, n_banks, n_caches, share_q, n_zero);
+        return test_cache(backend, dev, err, n_expert, n_layer, n_slots, n_used, n_tokens, n_banks, n_caches, share_q, n_zero, defer);
     } };
 }
 
@@ -930,6 +943,13 @@ int main(void) {
         cache_case(300, 1, 16, 8, 2, 1, 1, 0.9f,  2), // fewer slots for the host than experts per token
         cache_case(300, 1, 70, 8, 8, 3, 1, 1.0f,  8),
         cache_case(16,  2, 12, 4, 2, 1, 2, 0.75f, 4),
+
+        // all the misses left to the host, the copies run behind the rounds
+        cache_case(16,  2, 12, 4, 1, 1, 1, 0.0f,  4, true),
+        cache_case(64,  3, 24, 8, 1, 3, 1, 0.0f,  8, true),
+        cache_case(64,  3, 24, 8, 1, 2, 1, 0.5f,  8, true),
+        cache_case(300, 1, 70, 8, 8, 3, 1, 0.25f, 8, true),
+        cache_case(16,  2, 12, 4, 2, 1, 2, 0.0f,  4, true),
 
         host_case(64,   8,  true),
         host_case(301,  5,  true),

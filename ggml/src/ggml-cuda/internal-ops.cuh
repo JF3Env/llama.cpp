@@ -50,6 +50,9 @@ struct ggml_cuda_internal_async {
 // true while such an op did not join, a CUDA graph capture cannot end before
 bool ggml_cuda_internal_async_open(const ggml_backend_cuda_context & ctx);
 
+// join the open copies and book ops, so that a capture can end; false, and no join, while a host call is open
+bool ggml_cuda_internal_async_cut(ggml_backend_cuda_context & ctx);
+
 // before a node is computed: its stream waits for the side ops that the node depends on, for all of them if node is NULL
 void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_tensor * node);
 
