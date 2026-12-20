@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-context.cuh"
 
 void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 void ggml_cuda_lightning_indexer_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * get_rows, bool copy_ids);

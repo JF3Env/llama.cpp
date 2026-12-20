@@ -1,9 +1,13 @@
-#include "common.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
 #include "q8_1-few-store.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
+#include "vecdotq.cuh"
 
 
 static constexpr int DSV4_HC = 4;
@@ -104,7 +108,8 @@ static __global__ void dsv4_hc_comb_f32(
     }
 }
 
-template <bool gated, typename T, int q8_mode = 0>
+// affine: weights = w_scale_out*sigmoid(weights*w_scale_in + w_base) + w_bias_out, the fused MUL -> ADD -> SIGMOID -> SCALE chain
+template <bool gated, bool affine, typename T, int q8_mode = 0>
 static __global__ void dsv4_hc_pre(
         const T * x,
         const T * weights,
@@ -121,6 +126,10 @@ static __global__ void dsv4_hc_pre(
         int64_t sd0,
         int64_t sd1,
         float   scale,
+        const float * w_scale_in,
+        const float * w_base,
+        float w_scale_out,
+        float w_bias_out,
         block_q8_1 * q8_1_dst = nullptr,
         int4 *       few_d4   = nullptr,
         int4 *       few_ds4  = nullptr) {
@@ -139,6 +148,9 @@ static __global__ void dsv4_hc_pre(
             float wv;
             if constexpr (gated) {
                 wv = 1.0f / (1.0f + expf(-ggml_cuda_cast<float>(weights[i0*sw0 + ih*sw1 + it*sw2])));
+            } else if constexpr (affine) {
+                const float v = ggml_cuda_cast<float>(weights[ih*sw0 + it*sw1]) * w_scale_in[0] + w_base[ih];
+                wv = w_scale_out / (1.0f + expf(-v)) + w_bias_out;
             } else {
                 wv = ggml_cuda_cast<float>(weights[ih*sw0 + it*sw1]);
             }
@@ -897,9 +909,15 @@ void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 }
 
 template <typename T>
-static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_q8_1_targets & q8_1_targets = {}) {
-    const ggml_tensor * x       = dst->src[0];
-    const ggml_tensor * weights = dst->src[1];
+static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_q8_1_targets & q8_1_targets = {},
+        const ggml_tensor * weights_scale = nullptr) {
+    const ggml_tensor * x = dst->src[0];
+
+    // when fused, read the raw weights from before the MUL -> ADD -> SIGMOID -> SCALE chain
+    const bool          affine  = weights_scale != nullptr;
+    const ggml_tensor * add     = affine ? weights_scale->src[0]->src[0] : nullptr;
+    const ggml_tensor * mul     = affine ? add->src[0] : nullptr;
+    const ggml_tensor * weights = affine ? mul->src[0] : dst->src[1];
 
     GGML_ASSERT(x->type == dst->type);
     GGML_ASSERT(weights->type == dst->type);
@@ -924,13 +942,15 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     const int64_t sd0 = nbd0 / sizeof(T);
     const int64_t sd1 = nbd1 / sizeof(T);
 
+    GGML_ASSERT(!(gated && affine));
+
     if constexpr (std::is_same_v<T, float>) {
         GGML_ASSERT(q8_1_targets.mmvq == nullptr || (n_embd % QK8_1 == 0 && sd0 == 1 && (n_tokens == 1 || sd1 == n_embd)));
         GGML_ASSERT(!q8_1_targets.has_few() || (n_embd % QK_K == 0 && sd0 == 1 && (n_tokens == 1 || sd1 == n_embd)));
         GGML_ASSERT(!q8_1_targets.has_mmq() || (n_embd % MATRIX_ROW_PADDING == 0 && sd0 == 1 && (n_tokens == 1 || sd1 == n_embd)));
         // Low-token (n_tokens < 8) HC==4 fast path: block_size=64 launches 32 CTAs/token (1 full wave on
         // mid-SM GPUs vs 8 CTAs with bs=256), with unrolled HC=4 loads and REG:20 (eliminating 16x runtime loop bloat).
-        if (n_tokens < 8 && hc == DSV4_HC && sx0 == 1 && sd0 == 1 && (!gated || sw0 == 1)) {
+        if (!affine && n_tokens < 8 && hc == DSV4_HC && sx0 == 1 && sd0 == 1 && (!gated || sw0 == 1)) {
             const int block_size = 64;
             const dim3 block_dims(block_size, 1, 1);
             const dim3 grid_dims((n_embd + block_size - 1) / block_size, (unsigned int) n_tokens, 1);
@@ -962,7 +982,7 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
             }
             return;
         }
-        const bool can_vec4 = (n_tokens >= 8) && (n_embd % 4 == 0) && sx0 == 1 && sd0 == 1 &&
+        const bool can_vec4 = !affine && (n_tokens >= 8) && (n_embd % 4 == 0) && sx0 == 1 && sd0 == 1 &&
             ((uintptr_t) x->data % 16 == 0) && ((uintptr_t) dst->data % 16 == 0) &&
             (sx1 % 4 == 0) && (sx2 % 4 == 0) && (sd1 % 4 == 0) &&
             (!gated || (sw0 == 1 && ((uintptr_t) weights->data % 16 == 0) && (sw1 % 4 == 0) && (sw2 % 4 == 0)));
@@ -1050,55 +1070,69 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     const dim3 grid_dims((n_embd + block_size - 1) / block_size, (unsigned int) std::min<int64_t>(n_tokens, 65535), 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
+    const float * w_scale_in  = affine ? (const float *) mul->src[1]->data : nullptr;
+    const float * w_base      = affine ? (const float *) add->src[1]->data : nullptr;
+    const float   w_scale_out = affine ? ggml_get_op_params_f32(weights_scale, 0) : 1.0f;
+    const float   w_bias_out  = affine ? ggml_get_op_params_f32(weights_scale, 1) : 0.0f;
+
+    // the kernel for the weights (gated, affine or plain) and the Q8_1 outputs
+    auto pick = [&](auto q8_mode) {
+        constexpr int qm = decltype(q8_mode)::value;
+        return gated ? dsv4_hc_pre<true, false, T, qm> : (affine ? dsv4_hc_pre<false, true, T, qm> : dsv4_hc_pre<false, false, T, qm>);
+    };
+
     if constexpr (std::is_same_v<T, float>) {
         if (q8_1_targets.has_mmq()) {
-            auto kernel = gated ? dsv4_hc_pre<true, float, 3> : dsv4_hc_pre<false, float, 3>;
-            ggml_cuda_kernel_launch(kernel, launch_params,
+            ggml_cuda_kernel_launch(pick(std::integral_constant<int, 3>{}), launch_params,
                     (const float *) x->data, (const float *) weights->data, (float *) dst->data,
                     n_embd, hc, n_tokens,
                     sx0, sx1, sx2,
                     sw0, sw1, sw2,
                     sd0, sd1,
-                    scale, (block_q8_1 *) q8_1_targets.mmvq, q8_1_targets.mmq_d4, q8_1_targets.mmq_ds4);
+                    scale, w_scale_in, w_base, w_scale_out, w_bias_out,
+                    (block_q8_1 *) q8_1_targets.mmvq, q8_1_targets.mmq_d4, q8_1_targets.mmq_ds4);
             return;
         }
         if (q8_1_targets.has_few()) {
-            auto kernel = gated ? dsv4_hc_pre<true, float, 2> : dsv4_hc_pre<false, float, 2>;
-            ggml_cuda_kernel_launch(kernel, launch_params,
+            ggml_cuda_kernel_launch(pick(std::integral_constant<int, 2>{}), launch_params,
                     (const float *) x->data, (const float *) weights->data, (float *) dst->data,
                     n_embd, hc, n_tokens,
                     sx0, sx1, sx2,
                     sw0, sw1, sw2,
                     sd0, sd1,
-                    scale, (block_q8_1 *) q8_1_targets.mmvq, q8_1_targets.few_d4, q8_1_targets.few_ds4);
+                    scale, w_scale_in, w_base, w_scale_out, w_bias_out,
+                    (block_q8_1 *) q8_1_targets.mmvq, q8_1_targets.few_d4, q8_1_targets.few_ds4);
             return;
         }
         if (q8_1_targets.mmvq != nullptr) {
-            auto kernel = gated ? dsv4_hc_pre<true, float, 1> : dsv4_hc_pre<false, float, 1>;
-            ggml_cuda_kernel_launch(kernel, launch_params,
+            ggml_cuda_kernel_launch(pick(std::integral_constant<int, 1>{}), launch_params,
                     (const float *) x->data, (const float *) weights->data, (float *) dst->data,
                     n_embd, hc, n_tokens,
                     sx0, sx1, sx2,
                     sw0, sw1, sw2,
                     sd0, sd1,
-                    scale, (block_q8_1 *) q8_1_targets.mmvq, nullptr, nullptr);
+                    scale, w_scale_in, w_base, w_scale_out, w_bias_out,
+                    (block_q8_1 *) q8_1_targets.mmvq, nullptr, nullptr);
             return;
         }
     }
-    auto kernel = gated ? dsv4_hc_pre<true, T, 0> : dsv4_hc_pre<false, T, 0>;
+    auto kernel = pick(std::integral_constant<int, 0>{});
     ggml_cuda_kernel_launch(kernel, launch_params,
             (const T *) x->data, (const T *) weights->data, (T *) dst->data,
             n_embd, hc, n_tokens,
             sx0, sx1, sx2,
             sw0, sw1, sw2,
             sd0, sd1,
-            scale, nullptr, nullptr, nullptr);
+            scale, w_scale_in, w_base, w_scale_out, w_bias_out, nullptr, nullptr, nullptr);
 }
 
-void ggml_cuda_op_dsv4_hc_pre_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_q8_1_targets & q8_1_targets) {
+void ggml_cuda_op_dsv4_hc_pre_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_q8_1_targets & q8_1_targets,
+        const ggml_tensor * weights_scale) {
+    // the fused weights chain is F32 only
+    GGML_ASSERT(weights_scale == nullptr || dst->type == GGML_TYPE_F32);
     switch (dst->type) {
         case GGML_TYPE_F32:
-            dsv4_hc_pre_cuda<float>(ctx, dst, q8_1_targets);
+            dsv4_hc_pre_cuda<float>(ctx, dst, q8_1_targets, weights_scale);
             break;
         case GGML_TYPE_BF16:
             GGML_ASSERT(!q8_1_targets.any());
@@ -1109,10 +1143,10 @@ void ggml_cuda_op_dsv4_hc_pre_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor 
     }
 }
 
-void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst, void * q8_1_dst) {
+void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * weights_scale, void * q8_1_dst) {
     ggml_cuda_q8_1_targets targets = {};
     targets.mmvq = q8_1_dst;
-    ggml_cuda_op_dsv4_hc_pre_q8_1(ctx, dst, targets);
+    ggml_cuda_op_dsv4_hc_pre_q8_1(ctx, dst, targets, weights_scale);
 }
 
 // Only for a single token: the kernel reads the w_up rows once per token, so from 2 tokens on the batched MMVQ/MMQ
