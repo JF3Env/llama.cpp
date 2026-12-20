@@ -147,10 +147,7 @@ static __global__ void k_get_rows_f16_to_f32_vec4(
     ggml_cuda_pdl_sync();
 
     auto cvt_store = [](const uint2 * GGML_CUDA_RESTRICT src4, float4 * GGML_CUDA_RESTRICT dst4, const int64_t idx) {
-        const uint2  raw = src4[idx];
-        const float2 f0  = __half22float2(*reinterpret_cast<const half2 *>(&raw.x));
-        const float2 f1  = __half22float2(*reinterpret_cast<const half2 *>(&raw.y));
-        dst4[idx] = make_float4(f0.x, f0.y, f1.x, f1.y);
+        dst4[idx] = ggml_cuda_unpack4<half>(src4[idx]);
     };
 
     if constexpr (THREADS_PER_ROW > 0) {

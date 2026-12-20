@@ -1157,14 +1157,7 @@ static __global__ void kpool_rms_norm_mul_rope_set_rows_kernel(
         const int nblks   = ncols / QK8_0;
         block_q8_0 * dstc = dst_cache + dst_idxs[pool] * s_dst1;
         for (int b = warp_id; b < nblks; b += nwarps) {
-            const float v    = s_out[b * QK8_0 + lane];
-            const float amax = warp_reduce_max<QK8_0>(fabsf(v));
-            const float d    = amax / ((1 << 7) - 1);
-            const float id   = d ? 1.0f / d : 0.0f;
-            if (lane == 0) {
-                dstc[b].d = d;
-            }
-            dstc[b].qs[lane] = roundf(v * id);
+            ggml_cuda_store_q8_0_warp32(dstc + b, lane, s_out[b * QK8_0 + lane]);
         }
         return;
     } else {

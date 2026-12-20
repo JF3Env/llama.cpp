@@ -304,20 +304,7 @@ static __global__ void cpy_f32_lowp_vec4(const float4 * __restrict__ x4, uint2 *
         return;
     }
     ggml_cuda_pdl_sync();
-    const float4 v = x4[i];
-    uint2 out;
-    if constexpr (std::is_same_v<dst_t, half>) {
-        const half2 h0 = __float22half2_rn(make_float2(v.x, v.y));
-        const half2 h1 = __float22half2_rn(make_float2(v.z, v.w));
-        memcpy(&out.x, &h0, sizeof(out.x));
-        memcpy(&out.y, &h1, sizeof(out.y));
-    } else {
-        const nv_bfloat162 b0 = ggml_cuda_cast<nv_bfloat162>(make_float2(v.x, v.y));
-        const nv_bfloat162 b1 = ggml_cuda_cast<nv_bfloat162>(make_float2(v.z, v.w));
-        memcpy(&out.x, &b0, sizeof(out.x));
-        memcpy(&out.y, &b1, sizeof(out.y));
-    }
-    dst2[i] = out;
+    dst2[i] = ggml_cuda_pack4<dst_t>(x4[i]);
 }
 
 template<typename src_t>
@@ -328,16 +315,7 @@ static __global__ void cpy_lowp_f32_vec4(const uint2 * __restrict__ x2, float4 *
         return;
     }
     ggml_cuda_pdl_sync();
-    const uint2 raw = x2[i];
-    float2 f0, f1;
-    if constexpr (std::is_same_v<src_t, half>) {
-        f0 = __half22float2(*reinterpret_cast<const half2 *>(&raw.x));
-        f1 = __half22float2(*reinterpret_cast<const half2 *>(&raw.y));
-    } else {
-        f0 = ggml_cuda_cast<float2>(*reinterpret_cast<const nv_bfloat162 *>(&raw.x));
-        f1 = ggml_cuda_cast<float2>(*reinterpret_cast<const nv_bfloat162 *>(&raw.y));
-    }
-    dst4[i] = make_float4(f0.x, f0.y, f1.x, f1.y);
+    dst4[i] = ggml_cuda_unpack4<src_t>(x2[i]);
 }
 
 template<typename src_t, typename dst_t>

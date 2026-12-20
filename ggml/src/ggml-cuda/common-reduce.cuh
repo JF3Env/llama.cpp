@@ -355,6 +355,17 @@ static __device__ __forceinline__ uint32_t __hgt2_mask(const half2 a, const half
 }
 #endif // (defined(CUDART_VERSION) && CUDART_VERSION < CUDART_HMASK) || defined(GGML_USE_HIP) || (defined(MUSART_VERSION) && MUSART_VERSION < MUSART_HMASK)
 
+// the warp writes its 32 values (value i in lane i) as one block_q8_0, as quantize_f32_q8_0_block does
+static __device__ __forceinline__ void ggml_cuda_store_q8_0_warp32(block_q8_0 * __restrict__ y, const int lane32, const float xi) {
+    const float amax = warp_reduce_max<QK8_0>(fabsf(xi));
+    const float d    = amax / ((1 << 7) - 1);
+    const float id   = d ? 1.0f / d : 0.0f;
+    if (lane32 == 0) {
+        y->d = d;
+    }
+    y->qs[lane32] = roundf(xi * id);
+}
+
 // Inline bit-exact Q8_1 block emitters matching quantize_q8_1 (for dual-output producer fusion into q8_1_cache).
 static __device__ __forceinline__ void ggml_cuda_store_q8_1_warp32(
         block_q8_1 * __restrict__ y, const int64_t ib, const int lane32, const float xi) {

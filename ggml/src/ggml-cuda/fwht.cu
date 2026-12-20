@@ -306,14 +306,7 @@ static __global__ void fwht_cuda_set_rows_q8_0(
         block_q8_0 * dst_head = dst + dst_row * s1_blk + head * el_w;
 #pragma unroll
         for (int i = 0; i < el_w; ++i) {
-            const float v    = reg[i];
-            const float amax = warp_reduce_max<QK8_0>(fabsf(v));
-            const float d    = amax / ((1 << 7) - 1);
-            const float id   = d ? 1.0f / d : 0.0f;
-            if (lane == 0) {
-                dst_head[i].d = d;
-            }
-            dst_head[i].qs[lane] = roundf(v * id);
+            ggml_cuda_store_q8_0_warp32(dst_head + i, lane, reg[i]);
         }
     }
 }

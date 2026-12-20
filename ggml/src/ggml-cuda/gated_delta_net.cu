@@ -63,13 +63,7 @@ __device__ __forceinline__ float4 gdn_load_state4<float>(const float * ptr, int 
 
 template <>
 __device__ __forceinline__ float4 gdn_load_state4<half>(const half * ptr, int idx4) {
-    const uint2 u = reinterpret_cast<const uint2 *>(ptr)[idx4];
-    half2 h0, h1;
-    memcpy(&h0, &u.x, sizeof(h0));
-    memcpy(&h1, &u.y, sizeof(h1));
-    const float2 f0 = __half22float2(h0);
-    const float2 f1 = __half22float2(h1);
-    return make_float4(f0.x, f0.y, f1.x, f1.y);
+    return ggml_cuda_unpack4<half>(reinterpret_cast<const uint2 *>(ptr)[idx4]);
 }
 
 template <typename state_t>
@@ -82,12 +76,7 @@ __device__ __forceinline__ void gdn_store_state4<float>(float * ptr, int idx4, f
 
 template <>
 __device__ __forceinline__ void gdn_store_state4<half>(half * ptr, int idx4, float4 v) {
-    const half2 h0 = __float22half2_rn(make_float2(v.x, v.y));
-    const half2 h1 = __float22half2_rn(make_float2(v.z, v.w));
-    uint2 u;
-    memcpy(&u.x, &h0, sizeof(h0));
-    memcpy(&u.y, &h1, sizeof(h1));
-    reinterpret_cast<uint2 *>(ptr)[idx4] = u;
+    reinterpret_cast<uint2 *>(ptr)[idx4] = ggml_cuda_pack4<half>(v);
 }
 
 // the scale of rms_norm_f32<float, 32, 1, true> for a row of 128 values, with the same order of the sums

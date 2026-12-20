@@ -137,15 +137,7 @@ static __global__ void k_set_rows_q8_0_warp(const src_t * __restrict__ src0,
     const src_t * src_block = src0 + i01*s01 + i02*s02 + i03*s03 + i00;
     block_q8_0  * dst_block = dst + (dst_row*s1 + i02*s2 + i03*s3) / sizeof(block_q8_0) + i00 / QK8_0;
 
-    const float v    = ggml_cuda_cast<float>(src_block[lane]);
-    const float amax = warp_reduce_max<QK8_0>(fabsf(v));
-    const float d    = amax / ((1 << 7) - 1);
-    const float id   = d ? 1.0f / d : 0.0f;
-
-    if (lane == 0) {
-        dst_block->d = d;
-    }
-    dst_block->qs[lane] = roundf(v * id);
+    ggml_cuda_store_q8_0_warp32(dst_block, lane, ggml_cuda_cast<float>(src_block[lane]));
 }
 #endif
 
@@ -551,15 +543,7 @@ static __global__ void k_set_rows_concat_fill_q8_0_warp(
     ggml_cuda_pdl_lc();
 
     const int64_t col  = blk * QK8_0 + lane;
-    const float   v    = (col < ne_raw) ? src0[row * s01 + col] : fill_val;
-    const float   amax = warp_reduce_max<QK8_0>(fabsf(v));
-    const float   d    = amax / ((1 << 7) - 1);
-    const float   id   = d ? 1.0f / d : 0.0f;
-    block_q8_0 * dst_blk = dst + dst_row * s1 + blk;
-    if (lane == 0) {
-        dst_blk->d = d;
-    }
-    dst_blk->qs[lane] = roundf(v * id);
+    ggml_cuda_store_q8_0_warp32(dst + dst_row * s1 + blk, lane, col < ne_raw ? src0[row * s01 + col] : fill_val);
 }
 
 void ggml_cuda_op_set_rows_concat_fill(
