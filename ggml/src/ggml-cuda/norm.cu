@@ -1252,8 +1252,8 @@ static __device__ __forceinline__ float norm_gate_silu(float x) {
     return x / (1.0f + expf(-x));
 }
 
-// fused RMS_NORM + MUL(weight) + UNARY(SIGMOID|SILU, gate) + MUL (+ optional inline Q8_1)
-template <int block_size, int vpt, float (*gate_op)(float), int q8_mode>
+// fused RMS_NORM + MUL(weight) + UNARY(SIGMOID|SILU, gate) + MUL (+ optional inline Q8_1), 4 columns per thread
+template <int block_size, float (*gate_op)(float), int q8_mode>
 static __global__ void rms_norm_mul_gate_f32_vec4(
         const float * __restrict__ x,
         const float * __restrict__ mul,
@@ -1304,34 +1304,27 @@ static __global__ void rms_norm_mul_gate_f32_vec4(
                 }
             }
 
-            float4 xs[vpt];
-            float4 ws[vpt];
+            const bool active = tid < ncols4;
+            float4 xs;
+            float4 ws;
             float  tmp = 0.0f;
-#pragma unroll
-            for (int k = 0; k < vpt; ++k) {
-                const int i = tid + k * block_size;
-                if (i < ncols4) {
-                    xs[k] = xc[i];
-                    ws[k] = mul4[i];
-                    tmp += xs[k].x * xs[k].x + xs[k].y * xs[k].y + xs[k].z * xs[k].z + xs[k].w * xs[k].w;
-                }
+            if (active) {
+                xs  = xc[tid];
+                ws  = mul4[tid];
+                tmp = xs.x * xs.x + xs.y * xs.y + xs.z * xs.z + xs.w * xs.w;
             }
             tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
             const float scale = rsqrtf(tmp / ncols + eps);
 
-#pragma unroll
-            for (int k = 0; k < vpt; ++k) {
-                const int i = tid + k * block_size;
-                if (i < ncols4) {
-                    const float4 g4 = gc[i];
-                    const float4 r = make_float4(
-                        (scale * xs[k].x * ws[k].x) * gate_op(g4.x),
-                        (scale * xs[k].y * ws[k].y) * gate_op(g4.y),
-                        (scale * xs[k].z * ws[k].z) * gate_op(g4.z),
-                        (scale * xs[k].w * ws[k].w) * gate_op(g4.w));
-                    dc[i] = r;
-                    ggml_cuda_store_q8_1_copies_vec4<q8_mode>(q8_1_dst, row_flat * (ncols / QK8_1) + (i >> 3), tid & 7, tile_d4, tile_ds4, t, t_col4 + i, r);
-                }
+            if (active) {
+                const float4 g4 = gc[tid];
+                const float4 r = make_float4(
+                    (scale * xs.x * ws.x) * gate_op(g4.x),
+                    (scale * xs.y * ws.y) * gate_op(g4.y),
+                    (scale * xs.z * ws.z) * gate_op(g4.z),
+                    (scale * xs.w * ws.w) * gate_op(g4.w));
+                dc[tid] = r;
+                ggml_cuda_store_q8_1_copies_vec4<q8_mode>(q8_1_dst, row_flat * (ncols / QK8_1) + (tid >> 3), tid & 7, tile_d4, tile_ds4, t, t_col4 + tid, r);
             }
 
             if constexpr (block_size > WARP_SIZE) {
@@ -1382,7 +1375,7 @@ static void rms_norm_mul_gate_dispatch(
         const size_t shmem = bs > WARP_SIZE ? 32 * sizeof(float) : 0;
         const ggml_cuda_kernel_launch_params lp(blocks_num, dim3(bs, 1, 1), shmem, stream);
         ggml_cuda_q8_1_dispatch<GGML_CUDA_Q8_1_N_MODES>(q8_1.mode(), [&](auto mode) {
-            ggml_cuda_kernel_launch(rms_norm_mul_gate_f32_vec4<bs, 1, gate_op, decltype(mode)::value>, lp,
+            ggml_cuda_kernel_launch(rms_norm_mul_gate_f32_vec4<bs, gate_op, decltype(mode)::value>, lp,
                 (const float *) x->data, (const float *) norm_w->data, (const float *) gate->data, (float *) dst->data,
                 ncols, nchannels, nsamples, x_s1, x_s2, x_s3, m_s1, m_s2, m_s3, m_nr_fd, m_nc_fd, m_ns_fd,
                 g_s1, g_s2, g_s3, eps, (block_q8_1 *) q8_1.mmvq, q8_1.d4, q8_1.ds4, (int) q8_1.collapse);

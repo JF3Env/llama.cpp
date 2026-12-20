@@ -4,6 +4,52 @@
 #include "ssm-conv.cuh"
 #include "unary.cuh"
 
+// the d_conv weights of row r, with one float4 load if the rows are 4 aligned floats
+template <size_t d_conv>
+static __device__ __forceinline__ void ssm_conv_load_w(float (&w)[d_conv], const float * w_block, const int r, const int stride_w) {
+    if constexpr (d_conv == 4) {
+        if (stride_w == 4 && (((uintptr_t) w_block & 15) == 0)) {
+            const float4 w4 = reinterpret_cast<const float4 *>(w_block)[r];
+            w[0] = w4.x;
+            w[1] = w4.y;
+            w[2] = w4.z;
+            w[3] = w4.w;
+            return;
+        }
+    }
+#pragma unroll
+    for (size_t j = 0; j < d_conv; j++) {
+        w[j] = w_block[r * stride_w + j];
+    }
+}
+
+// store_y(i, b + sum_j x_at(i + j)*w[j]) for i in [i0, i1), a window of d_conv values slides over x
+template <size_t d_conv, typename idx_t, typename x_at_t, typename store_y_t>
+static __device__ __forceinline__ void ssm_conv_rows(
+        const float (&w)[d_conv], const float b, const idx_t i0, const idx_t i1, const x_at_t & x_at, const store_y_t & store_y) {
+    if (i0 >= i1) {
+        return;
+    }
+    float x[d_conv];
+#pragma unroll
+    for (size_t j = 0; j < d_conv - 1; j++) {
+        x[j] = x_at(i0 + j);
+    }
+    for (idx_t i = i0; i < i1; i++) {
+        x[d_conv - 1] = x_at(i + d_conv - 1);
+        float sumf = b;
+#pragma unroll
+        for (size_t j = 0; j < d_conv; j++) {
+            sumf = fmaf(x[j], w[j], sumf);
+        }
+        store_y(i, sumf);
+#pragma unroll
+        for (size_t j = 0; j < d_conv - 1; j++) {
+            x[j] = x[j + 1];
+        }
+    }
+}
+
 // T: the type of the input and the result, the weights and the bias are F32
 template <typename T, bool apply_silu, size_t split_d_inner, size_t d_conv>
 static __global__ void ssm_conv(const T * src0_ptr, const float * src1_ptr,
@@ -29,52 +75,15 @@ static __global__ void ssm_conv(const T * src0_ptr, const float * src1_ptr,
     const int stride_w = src1_nb1 / sizeof(float);
     const int stride_y = dst_nb1 / sizeof(T);
 
-    float x[d_conv];
     float w[d_conv];
-
     ggml_cuda_pdl_sync();
-    if constexpr (d_conv == 4) {
-        if (stride_w == 4 && (((uintptr_t) w_block & 15) == 0)) {
-            const float4 w4 = reinterpret_cast<const float4 *>(w_block)[tid];
-            w[0] = w4.x;
-            w[1] = w4.y;
-            w[2] = w4.z;
-            w[3] = w4.w;
-        } else {
-#pragma unroll
-            for (size_t j = 0; j < d_conv; j++) {
-                w[j] = w_block[tid * stride_w + j];
-            }
-        }
-    } else {
-#pragma unroll
-        for (size_t j = 0; j < d_conv; j++) {
-            w[j] = w_block[tid * stride_w + j];
-        }
-    }
+    ssm_conv_load_w(w, w_block, tid, stride_w);
 
-    const float b = bias != nullptr ? bias[bidy * split_d_inner + tid] : 0.0f;
-
-    if (n_t > 0) {
-        const T * x_row = x_block + (int64_t) tid * stride_x;
-#pragma unroll
-        for (size_t j = 0; j < d_conv - 1; j++) {
-            x[j] = ggml_cuda_cast<float>(x_row[j]);
-        }
-        for (int64_t i = 0; i < n_t; i++) {
-            x[d_conv - 1] = ggml_cuda_cast<float>(x_row[i + d_conv - 1]);
-            float sumf = b;
-#pragma unroll
-            for (size_t j = 0; j < d_conv; j++) {
-                sumf = fmaf(x[j], w[j], sumf);
-            }
-            y_block[i * stride_y + tid] = ggml_cuda_cast<T>(apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf);
-#pragma unroll
-            for (size_t j = 0; j < d_conv - 1; j++) {
-                x[j] = x[j + 1];
-            }
-        }
-    }
+    const float b     = bias != nullptr ? bias[bidy * split_d_inner + tid] : 0.0f;
+    const T *   x_row = x_block + (int64_t) tid * stride_x;
+    ssm_conv_rows(w, b, (int64_t) 0, n_t,
+        [&](const int64_t k) { return ggml_cuda_cast<float>(x_row[k]); },
+        [&](const int64_t i, const float sumf) { y_block[i * stride_y + tid] = ggml_cuda_cast<T>(apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf); });
 }
 
 template <typename T, bool apply_silu, size_t split_d_inner, size_t d_conv, int64_t split_n_t>
@@ -132,48 +141,13 @@ static __global__ void ssm_conv_long_token(const T * __restrict__ src0, const fl
     const int t_end = min(local_n_t, t_start + tokens_per_warp);
 
     float w[d_conv];
-    if constexpr (d_conv == 4) {
-        if (stride_w == 4 && (((uintptr_t) w_block & 15) == 0)) {
-            const float4 w4 = reinterpret_cast<const float4 *>(w_block)[lane];
-            w[0] = w4.x;
-            w[1] = w4.y;
-            w[2] = w4.z;
-            w[3] = w4.w;
-        } else {
-#pragma unroll
-            for (size_t j = 0; j < d_conv; j++) {
-                w[j] = w_block[lane * stride_w + j];
-            }
-        }
-    } else {
-#pragma unroll
-        for (size_t j = 0; j < d_conv; j++) {
-            w[j] = w_block[lane * stride_w + j];
-        }
-    }
+    ssm_conv_load_w(w, w_block, lane, stride_w);
 
     const float   b     = bias != nullptr ? bias[bidy * split_d_inner + lane] : 0.0f;
     const float * s_col = smem + lane * smem_stride;
-
-    float x[d_conv];
-#pragma unroll
-    for (size_t j = 0; j < d_conv - 1; j++) {
-        x[j] = s_col[t_start + j];
-    }
-
-    for (int t = t_start; t < t_end; t++) {
-        x[d_conv - 1] = s_col[t + d_conv - 1];
-        float sumf = b;
-#pragma unroll
-        for (size_t j = 0; j < d_conv; j++) {
-            sumf = fmaf(x[j], w[j], sumf);
-        }
-        y_block[(int64_t) t * stride_y + lane] = ggml_cuda_cast<T>(apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf);
-#pragma unroll
-        for (size_t j = 0; j < d_conv - 1; j++) {
-            x[j] = x[j + 1];
-        }
-    }
+    ssm_conv_rows(w, b, t_start, t_end,
+        [&](const int k) { return s_col[k]; },
+        [&](const int t, const float sumf) { y_block[(int64_t) t * stride_y + lane] = ggml_cuda_cast<T>(apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf); });
 }
 
 // the arithmetic of ssm_conv<float, true, ...>, column k of [window | x] is read from where it is stored
@@ -195,14 +169,9 @@ static __global__ void ssm_conv_state_f32(const ggml_cuda_ssm_conv_state args, c
     const float * s_seq   = args.state + bidx * args.state_ss + c * args.state_sc;
     const float * x_seq   = args.x + bidx * args.x_ss + c;
 
-    float x[d_conv] = { 0.0f };
-    float w[d_conv] = { 0.0f };
-
+    float w[d_conv];
     ggml_cuda_pdl_sync();
-#pragma unroll
-    for (size_t j = 0; j < d_conv; j++) {
-        w[j] = w_block[tid * stride_w + j];
-    }
+    ssm_conv_load_w(w, w_block, tid, stride_w);
 
     // the store can write the columns of the window, read them first
     float win[d_conv - 1];
@@ -216,25 +185,7 @@ static __global__ void ssm_conv_state_f32(const ggml_cuda_ssm_conv_state args, c
         return k < (int64_t) d_conv - 1 ? win[k] : x_seq[(k - ((int64_t) d_conv - 1)) * args.x_st];
     };
 
-    if (n_t > 0) {
-#pragma unroll
-        for (size_t j = 0; j < d_conv - 1; j++) {
-            x[j] = win[j];
-        }
-        for (int64_t i = 0; i < n_t; i++) {
-            x[d_conv - 1] = col(i + d_conv - 1);
-            float sumf = 0.0f;
-#pragma unroll
-            for (size_t j = 0; j < d_conv; j++) {
-                sumf = fmaf(x[j], w[j], sumf);
-            }
-            y_block[i * stride_y + tid] = ggml_cuda_op_silu_single(sumf);
-#pragma unroll
-            for (size_t j = 0; j < d_conv - 1; j++) {
-                x[j] = x[j + 1];
-            }
-        }
-    }
+    ssm_conv_rows(w, 0.0f, (int64_t) 0, n_t, col, [&](const int64_t i, const float sumf) { y_block[i * stride_y + tid] = ggml_cuda_op_silu_single(sumf); });
 
     float *       store = args.store + bidx * args.store_ss + c * args.store_sc;
     const int64_t first = (int64_t) d_conv - 1 + n_t - args.n_dst;

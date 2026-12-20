@@ -1130,23 +1130,27 @@ static __global__ void kpool_rms_norm_mul_rope_set_rows_kernel(
     tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
     const float norm_scale = rsqrtf(tmp / ncols + eps);
 
+    float y0 = 0.0f;
+    float y1 = 0.0f;
+    if (active) {
+        y0 = norm_scale * v0 * norm_w[ix0];
+        y1 = norm_scale * v1 * norm_w[ix1];
+        if (i0 < n_dims) {
+            const int pos_idx = is_mrope ? rope_mrope_pos_idx(i0, pool, n_new, sections, is_imrope) : pool;
+            const float theta_base  = pos[pos_idx] * powf(theta_scale, i0 / 2.0f);
+            const float freq_factor = has_ff ? freq_factors[i0 / 2] : 1.0f;
+            float cos_theta;
+            float sin_theta;
+            rope_yarn<true>(theta_base / freq_factor, freq_scale, corr_dims, i0, ext_factor, attn_factor, cos_theta, sin_theta);
+            const float x0 = y0;
+            y0 = x0 * cos_theta - y1 * sin_theta;
+            y1 = x0 * sin_theta + y1 * cos_theta;
+        }
+    }
+
     if constexpr (std::is_same_v<T, block_q8_0>) {
         float * s_out = s_sum + (block_size > WARP_SIZE ? 32 : 0);
         if (active) {
-            const float x0 = norm_scale * v0 * norm_w[ix0];
-            const float x1 = norm_scale * v1 * norm_w[ix1];
-            float y0 = x0;
-            float y1 = x1;
-            if (i0 < n_dims) {
-                const int pos_idx = is_mrope ? rope_mrope_pos_idx(i0, pool, n_new, sections, is_imrope) : pool;
-                const float theta_base  = pos[pos_idx] * powf(theta_scale, i0 / 2.0f);
-                const float freq_factor = has_ff ? freq_factors[i0 / 2] : 1.0f;
-                float cos_theta;
-                float sin_theta;
-                rope_yarn<true>(theta_base / freq_factor, freq_scale, corr_dims, i0, ext_factor, attn_factor, cos_theta, sin_theta);
-                y0 = x0 * cos_theta - x1 * sin_theta;
-                y1 = x0 * sin_theta + x1 * cos_theta;
-            }
             s_out[ix0] = y0;
             s_out[ix1] = y1;
         }
@@ -1159,32 +1163,10 @@ static __global__ void kpool_rms_norm_mul_rope_set_rows_kernel(
         for (int b = warp_id; b < nblks; b += nwarps) {
             ggml_cuda_store_q8_0_warp32(dstc + b, lane, s_out[b * QK8_0 + lane]);
         }
-        return;
-    } else {
-        if (!active) {
-            return;
-        }
-
-        const float x0 = norm_scale * v0 * norm_w[ix0];
-        const float x1 = norm_scale * v1 * norm_w[ix1];
-
+    } else if (active) {
         T * dstc = dst_cache + dst_idxs[pool] * s_dst1;
-        if (i0 >= n_dims) {
-            dstc[ix0] = ggml_cuda_cast<T>(x0);
-            dstc[ix1] = ggml_cuda_cast<T>(x1);
-            return;
-        }
-
-        const int pos_idx = is_mrope ? rope_mrope_pos_idx(i0, pool, n_new, sections, is_imrope) : pool;
-        const float theta_base  = pos[pos_idx] * powf(theta_scale, i0 / 2.0f);
-        const float freq_factor = has_ff ? freq_factors[i0 / 2] : 1.0f;
-
-        float cos_theta;
-        float sin_theta;
-        rope_yarn<true>(theta_base / freq_factor, freq_scale, corr_dims, i0, ext_factor, attn_factor, cos_theta, sin_theta);
-
-        dstc[ix0] = ggml_cuda_cast<T>(x0 * cos_theta - x1 * sin_theta);
-        dstc[ix1] = ggml_cuda_cast<T>(x0 * sin_theta + x1 * cos_theta);
+        dstc[ix0] = ggml_cuda_cast<T>(y0);
+        dstc[ix1] = ggml_cuda_cast<T>(y1);
     }
 }
 

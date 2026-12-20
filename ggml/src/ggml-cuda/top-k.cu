@@ -342,14 +342,7 @@ static __global__ void top_k_block_radix_kernel(
             int wsum = 0;
             if (tid < NBINS) {
                 c    = s_hist[255 - tid];
-                wsum = c;
-#pragma unroll
-                for (int off = 1; off < 32; off <<= 1) {
-                    const int v = ggml_cuda_shfl_up(wsum, off, 32);
-                    if (lane >= off) {
-                        wsum += v;
-                    }
-                }
+                wsum = warp_prefix_inclusive_sum<int, 32>(c);
                 if (lane == 31) {
                     s_warp[warp] = wsum;
                 }
@@ -357,15 +350,8 @@ static __global__ void top_k_block_radix_kernel(
             __syncthreads();
 
             if (warp == 0) {
-                const int wc = (lane < BIN_WARPS) ? s_warp[lane] : 0;
-                int wscan = wc;
-#pragma unroll
-                for (int off = 1; off < BIN_WARPS; off <<= 1) {
-                    const int v = ggml_cuda_shfl_up(wscan, off, 32);
-                    if (lane >= off) {
-                        wscan += v;
-                    }
-                }
+                const int wc    = (lane < BIN_WARPS) ? s_warp[lane] : 0;
+                const int wscan = warp_prefix_inclusive_sum<int, 32>(wc);
                 if (lane < BIN_WARPS) {
                     s_warp[lane] = wscan - wc;
                 }

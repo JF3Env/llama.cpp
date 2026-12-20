@@ -577,15 +577,8 @@ static __device__ __forceinline__ void gdn_c16_stage_chunk(
         s.k.store2(t, d + 2, make_float2(k.z, k.w));
     }
     if (warp == 0) {
-        float       g    = lane < valid ? a.g[goff + (t0 + lane) * a.sb2] : 0.f;
+        const float g    = warp_prefix_inclusive_sum<float, C>(lane < valid ? a.g[goff + (t0 + lane) * a.sb2] : 0.f);
         const float beta = lane < valid ? a.beta[goff + (t0 + lane) * a.sb2] : 0.f;
-#pragma unroll
-        for (int offset = 1; offset < C; offset *= 2) {
-            const float previous = ggml_cuda_shfl_up(g, offset, warp_size);
-            if (lane >= offset) {
-                g += previous;
-            }
-        }
         if (lane < C) {
             s.prefix[lane] = g;
             s.beta[lane]   = beta;
