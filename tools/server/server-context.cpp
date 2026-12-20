@@ -606,6 +606,15 @@ struct server_slot {
         generated_token_probs.push_back(token);
     }
 
+    const llama_tokens & get_spec_prompt() {
+        if (!prompt.tokens.has_mtmd) {
+            return prompt.tokens.get_tokens();
+        }
+
+        spec_prompt = prompt.tokens.get_text_tokens();
+        return spec_prompt;
+    }
+
     int get_n_draft_max() const {
         GGML_ASSERT(task);
 
@@ -3909,8 +3918,6 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
-
                         const bool spec_reject = slot.use_spec_rejection();
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
@@ -3918,7 +3925,7 @@ private:
                             /* .n_max    = */ n_draft_max,
                             /* .pos0     = */ slot.prompt.tokens.pos_next(),
                             /* .id_last  = */ slot.sampled,
-                            /* .prompt   = */ &slot.spec_prompt,
+                            /* .prompt   = */ &slot.get_spec_prompt(),
                             /* .result   = */ &slot.spec_draft,
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
@@ -4860,7 +4867,7 @@ private:
                 slot.state = SLOT_STATE_GENERATING;
 
                 if (slot.can_speculate()) {
-                    common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+                    common_speculative_begin(spec.get(), slot.id, slot.get_spec_prompt());
                 }
             } else if (slot.state != SLOT_STATE_GENERATING) {
                 return;
