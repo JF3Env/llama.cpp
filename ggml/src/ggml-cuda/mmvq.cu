@@ -1686,7 +1686,7 @@ static __global__ void mul_mat_vec_q(
 
 
     // Half-warp-per-row fast path (16 threads/row, zero barriers):
-    // When hw_unroll == 2 (!has_fusion for IQ* and Q4_K/Q5_K), each half-warp computes 2 contiguous rows
+    // When hw_unroll == 2 (!has_fusion, Q4_K/Q5_K), each half-warp computes 2 contiguous rows
     // reusing hoisted Q8_1 activations in registers and writing float2, cutting y loads 2x while preserving full SM occupancy.
     constexpr int k_threads = qi / vdr;
     if constexpr (half_warp && small_k && ncols_dst == 1 && rows_per_cuda_block == 2 * nwarps && warp_size == 32 && k_threads <= 16) {
@@ -1707,25 +1707,13 @@ static __global__ void mul_mat_vec_q(
             float acc1 = 0.0f;
             if (kbx < blocks_per_row_x) {
                 const int kby = kbx * (qk / QK8_1);
-                if constexpr (mmvq_iq_smem_lut_words<type>() > 0) {
-                    const uint32_t * lut_ptr = mmvq_iq_global_lut<type>();
-                    int u[8];
-                    float2 ds;
-                    int sumy_iq1m[4];
-                    mmvq_load_q8_1_for_iq<type>(y, kby, kqs, u, ds, sumy_iq1m);
-                    acc0 = mmvq_vec_dot_iq_smem_u<type>(vx, u, ds, sumy_iq1m, kbx_base + row_base*stride_row_x + kbx, kqs, lut_ptr);
-                    if (uint32_t(row_base + 1) < nrows_dst) {
-                        acc1 = mmvq_vec_dot_iq_smem_u<type>(vx, u, ds, sumy_iq1m, kbx_base + (row_base + 1)*stride_row_x + kbx, kqs, lut_ptr);
-                    }
-                } else {
-                    int   u[2 * QR4_K];
-                    int   sumu[QR4_K];
-                    float d8[QR4_K];
-                    mmvq_load_q8_1_for_q45_K<type>(&y[kby], kqs, u, sumu, d8);
-                    acc0 = mmvq_vec_dot_q45_K_u<type>(vx, u, sumu, d8, kbx_base + row_base*stride_row_x + kbx, kqs);
-                    if (uint32_t(row_base + 1) < nrows_dst) {
-                        acc1 = mmvq_vec_dot_q45_K_u<type>(vx, u, sumu, d8, kbx_base + (row_base + 1)*stride_row_x + kbx, kqs);
-                    }
+                int   u[2 * QR4_K];
+                int   sumu[QR4_K];
+                float d8[QR4_K];
+                mmvq_load_q8_1_for_q45_K<type>(&y[kby], kqs, u, sumu, d8);
+                acc0 = mmvq_vec_dot_q45_K_u<type>(vx, u, sumu, d8, kbx_base + row_base*stride_row_x + kbx, kqs);
+                if (uint32_t(row_base + 1) < nrows_dst) {
+                    acc1 = mmvq_vec_dot_q45_K_u<type>(vx, u, sumu, d8, kbx_base + (row_base + 1)*stride_row_x + kbx, kqs);
                 }
             }
             acc0 = warp_reduce_sum<hw_size, true>(acc0);

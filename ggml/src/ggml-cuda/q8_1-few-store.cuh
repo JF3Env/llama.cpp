@@ -406,10 +406,6 @@ bool ggml_cuda_op_dsv4_hc_post_rms_norm_mul_shexp_q8_1(ggml_backend_cuda_context
         const ggml_cuda_q8_1_targets & q8_1_targets);
 void ggml_cuda_op_swiglu_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_q8_1_targets & q8_1_targets);
 void ggml_cuda_op_unary_mul_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node, const ggml_cuda_q8_1_targets & q8_1_targets);
-void ggml_cuda_op_unary_mul_strided_cont_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * cont_src,
-        ggml_tensor * unary_node, ggml_tensor * mul_node, int64_t ne0_2d, int64_t nb01_2d,
-        const ggml_cuda_q8_1_targets & q8_1_targets);
-void ggml_cuda_op_add_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_q8_1_targets & q8_1_targets);
 
 void ggml_cuda_op_dot_sigmoid_bcast_mul_add(
         ggml_backend_cuda_context & ctx, const ggml_tensor * w_gate, const ggml_tensor * x,

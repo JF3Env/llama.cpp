@@ -1754,15 +1754,6 @@ bool ggml_cuda_op_dsv4_hc_post_rms_norm_mul_q8_1(ggml_backend_cuda_context & ctx
     return true;
 }
 
-bool ggml_cuda_op_dsv4_hc_post_rms_norm_mul(ggml_backend_cuda_context & ctx,
-        ggml_tensor * hc_post_dst, const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out,
-        const ggml_tensor * rms_node, const ggml_tensor * norm_w, ggml_tensor * norm_dst,
-        void * q8_1_dst) {
-    ggml_cuda_q8_1_targets targets = {};
-    targets.mmvq = q8_1_dst;
-    return ggml_cuda_op_dsv4_hc_post_rms_norm_mul_q8_1(ctx, hc_post_dst, gate_scale_in, gate_scale_out, rms_node, norm_w, norm_dst, targets);
-}
-
 bool ggml_cuda_op_dsv4_hc_post_rms_norm_mul_shexp_q8_1(ggml_backend_cuda_context & ctx,
         const ggml_tensor * w_gate, const ggml_tensor * x_in, const ggml_tensor * gate_in,
         const ggml_tensor * shexp, const ggml_tensor * moe_out,

@@ -78,23 +78,6 @@ static __global__ void cpy_vec4_2d_to_1d(
     *dst = *src;
 }
 
-static __global__ void cpy_vec4_1d_to_2d(
-        const char * cx, char * cdst, const uint32_t n_vec,
-        const uint3 fd_ne10, const int64_t nb11) {
-    ggml_cuda_pdl_lc();
-    const uint32_t idx = blockDim.x * blockIdx.x + threadIdx.x;
-    if (idx >= n_vec) {
-        return;
-    }
-
-    const uint2 d1 = fast_div_modulo(idx, fd_ne10);
-    const uint4 * src = (const uint4 *) cx + idx;
-    uint4 * dst = (uint4 *) (cdst + (int64_t) d1.x * nb11) + d1.y;
-
-    ggml_cuda_pdl_sync();
-    *dst = *src;
-}
-
 static __global__ void cpy_vec4_4d(
         const char * cx, char * cdst, const uint32_t n_vec,
         const uint3 fd_ne00, const uint3 fd_ne01, const uint3 fd_ne02,
@@ -434,9 +417,6 @@ static void ggml_cpy_scalar_cuda(
                     if (s0.ndims <= 2 && s1.ndims == 1) {
                         ggml_cuda_kernel_launch(cpy_vec4_2d_to_1d, launch_params,
                             cx, cdst, (uint32_t) n_vec, init_fastdiv_values(s0_ne0_vec), s0.nb[1]);
-                    } else if (s0.ndims == 1 && s1.ndims <= 2) {
-                        ggml_cuda_kernel_launch(cpy_vec4_1d_to_2d, launch_params,
-                            cx, cdst, (uint32_t) n_vec, init_fastdiv_values(s1_ne0_vec), s1.nb[1]);
                     } else {
                         ggml_cuda_kernel_launch(cpy_vec4_4d, launch_params,
                             cx, cdst, (uint32_t) n_vec,

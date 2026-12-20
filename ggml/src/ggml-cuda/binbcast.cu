@@ -3,7 +3,6 @@
 #include "common-fastdiv.cuh"
 #include "binbcast.cuh"
 #include "convert.cuh"
-#include "q8_1-few-store.cuh"
 #include <cstdint>
 #include <utility>
 
@@ -58,41 +57,6 @@ static __global__ void k_bin_contig_f32_vec4(
         r.w = bin_op(r.w, b.w);
     }
     dst[i] = r;
-}
-
-template <float (*bin_op)(const float, const float), bool is_mmq = false>
-static __global__ void k_bin_contig_f32_vec4_q8_1(
-        const float4 * src0,
-        const float4 * src1,
-        float4 *       dst,
-        block_q8_1 * __restrict__ q8_1_dst,
-        int4 * __restrict__ few_d4,
-        int4 * __restrict__ few_ds4,
-        const uint32_t n4_row,
-        const uint32_t nrows) {
-    ggml_cuda_pdl_lc();
-    const uint32_t col4 = blockDim.x * blockIdx.x + threadIdx.x;
-    if (col4 >= n4_row) {
-        return;
-    }
-    const uint32_t row  = blockIdx.y;
-    const uint32_t idx4 = row * n4_row + col4;
-    ggml_cuda_pdl_sync();
-    const float4 a = src0[idx4];
-    const float4 b = src1[idx4];
-    const float4 r = make_float4(bin_op(a.x, b.x), bin_op(a.y, b.y), bin_op(a.z, b.z), bin_op(a.w, b.w));
-    dst[idx4] = r;
-    if (q8_1_dst != nullptr) {
-        ggml_cuda_store_q8_1_vec4(q8_1_dst, idx4 >> 3, threadIdx.x & 7, r);
-    }
-    if (few_d4 != nullptr || few_ds4 != nullptr) {
-        if constexpr (is_mmq) {
-            ggml_cuda_store_mmq_vec4(few_d4, few_ds4, col4, row, 0, n4_row >> 5, nrows, r);
-        } else {
-            ggml_cuda_store_mmq_few_vec4(
-                few_d4, few_ds4, col4, row, 0, n4_row >> 6, (nrows + GGML_CUDA_Q8_1_FEW_NCOLS - 1) >> 3, nrows, r);
-        }
-    }
 }
 
 template <float (*bin_op)(const float, const float),
@@ -550,37 +514,6 @@ void ggml_cuda_op_repeat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
 void ggml_cuda_op_add(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_op_bin_bcast<bin_bcast_cuda<op_add>>(dst->src[0], dst->src[1], dst, dst->src[0]->data, dst->src[1]->data, dst->data, ctx.stream());
-}
-
-void ggml_cuda_op_add_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_q8_1_targets & q8_1_targets) {
-    const ggml_tensor * src0 = dst->src[0];
-    const ggml_tensor * src1 = dst->src[1];
-    const int64_t k = ggml_nelements(dst);
-    GGML_ASSERT(src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
-    GGML_ASSERT(ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst));
-    GGML_ASSERT(ggml_are_same_shape(dst, src0) && ggml_are_same_shape(dst, src1));
-    GGML_ASSERT(k > 0 && k <= INT32_MAX && (k % 4) == 0);
-    GGML_ASSERT((((uintptr_t) src0->data | (uintptr_t) src1->data | (uintptr_t) dst->data) & 15u) == 0);
-
-    const bool is_mmq = q8_1_targets.has_mmq();
-    const uint32_t n4_row = (uint32_t) (is_mmq ? (q8_1_targets.mmq_ne10 / 4) : (q8_1_targets.has_few() ? (q8_1_targets.few_ne10 / 4) : (k / 4)));
-    const uint32_t nrows  = (uint32_t) (is_mmq ? q8_1_targets.mmq_ne11 : (q8_1_targets.has_few() ? q8_1_targets.few_ne11 : 1));
-    GGML_ASSERT(!q8_1_targets.has_few() || (q8_1_targets.few_ne10 % QK_K == 0 && q8_1_targets.few_ne10 * q8_1_targets.few_ne11 == k));
-    GGML_ASSERT(!is_mmq || (q8_1_targets.mmq_ne10 % MATRIX_ROW_PADDING == 0 && q8_1_targets.mmq_ne10 * q8_1_targets.mmq_ne11 == k));
-    GGML_ASSERT(q8_1_targets.mmvq == nullptr || k % MATRIX_ROW_PADDING == 0);
-
-    const uint32_t bs = n4_row <= 1024 ? 128 : 256;
-    const dim3 grid((n4_row + bs - 1) / bs, nrows, 1);
-    const ggml_cuda_kernel_launch_params launch_params(grid, dim3(bs, 1, 1), 0, ctx.stream());
-    if (is_mmq) {
-        ggml_cuda_kernel_launch(k_bin_contig_f32_vec4_q8_1<op_add, true>, launch_params,
-            (const float4 *) src0->data, (const float4 *) src1->data, (float4 *) dst->data,
-            (block_q8_1 *) q8_1_targets.mmvq, q8_1_targets.mmq_d4, q8_1_targets.mmq_ds4, n4_row, nrows);
-    } else {
-        ggml_cuda_kernel_launch(k_bin_contig_f32_vec4_q8_1<op_add, false>, launch_params,
-            (const float4 *) src0->data, (const float4 *) src1->data, (float4 *) dst->data,
-            (block_q8_1 *) q8_1_targets.mmvq, q8_1_targets.few_d4, q8_1_targets.few_ds4, n4_row, nrows);
-    }
 }
 
 void ggml_cuda_op_sub(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

@@ -6,7 +6,6 @@
 #include "ggml-cuda/common-math.cuh"
 #include "ggml.h"
 #include "rope.cuh"
-#include "q8_1-few-store.cuh"
 
 struct rope_corr_dims {
     float v[2];
@@ -1244,6 +1243,7 @@ void ggml_cuda_op_kpool_rms_norm_mul_rope_set_rows(
         const ggml_tensor * rope, ggml_tensor * set_rows) {
     GGML_ASSERT(src_cache->type == GGML_TYPE_F16 || src_cache->type == GGML_TYPE_F32 || src_cache->type == GGML_TYPE_Q8_0);
     GGML_ASSERT(set_rows->type  == GGML_TYPE_F16 || set_rows->type  == GGML_TYPE_F32 || set_rows->type  == GGML_TYPE_Q8_0);
+    GGML_ASSERT((src_cache->type == GGML_TYPE_Q8_0) == (set_rows->type == GGML_TYPE_Q8_0));
     GGML_ASSERT(src_idxs->type  == GGML_TYPE_I32);
     GGML_ASSERT(set_rows->src[1]->type == GGML_TYPE_I64);
     GGML_ASSERT(norm_w->type == GGML_TYPE_F32 && ggml_is_contiguous(norm_w));
@@ -1302,9 +1302,11 @@ void ggml_cuda_op_kpool_rms_norm_mul_rope_set_rows(
         kpool_rms_norm_mul_rope_set_rows_launch((const half *) src_cache->data, src_idxs_d, (float *) set_rows->data, dst_idxs_d,
             norm_w_d, pos_d, ff_d, ncols, n_new, kpool, s_src1, s_dst1, scale_val, eps, n_dims,
             freq_scale, freq_base, ext_factor, attn_factor, corr_dims, sections, is_neox, is_mrope, is_imrope, stream);
-    } else {
+    } else if (src_cache->type == GGML_TYPE_F32 && set_rows->type == GGML_TYPE_F16) {
         kpool_rms_norm_mul_rope_set_rows_launch((const float *) src_cache->data, src_idxs_d, (half *) set_rows->data, dst_idxs_d,
             norm_w_d, pos_d, ff_d, ncols, n_new, kpool, s_src1, s_dst1, scale_val, eps, n_dims,
             freq_scale, freq_base, ext_factor, attn_factor, corr_dims, sections, is_neox, is_mrope, is_imrope, stream);
+    } else {
+        GGML_ABORT("unsupported kpool cache types");
     }
 }

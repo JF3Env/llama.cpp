@@ -3080,22 +3080,6 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         ggml_cuda_op_swiglu(*cuda_ctx, node, nullptr);
                     }
                     ok = true;
-                } else if (node->op == GGML_OP_ADD && node->type == GGML_TYPE_F32 &&
-                        node->src[0]->type == GGML_TYPE_F32 && node->src[1]->type == GGML_TYPE_F32 &&
-                        ggml_is_contiguous(node) && ggml_is_contiguous(node->src[0]) && ggml_is_contiguous(node->src[1]) &&
-                        ggml_are_same_shape(node, node->src[0]) && ggml_are_same_shape(node, node->src[1]) &&
-                        (((uintptr_t) node->data | (uintptr_t) node->src[0]->data | (uintptr_t) node->src[1]->data) & 15u) == 0 &&
-                        ggml_nelements(node) > 0 && ggml_nelements(node) <= INT32_MAX &&
-                        (node->ne[0] % QK_K == 0 || ggml_nelements(node) % MATRIX_ROW_PADDING == 0)) {
-                    const ggml_cuda_q8_1_targets q8_1_targets = ggml_cuda_q8_1_try_acquire_producer_targets(
-                        cuda_ctx, cgraph, i, node, /*require_pad_multiple=*/true,
-                        GGML_CUDA_Q8_1_FEW_ANY_2D, /*allow_few_3d=*/false);
-                    if (q8_1_targets.any()) {
-                        ggml_cuda_op_add_q8_1(*cuda_ctx, node, q8_1_targets);
-                    } else {
-                        ggml_cuda_op_add(*cuda_ctx, node);
-                    }
-                    ok = true;
                 } else {
                     ok = ggml_cuda_compute_forward(*cuda_ctx, node);
                 }

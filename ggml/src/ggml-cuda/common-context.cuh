@@ -473,13 +473,6 @@ struct ggml_cuda_q8_1_cache {
         invalidate_range(lo, hi);
     }
 
-    void on_nodes_written(ggml_tensor * const * nodes, int count) {
-        for (int i = 0; i < count; ++i) {
-            on_node_written(nodes[i]);
-        }
-        clear_just_produced();
-    }
-
     bool ensure_mmvq_alloc() {
         if (mmvq_base != nullptr) {
             return true;

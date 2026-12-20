@@ -3725,7 +3725,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 ggml_are_same_shape(shexp, add_node) &&
                 gate_in->ne[0] == 1 && ggml_nrows(gate_in) == ggml_nrows(add_node) &&
                 gate_in->ne[1] == add_node->ne[1] && gate_in->ne[2] == add_node->ne[2] &&
-                gate_in->ne[3] == add_node->ne[3] && ggml_nrows(add_node) <= 65535) {
+                gate_in->ne[3] == add_node->ne[3] && ggml_nrows(add_node) <= 65535 && add_node->ne[0] % 4 == 0 &&
+                (((uintptr_t) shexp->data | (uintptr_t) moe_out->data | (uintptr_t) add_node->data) & 15u) == 0) {
             auto safe_alias_or_disjoint = [](const ggml_tensor * dst, const ggml_tensor * src, bool allow_same_ptr) {
                 if (allow_same_ptr && dst->data == src->data) {
                     return true;
@@ -3803,17 +3804,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 ggml_cuda_q8_1_cache::tensor_byte_span(mul_node, d_lo, d_hi);
                 ggml_cuda_q8_1_cache::tensor_byte_span(cont_src, s_lo, s_hi);
                 const bool disjoint_cont = d_lo < d_hi && s_lo < s_hi && (d_hi <= s_lo || s_hi <= d_lo);
-                if (disjoint_cont) {
-                    const bool can_vec4 = (ne0_2d % 4 == 0) && ((nb1_2d & 15) == 0) &&
-                        ((((uintptr_t) cont_src->data | (uintptr_t) other_src->data | (uintptr_t) mul_node->data) & 15u) == 0);
-                    const ggml_cuda_q8_1_targets q8_1_targets = ggml_cuda_q8_1_try_acquire_producer_targets(
-                        cuda_ctx, cgraph, i + 2, mul_node, /*require_pad_multiple=*/true,
-                        can_vec4 ? GGML_CUDA_Q8_1_FEW_ANY_2D : GGML_CUDA_Q8_1_FEW_NONE, /*allow_few_3d=*/false);
-                    if (q8_1_targets.any()) {
-                        ggml_cuda_op_unary_mul_strided_cont_q8_1(*cuda_ctx, cont_src, unary_node, mul_node, ne0_2d, nb1_2d, q8_1_targets);
-                    } else {
-                        ggml_cuda_op_unary_mul_strided_cont(*cuda_ctx, cont_src, unary_node, mul_node, ne0_2d, nb1_2d, nullptr);
-                    }
+                const bool can_vec4 = (ne0_2d % 4 == 0) && ((nb1_2d & 15) == 0) &&
+                    ((((uintptr_t) cont_src->data | (uintptr_t) other_src->data | (uintptr_t) mul_node->data) & 15u) == 0);
+                if (disjoint_cont && can_vec4) {
+                    ggml_cuda_op_unary_mul_strided_cont(*cuda_ctx, cont_src, unary_node, mul_node, ne0_2d, nb1_2d);
                     return 2;
                 }
             }
@@ -3833,9 +3827,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 ggml_is_contiguous(unary_src) && ggml_is_contiguous(other_src) && ggml_is_contiguous(mul_node)) {
             const bool can_vec4 = (mul_node->ne[0] % 4 == 0) &&
                 ((((uintptr_t) unary_src->data | (uintptr_t) other_src->data | (uintptr_t) mul_node->data) & 15u) == 0);
-            q8_1_targets = ggml_cuda_q8_1_try_acquire_producer_targets(
-                cuda_ctx, cgraph, i + 1, mul_node, /*require_pad_multiple=*/true,
-                can_vec4 ? GGML_CUDA_Q8_1_FEW_ANY_2D : GGML_CUDA_Q8_1_FEW_NONE, /*allow_few_3d=*/false);
+            if (can_vec4) {
+                q8_1_targets = ggml_cuda_q8_1_try_acquire_producer_targets(
+                    cuda_ctx, cgraph, i + 1, mul_node, /*require_pad_multiple=*/true,
+                    GGML_CUDA_Q8_1_FEW_ANY_2D, /*allow_few_3d=*/false);
+            }
         }
         if (q8_1_targets.any()) {
             ggml_cuda_op_unary_mul_q8_1(*cuda_ctx, node, mul_node, q8_1_targets);
@@ -3870,17 +3866,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 ggml_cuda_q8_1_cache::tensor_byte_span(mul_node, d_lo, d_hi);
                 ggml_cuda_q8_1_cache::tensor_byte_span(unary_src, s_lo, s_hi);
                 const bool disjoint_src = d_lo < d_hi && s_lo < s_hi && (d_hi <= s_lo || s_hi <= d_lo);
-                if (disjoint_src) {
-                    const bool can_vec4 = (ne0_2d % 4 == 0) && ((nb1_2d & 15) == 0) &&
-                        ((((uintptr_t) unary_src->data | (uintptr_t) other_src->data | (uintptr_t) mul_node->data) & 15u) == 0);
-                    const ggml_cuda_q8_1_targets q8_1_targets = ggml_cuda_q8_1_try_acquire_producer_targets(
-                        cuda_ctx, cgraph, i + 1, mul_node, /*require_pad_multiple=*/true,
-                        can_vec4 ? GGML_CUDA_Q8_1_FEW_ANY_2D : GGML_CUDA_Q8_1_FEW_NONE, /*allow_few_3d=*/false);
-                    if (q8_1_targets.any()) {
-                        ggml_cuda_op_unary_mul_strided_cont_q8_1(*cuda_ctx, unary_src, unary_node, mul_node, ne0_2d, nb1_2d, q8_1_targets);
-                    } else {
-                        ggml_cuda_op_unary_mul_strided_cont(*cuda_ctx, unary_src, unary_node, mul_node, ne0_2d, nb1_2d, nullptr);
-                    }
+                const bool can_vec4 = (ne0_2d % 4 == 0) && ((nb1_2d & 15) == 0) &&
+                    ((((uintptr_t) unary_src->data | (uintptr_t) other_src->data | (uintptr_t) mul_node->data) & 15u) == 0);
+                if (disjoint_src && can_vec4) {
+                    ggml_cuda_op_unary_mul_strided_cont(*cuda_ctx, unary_src, unary_node, mul_node, ne0_2d, nb1_2d);
                     return 1;
                 }
             }
