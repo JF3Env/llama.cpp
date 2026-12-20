@@ -12069,6 +12069,48 @@ struct test_lightning_indexer : public test_case {
     }
 };
 
+struct test_lightning_indexer_get_rows : public test_case {
+    const int64_t kv;
+    const int64_t nb;
+
+    test_lightning_indexer_get_rows(int64_t kv, int64_t nb) : kv(kv), nb(nb) {}
+
+    std::string vars() override { return VARS_TO_STR2(kv, nb); }
+    std::string op_desc(ggml_tensor *) override { return "GET_ROWS_LIGHTNING_INDEXER"; }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 1e-6; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 256, 4*kv);
+        ggml_tensor * keys  = ggml_view_2d(ctx, cache, 128, 4*kv, cache->nb[1], ggml_row_size(cache->type, 128));
+        ggml_tensor * ids   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kv);
+        ggml_tensor * q     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 4, nb);
+        ggml_tensor * k     = ggml_reshape_3d(ctx, ggml_get_rows(ctx, keys, ids), 128, 1, kv);
+        ggml_tensor * w     = ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, nb), 1.0f/sqrtf(128.0f));
+        ggml_tensor * m     = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kv, nb);
+        return ggml_lightning_indexer(ctx, q, k, w, m);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> ids(kv);
+                for (int64_t i = 0; i < kv; ++i) {
+                    ids[i] = 4*(kv - i) - 1;
+                }
+                ggml_backend_tensor_set(t, ids.data(), 0, ggml_nbytes(t));
+            } else if (t->type == GGML_TYPE_F16) {
+                init_tensor_kq_mask(t);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_TOP_K_MASK
 struct test_top_k_mask : public test_case {
     const ggml_type type;
@@ -17044,6 +17086,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, type_K, 16));
     }
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, GGML_TYPE_F32, 1));
+
+    for (int kv : { 1, 64, 65, 4097 }) {
+        test_cases.emplace_back(new test_lightning_indexer_get_rows(kv, 1));
+    }
+    test_cases.emplace_back(new test_lightning_indexer_get_rows(257, 2));
 
     return test_cases;
 }

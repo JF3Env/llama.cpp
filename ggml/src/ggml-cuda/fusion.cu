@@ -4913,6 +4913,36 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+    // Read pooled Q8_0 keys directly for single-token decode.
+    if (node->op == GGML_OP_GET_ROWS && i + 3 < cgraph->n_nodes &&
+            ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_FILL, GGML_OP_LIGHTNING_INDEXER }, { i + 3 })) {
+        const ggml_tensor * k    = node->src[0];
+        const ggml_tensor * ids  = node->src[1];
+        const ggml_tensor * view = cgraph->nodes[i + 1];
+        const ggml_tensor * fill = cgraph->nodes[i + 2];
+        ggml_tensor *       dst  = cgraph->nodes[i + 3];
+        const ggml_tensor * q    = dst->src[0];
+        const ggml_tensor * m    = dst->src[3];
+        if (view->src[0] == node && dst->src[1] == view && dst->src[2] == fill && q != node && q != view && q != fill &&
+                fill->type == GGML_TYPE_F32 && !fill->view_src && dst->type == GGML_TYPE_F32 && ggml_is_vector(dst) &&
+                k->type == GGML_TYPE_Q8_0 && k->ne[0] == 128 && ggml_is_matrix(k) &&
+                k->nb[0] == sizeof(block_q8_0) && k->nb[1] % sizeof(block_q8_0) == 0 &&
+                ids->type == GGML_TYPE_I32 && ggml_is_vector(ids) && ggml_is_contiguous(ids) && ids->ne[0] == dst->ne[0] &&
+                q->type == GGML_TYPE_F32 && ggml_is_matrix(q) && q->ne[0] == 128 && q->ne[1] == 4 && q->nb[0] == sizeof(float) &&
+                m->type == GGML_TYPE_F16 && m->nb[0] == sizeof(ggml_fp16_t) && m->ne[0] == dst->ne[0] &&
+                ggml_cuda_info().devices[cuda_ctx->device].warp_size == WARP_SIZE &&
+                ggml_cuda_lightning_indexer_supported(cuda_ctx->device, dst) &&
+                !ggml_cuda_internal_async_reads(*cuda_ctx, fill) && !ggml_cuda_internal_async_reads(*cuda_ctx, dst) &&
+                !ggml_cuda_tensors_overlap(dst, k) && !ggml_cuda_tensors_overlap(dst, q) && !ggml_cuda_tensors_overlap(dst, m)) {
+            const bool copy_ids = ggml_cuda_tensors_overlap(dst, ids);
+            if (copy_ids && (ggml_cuda_tensors_overlap(node, dst) || ggml_cuda_tensors_overlap(node, ids))) {
+                return 0;
+            }
+            ggml_cuda_lightning_indexer_get_rows(*cuda_ctx, dst, node, copy_ids);
+            return 3;
+        }
+    }
+
     // fused FILL(const_w) + LIGHTNING_INDEXER
     if (node->op == GGML_OP_FILL && i + 1 < cgraph->n_nodes &&
             ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_FILL, GGML_OP_LIGHTNING_INDEXER }, { i + 1 })) {

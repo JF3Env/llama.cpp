@@ -189,7 +189,7 @@ static __global__ void lightning_indexer_kernel_mma(
 // thanks to that one warp operating on float4 processes whole indexer K/Q vectors
 // 32 * 4 = 128 (N_EMBD)
 
-template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
+template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K, bool GATHER = false>
 static __global__ void lightning_indexer_kernel_vec(
         const float * Q, const char * K, const float * W, const half * M, float * dst,
         int64_t n_stream, int64_t n_batch, int64_t n_kv,
@@ -199,7 +199,7 @@ static __global__ void lightning_indexer_kernel_vec(
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
         uint3 nem3_fd,
-        float const_w
+        float const_w, const int32_t * rows = nullptr, int64_t n_rows = 0
     ) {
 
     constexpr int K_VECS_PER_WARP = K_VECS_PER_BLOCK / WARPS_PER_BLOCK;
@@ -241,7 +241,12 @@ static __global__ void lightning_indexer_kernel_vec(
         for (int k = 0; k < K_VECS_PER_WARP; ++k) {
             int i_kv = start_kv + k;
             if (i_kv < n_kv) {
-                const void * k_base = (const void *) ((const char *) K + i_kv*nbk2 + i_stream*nbk3);
+                const int row = GATHER ? rows[i_kv] : i_kv;
+                if (GATHER && (row < 0 || row >= n_rows)) {
+                    k_reg_f[k] = make_float4(0, 0, 0, 0);
+                    continue;
+                }
+                const void * k_base = (const void *) ((const char *) K + row*nbk2 + i_stream*nbk3);
                 dequantize_k(k_base, &k_reg_f[k], i_lane * 4);
             } else {
                 k_reg_f[k] = make_float4(0, 0, 0, 0);
@@ -1006,6 +1011,32 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
 void ggml_cuda_lightning_indexer_const_w(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float const_w) {
     ggml_cuda_lightning_indexer_impl(ctx, dst, true, const_w);
+}
+
+void ggml_cuda_lightning_indexer_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * get_rows, bool copy_ids) {
+    const ggml_tensor * q    = dst->src[0];
+    const ggml_tensor * m    = dst->src[3];
+    const ggml_tensor * k    = get_rows->src[0];
+    const ggml_tensor * ids  = get_rows->src[1];
+    const float         w    = ggml_get_op_params_f32(dst->src[2], 0);
+    const int32_t *     rows = (const int32_t *) ids->data;
+
+    // The last layer can reuse the row indices for scores. Preserve them in the unused GET_ROWS output.
+    if (copy_ids) {
+        CUDA_CHECK(cudaMemcpyAsync(get_rows->data, ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToDevice, ctx.stream()));
+        rows = (const int32_t *) get_rows->data;
+    }
+
+    constexpr int warps = 8;
+    constexpr int keys  = 8 * warps;
+    const dim3 grid((ids->ne[0] + keys - 1) / keys);
+    const dim3 block(WARP_SIZE, warps);
+
+    lightning_indexer_kernel_vec<warps, keys, 128, 4, GGML_TYPE_Q8_0, true><<<grid, block, 0, ctx.stream()>>>(
+        (const float *) q->data, (const char *) k->data, nullptr, (const half *) m->data, (float *) dst->data,
+        1, q->ne[2], ids->ne[0], dst->nb[1], dst->nb[2], dst->nb[3],
+        q->nb[1], q->nb[2], q->nb[3], 0, k->nb[1], 0, 0, 0, 0,
+        m->nb[1], m->nb[2], m->nb[3], init_fastdiv_values(1), w, rows, k->ne[1]);
 }
 
 bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) {
