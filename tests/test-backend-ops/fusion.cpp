@@ -3490,19 +3490,23 @@ struct test_moe_reduce : public test_case {
     const bool with_expert_scale;
     const bool interleaved_views_adds;
     const ggml_type type; // type of the experts (the MUL_MAT_ID result)
+    const bool with_add;  // the experts are the sum of two partial results, as the MoE cache builds them
 
     test_moe_reduce(
             int64_t n_embd, int64_t n_expert_used, int64_t n_tokens,
             bool unaligned_experts = false, bool with_expert_scale = false, bool interleaved_views_adds = false,
-            ggml_type type = GGML_TYPE_F32) :
+            ggml_type type = GGML_TYPE_F32, bool with_add = false) :
         n_embd(n_embd), n_expert_used(n_expert_used), n_tokens(n_tokens),
         unaligned_experts(unaligned_experts), with_expert_scale(with_expert_scale),
-        interleaved_views_adds(interleaved_views_adds), type(type) {}
+        interleaved_views_adds(interleaved_views_adds), type(type), with_add(with_add) {}
 
     std::string vars() override {
         std::string s = VARS_TO_STR6(n_embd, n_expert_used, n_tokens, unaligned_experts, with_expert_scale, interleaved_views_adds);
         if (type != GGML_TYPE_F32) {
             s += "," + VAR_TO_STR(type);
+        }
+        if (with_add) {
+            s += "," + VAR_TO_STR(with_add);
         }
         return s;
     }
@@ -3532,6 +3536,12 @@ struct test_moe_reduce : public test_case {
             experts = ggml_new_tensor_3d(ctx, type, n_embd, n_expert_used, n_tokens);
         }
         ggml_set_name(experts, "experts");
+        if (with_add) {
+            ggml_tensor * part = ggml_new_tensor_3d(ctx, type, n_embd, n_expert_used, n_tokens);
+            ggml_set_name(part, "experts_part");
+            experts = ggml_add(ctx, experts, part);
+            ggml_set_name(experts, "experts_merged");
+        }
         ggml_tensor * weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_expert_used, n_tokens);
         ggml_set_name(weights, "weights");
 
@@ -5408,6 +5418,9 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, true));
     test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
+    test_cases.emplace_back(new test_moe_reduce(2048, 8, 1,  false, false, false, GGML_TYPE_F32, true));
+    test_cases.emplace_back(new test_moe_reduce(2048, 8, 33, false, true,  false, GGML_TYPE_F32, true));
+    test_cases.emplace_back(new test_moe_reduce(63,   3, 17, false, false, false, GGML_TYPE_F32, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
     // BF16 experts (a BF16 MUL_MAT_ID result), with and without the expert scale
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, false, false, GGML_TYPE_BF16));

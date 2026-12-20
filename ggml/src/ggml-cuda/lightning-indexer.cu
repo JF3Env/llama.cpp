@@ -448,13 +448,10 @@ static __global__ void lightning_indexer_kernel_gather_q8_0(
     }
 }
 
-// Tensor Core HMMA tile kernel for few-head indexers (N_HEAD == 4, N_EMBD == 128, e.g. Qwen4 QSA prefill):
-// Packs (TOKENS_PER_BLOCK) x (N_HEAD=4) query rows into (TOKENS_PER_BLOCK/4) 16x128 FP16 MMA tiles and keeps
-// the Q fragments and weights resident in registers across a grid-stride loop over K_VECS_PER_BLOCK=64 key tiles.
-// Reusing a 34.25 KB SMEM union (2 CTAs/SM on Ada) for Q staging in the prologue and a 2-slot k_shared ring in the
-// main loop amortizes Q across K tiles and (for TOKENS_PER_BLOCK=32) halves K L2 traffic vs 16 tokens/CTA,
-// using LDSM (load_ldmatrix) and vectorized half2/float2 output.
-template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K, int TOKENS_PER_BLOCK = LIGHTNING_INDEXER_TILE_TOKENS>
+// tensor core tile kernel for 4 heads and F32 keys: TOKENS_PER_BLOCK tokens x 4 heads give the rows of the Q tiles
+// the Q fragments and weights stay in registers while the block loops over tiles of 64 keys
+// Q is staged in the same shared memory as the two K tile slots
+template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, int TOKENS_PER_BLOCK>
 __launch_bounds__(WARPS_PER_BLOCK * WARP_SIZE, 2)
 static __global__ void lightning_indexer_kernel_tile_mma(
         const float * Q, const char * K, const float * W, const half * M, float * dst,
@@ -491,7 +488,6 @@ static __global__ void lightning_indexer_kernel_tile_mma(
     const int start_batch = blockIdx.y * TOKENS_PER_BLOCK;
     const int i_stream    = blockIdx.z;
 
-    // 34,816 B union + <= 512 B w_shared = 35,328 B (fits 2 CTAs/SM on Ada's 100 KiB SMEM).
     __shared__ union {
         __align__(16) half q_shared[N_Q_ROWS][N_EMBD_PADDED];
         __align__(16) half k_shared[2][K_VECS_PER_BLOCK][N_EMBD_PADDED];
@@ -569,17 +565,9 @@ static __global__ void lightning_indexer_kernel_tile_mma(
             const int c4 = i % (N_EMBD / 4);
             half2 h2[2] = { make_half2(0.0f, 0.0f), make_half2(0.0f, 0.0f) };
             if (start_kv + r < n_kv) {
-                const char * k_row = K + (start_kv + r)*nbk2 + i_stream*nbk3;
-                if constexpr (TYPE_K == GGML_TYPE_F16) {
-                    ggml_cuda_memcpy_1<sizeof(h2)>(h2, k_row + c4 * sizeof(h2));
-                } else if constexpr (TYPE_K == GGML_TYPE_F32) {
-                    const float4 v = ((const float4 *) k_row)[c4];
-                    h2[0] = make_half2(v.x, v.y);
-                    h2[1] = make_half2(v.z, v.w);
-                } else {
-                    constexpr dequantize_V_t dequantize_k = get_dequantize_V<TYPE_K, half, 4>();
-                    dequantize_k(k_row, (half *) h2, c4 * 4);
-                }
+                const float4 v = ((const float4 *) (K + (start_kv + r)*nbk2 + i_stream*nbk3))[c4];
+                h2[0] = make_half2(v.x, v.y);
+                h2[1] = make_half2(v.z, v.w);
             }
             ggml_cuda_memcpy_1<sizeof(h2)>(&smem.k_shared[buf][r][c4 * 4], h2);
         }
@@ -803,22 +791,6 @@ static __global__ void lightning_indexer_kernel_tile(
     }
 }
 
-#define LIGHTNING_INDEXER_CASE_TMMA(n_embd, n_head, K, type_K, tok_blk)                     \
-    if (K->type == (type_K)) {                                                              \
-        lightning_indexer_kernel_tile_mma<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, n_embd, n_head, type_K, tok_blk> \
-            <<<grid, block, 0, ctx.stream()>>>(                                             \
-            q_d, k_d, w_d, m_d, dst_d,                                                      \
-            n_stream, n_batch, n_kv,                                                        \
-            nb1, nb2, nb3,                                                                  \
-            nbq1, nbq2, nbq3,                                                               \
-            nbk1, nbk2, nbk3,                                                               \
-            nbw1, nbw2, nbw3,                                                               \
-            nbm1, nbm2, nbm3,                                                               \
-            nem3_fd,                                                                        \
-            const_w                                                                         \
-        );                                                                                  \
-    } else
-
 #define LIGHTNING_INDEXER_CASE(lightning_indexer_kernel, n_embd, n_head, K, type_K)         \
     if (K->type == (type_K)) {                                                              \
         lightning_indexer_kernel<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, n_embd, n_head, type_K> \
@@ -1008,51 +980,25 @@ static void ggml_cuda_lightning_indexer_impl(ggml_backend_cuda_context & ctx, gg
         int num_batch_blocks = (n_batch + LIGHTNING_INDEXER_TILE_TOKENS - 1) / LIGHTNING_INDEXER_TILE_TOKENS;
         dim3 grid(num_kv_blocks, num_batch_blocks, n_stream);
 
-        if (turing_mma_available(cc) && k->type != GGML_TYPE_BF16) {
+        if (turing_mma_available(cc) && k->type == GGML_TYPE_F32) {
+            // the blocks of one token tile share K over a grid stride loop, a few blocks per SM balance the Q and K reads
             const int nsm = ggml_cuda_info().devices[device].nsm;
+            auto launch_mma = [&](auto tokens_per_block, const int blocks_per_sm) {
+                constexpr int tokens = decltype(tokens_per_block)::value;
+                const int n_batch_blocks = (n_batch + tokens - 1) / tokens;
+                const int n_kv_grid      = std::min(num_kv_blocks, std::max(1, blocks_per_sm * nsm / (n_batch_blocks * n_stream)));
+                lightning_indexer_kernel_tile_mma<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, 128, 4, tokens>
+                    <<<dim3(n_kv_grid, n_batch_blocks, n_stream), block, 0, ctx.stream()>>>(
+                    q_d, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv,
+                    nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3,
+                    nem3_fd, const_w);
+            };
             if (n_batch >= 32) {
-                num_batch_blocks = (n_batch + 32 - 1) / 32;
-                // Keep Q resident across K tiles while targeting ~2 full waves (4 CTAs/SM -> 176 CTAs on 46 SMs)
-                // to balance Q and K L2 traffic (AM-GM optimum).
-                const int total_b = num_batch_blocks * n_stream;
-                const int grid_kv = std::min(num_kv_blocks, std::max(1, (4 * nsm) / total_b));
-                grid = dim3(grid_kv, num_batch_blocks, n_stream);
-                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_F16,     32)
-                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_Q4_0,    32)
-                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_Q4_1,    32)
-                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_Q5_0,    32)
-                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_Q5_1,    32)
-                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_Q8_0,    32)
-                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_F8_E4M3, 32)
-                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_F32,     32)
-                GGML_ABORT("fatal error");
+                launch_mma(std::integral_constant<int, 32>{}, 4);
             } else if (n_batch >= 16) {
-                num_batch_blocks = (n_batch + 16 - 1) / 16;
-                const int total_b = num_batch_blocks * n_stream;
-                const int grid_kv = std::min(num_kv_blocks, std::max(1, (6 * nsm) / total_b));
-                grid = dim3(grid_kv, num_batch_blocks, n_stream);
-                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_F16,     16)
-                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_Q4_0,    16)
-                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_Q4_1,    16)
-                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_Q5_0,    16)
-                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_Q5_1,    16)
-                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_Q8_0,    16)
-                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_F8_E4M3, 16)
-                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_F32,     16)
-                GGML_ABORT("fatal error");
+                launch_mma(std::integral_constant<int, 16>{}, 6);
             } else {
-                const int total_b = num_batch_blocks * n_stream;
-                const int grid_kv = std::min(num_kv_blocks, std::max(1, (6 * nsm) / total_b));
-                grid = dim3(grid_kv, num_batch_blocks, n_stream);
-                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_F16,     8)
-                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_Q4_0,    8)
-                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_Q4_1,    8)
-                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_Q5_0,    8)
-                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_Q5_1,    8)
-                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_Q8_0,    8)
-                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_F8_E4M3, 8)
-                LIGHTNING_INDEXER_CASE_TMMA(128, 4, k, GGML_TYPE_F32,     8)
-                GGML_ABORT("fatal error");
+                launch_mma(std::integral_constant<int, LIGHTNING_INDEXER_TILE_TOKENS>{}, 6);
             }
         } else {
             LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_F16)
