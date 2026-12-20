@@ -79,6 +79,23 @@ __device__ __forceinline__ void gdn_store_state4<half>(half * ptr, int idx4, flo
     reinterpret_cast<uint2 *>(ptr)[idx4] = ggml_cuda_pack4<half>(v);
 }
 
+// acc + a.b, with the fmaf order x, y, z, w
+static __device__ __forceinline__ float gdn_dot4(const float4 a, const float4 b, float acc) {
+    acc = fmaf(a.x, b.x, acc);
+    acc = fmaf(a.y, b.y, acc);
+    acc = fmaf(a.z, b.z, acc);
+    acc = fmaf(a.w, b.w, acc);
+    return acc;
+}
+
+// state update s = g*s + k*delta
+static __device__ __forceinline__ void gdn_update4(float4 & s, const float4 k, const float delta, const float g) {
+    s.x = fmaf(k.x, delta, g * s.x);
+    s.y = fmaf(k.y, delta, g * s.y);
+    s.z = fmaf(k.z, delta, g * s.z);
+    s.w = fmaf(k.w, delta, g * s.w);
+}
+
 // the scale of rms_norm_f32<float, 32, 1, true> for a row of 128 values, with the same order of the sums
 static __device__ __forceinline__ float gdn_rms_norm_scale(const float * row, const int lane, const float eps) {
     const float4 x = ((const float4 *) row)[lane % 32];
@@ -487,20 +504,14 @@ gated_delta_net_cuda_vec4(
                     float kv_shard = 0.0f;
 #pragma unroll
                     for (int r = 0; r < vec_per_lane; r++) {
-                        kv_shard = fmaf(s_shard[r].x, k_reg[r].x, kv_shard);
-                        kv_shard = fmaf(s_shard[r].y, k_reg[r].y, kv_shard);
-                        kv_shard = fmaf(s_shard[r].z, k_reg[r].z, kv_shard);
-                        kv_shard = fmaf(s_shard[r].w, k_reg[r].w, kv_shard);
+                        kv_shard = gdn_dot4(s_shard[r], k_reg[r], kv_shard);
                     }
                     const float kv_col    = warp_reduce_sum<lanes_per_col>(kv_shard);
                     const float delta_col = (v_col - g_val * kv_col) * beta_val;
 
 #pragma unroll
                     for (int r = 0; r < vec_per_lane; r++) {
-                        s_shard[r].x = fmaf(k_reg[r].x, delta_col, g_val * s_shard[r].x);
-                        s_shard[r].y = fmaf(k_reg[r].y, delta_col, g_val * s_shard[r].y);
-                        s_shard[r].z = fmaf(k_reg[r].z, delta_col, g_val * s_shard[r].z);
-                        s_shard[r].w = fmaf(k_reg[r].w, delta_col, g_val * s_shard[r].w);
+                        gdn_update4(s_shard[r], k_reg[r], delta_col, g_val);
                     }
                 }
                 __syncthreads();
@@ -517,20 +528,14 @@ gated_delta_net_cuda_vec4(
 #pragma unroll
                 for (int r = 0; r < vec_per_lane; r++) {
                     k_reg[r] = k_t4[r * lanes_per_col + lane_in_col];
-                    kv_shard = fmaf(s_shard[r].x, k_reg[r].x, kv_shard);
-                    kv_shard = fmaf(s_shard[r].y, k_reg[r].y, kv_shard);
-                    kv_shard = fmaf(s_shard[r].z, k_reg[r].z, kv_shard);
-                    kv_shard = fmaf(s_shard[r].w, k_reg[r].w, kv_shard);
+                    kv_shard = gdn_dot4(s_shard[r], k_reg[r], kv_shard);
                 }
                 const float kv_col    = warp_reduce_sum<lanes_per_col>(kv_shard);
                 const float delta_col = (v_col - g_val * kv_col) * beta_val;
 
 #pragma unroll
                 for (int r = 0; r < vec_per_lane; r++) {
-                    s_shard[r].x = fmaf(k_reg[r].x, delta_col, g_val * s_shard[r].x);
-                    s_shard[r].y = fmaf(k_reg[r].y, delta_col, g_val * s_shard[r].y);
-                    s_shard[r].z = fmaf(k_reg[r].z, delta_col, g_val * s_shard[r].z);
-                    s_shard[r].w = fmaf(k_reg[r].w, delta_col, g_val * s_shard[r].w);
+                    gdn_update4(s_shard[r], k_reg[r], delta_col, g_val);
                 }
             }
         }
@@ -542,6 +547,28 @@ gated_delta_net_cuda_vec4(
             }
         }
     }
+
+    // records token t for a later replay: k*k_scale, v, g_log and beta (see ggml_gated_delta_net_ext)
+    [[maybe_unused]] auto store_replay = [&](const int t, const float4 (&k_reg)[vec_per_lane], const float k_scale, const float v_col, const float g_log, const float beta_val) {
+        if (rep.st[0] == nullptr) {
+            return;
+        }
+        const bool first = blockIdx.z == 0 && threadIdx.y == 0 && col_in_warp == 0;
+        if (first && h_idx < neqk1_magic.z) {
+            float4 * dk4 = (float4 *) (rep.st[0] + sequence * rep.st3[0] + t * rep.st2[0] + h_idx * S_v);
+#pragma unroll
+            for (int r = 0; r < vec_per_lane; r++) {
+                dk4[r * lanes_per_col + lane_in_col] = make_float4(k_reg[r].x * k_scale, k_reg[r].y * k_scale, k_reg[r].z * k_scale, k_reg[r].w * k_scale);
+            }
+        }
+        if (lane_in_col == 0) {
+            rep.st[1][sequence * rep.st3[1] + t * rep.st2[1] + h_idx * S_v + col] = v_col;
+        }
+        if (first && lane_in_col == 0) {
+            rep.st[2][sequence * rep.st3[2] + t * rep.st2[2] + h_idx] = g_log;
+            rep.st[3][sequence * rep.st3[3] + t * rep.st2[3] + h_idx] = beta_val;
+        }
+    };
 
     const float * q_base  = q    + iq3 * sq3 + iq1 * sq1;
     const float * k_base  = k    + iq3 * sq3 + iq1 * sq1;
@@ -589,10 +616,7 @@ gated_delta_net_cuda_vec4(
 #pragma unroll
                     for (int r = 0; r < 4; r++) {
                         const float4 vv = vec_smem[r * 8 + l];
-                        sq = fmaf(vv.x, vv.x, sq);
-                        sq = fmaf(vv.y, vv.y, sq);
-                        sq = fmaf(vv.z, vv.z, sq);
-                        sq = fmaf(vv.w, vv.w, sq);
+                        sq = gdn_dot4(vv, vv, sq);
                     }
 #pragma unroll
                     for (int off = 4; off > 0; off >>= 1) {
@@ -633,33 +657,13 @@ gated_delta_net_cuda_vec4(
                 const float out_scale = smem.out_scale[dt];
 
                 if constexpr (replay) {
-                    if (rep.st[0] != nullptr) {
-                        const bool first = blockIdx.z == 0 && threadIdx.y == 0 && col_in_warp == 0;
-                        if (first && h_idx < neqk1_magic.z) {
-                            float4 * dk4 = (float4 *) (rep.st[0] + sequence * rep.st3[0] + t * rep.st2[0] + h_idx * S_v);
-#pragma unroll
-                            for (int r = 0; r < vec_per_lane; r++) {
-                                dk4[r * lanes_per_col + lane_in_col] = make_float4(
-                                    k_reg[r].x * k_scale, k_reg[r].y * k_scale, k_reg[r].z * k_scale, k_reg[r].w * k_scale);
-                            }
-                        }
-                        if (lane_in_col == 0) {
-                            rep.st[1][sequence * rep.st3[1] + t * rep.st2[1] + h_idx * S_v + col] = v_col;
-                        }
-                        if (first && lane_in_col == 0) {
-                            rep.st[2][sequence * rep.st3[2] + t * rep.st2[2] + h_idx] = smem.g_log[dt];
-                            rep.st[3][sequence * rep.st3[3] + t * rep.st2[3] + h_idx] = beta_val;
-                        }
-                    }
+                    store_replay(t, k_reg, k_scale, v_col, smem.g_log[dt], beta_val);
                 }
 
                 float kv_shard = 0.0f;
 #pragma unroll
                 for (int r = 0; r < vec_per_lane; r++) {
-                    kv_shard = fmaf(s_shard[r].x, k_reg[r].x, kv_shard);
-                    kv_shard = fmaf(s_shard[r].y, k_reg[r].y, kv_shard);
-                    kv_shard = fmaf(s_shard[r].z, k_reg[r].z, kv_shard);
-                    kv_shard = fmaf(s_shard[r].w, k_reg[r].w, kv_shard);
+                    kv_shard = gdn_dot4(s_shard[r], k_reg[r], kv_shard);
                 }
 
                 // Overlap q LDS.128 with kv_col warp shuffle and state update.
@@ -675,14 +679,8 @@ gated_delta_net_cuda_vec4(
                 float attn_partial = 0.0f;
 #pragma unroll
                 for (int r = 0; r < vec_per_lane; r++) {
-                    s_shard[r].x = fmaf(k_reg[r].x, delta_k, g_val * s_shard[r].x);
-                    s_shard[r].y = fmaf(k_reg[r].y, delta_k, g_val * s_shard[r].y);
-                    s_shard[r].z = fmaf(k_reg[r].z, delta_k, g_val * s_shard[r].z);
-                    s_shard[r].w = fmaf(k_reg[r].w, delta_k, g_val * s_shard[r].w);
-                    attn_partial = fmaf(s_shard[r].x, q_reg[r].x, attn_partial);
-                    attn_partial = fmaf(s_shard[r].y, q_reg[r].y, attn_partial);
-                    attn_partial = fmaf(s_shard[r].z, q_reg[r].z, attn_partial);
-                    attn_partial = fmaf(s_shard[r].w, q_reg[r].w, attn_partial);
+                    gdn_update4(s_shard[r], k_reg[r], delta_k, g_val);
+                    attn_partial = gdn_dot4(s_shard[r], q_reg[r], attn_partial);
                 }
 
                 const float attn_col = warp_reduce_sum<lanes_per_col, true>(attn_partial);
@@ -711,15 +709,9 @@ gated_delta_net_cuda_vec4(
         for (int r = 0; r < vec_per_lane; r++) {
             const float4 k4 = k_t4[r * lanes_per_col + lane_in_col];
             k_reg[r] = k4;
-            kv_shard = fmaf(s_shard[r].x, k4.x, kv_shard);
-            kv_shard = fmaf(s_shard[r].y, k4.y, kv_shard);
-            kv_shard = fmaf(s_shard[r].z, k4.z, kv_shard);
-            kv_shard = fmaf(s_shard[r].w, k4.w, kv_shard);
+            kv_shard = gdn_dot4(s_shard[r], k4, kv_shard);
             if constexpr (prologue) {
-                k_sq_shard = fmaf(k4.x, k4.x, k_sq_shard);
-                k_sq_shard = fmaf(k4.y, k4.y, k_sq_shard);
-                k_sq_shard = fmaf(k4.z, k4.z, k_sq_shard);
-                k_sq_shard = fmaf(k4.w, k4.w, k_sq_shard);
+                k_sq_shard = gdn_dot4(k4, k4, k_sq_shard);
             }
         }
 
@@ -736,28 +728,7 @@ gated_delta_net_cuda_vec4(
         }
 
         if constexpr (replay) {
-            if (rep.st[0] != nullptr) {
-                const bool first = blockIdx.z == 0 && threadIdx.y == 0 && col_in_warp == 0;
-                if (first && h_idx < neqk1_magic.z) {
-                    float4 * dk4 = (float4 *) (rep.st[0] + sequence * rep.st3[0] + t * rep.st2[0] + h_idx * S_v);
-#pragma unroll
-                    for (int r = 0; r < vec_per_lane; r++) {
-                        if constexpr (prologue) {
-                            dk4[r * lanes_per_col + lane_in_col] = make_float4(
-                                k_reg[r].x * k_scale, k_reg[r].y * k_scale, k_reg[r].z * k_scale, k_reg[r].w * k_scale);
-                        } else {
-                            dk4[r * lanes_per_col + lane_in_col] = k_reg[r];
-                        }
-                    }
-                }
-                if (lane_in_col == 0) {
-                    rep.st[1][sequence * rep.st3[1] + t * rep.st2[1] + h_idx * S_v + col] = v_col;
-                }
-                if (first && lane_in_col == 0) {
-                    rep.st[2][sequence * rep.st3[2] + t * rep.st2[2] + h_idx] = g_log;
-                    rep.st[3][sequence * rep.st3[3] + t * rep.st2[3] + h_idx] = beta_val;
-                }
-            }
+            store_replay(t, k_reg, k_scale, v_col, g_log, beta_val);
         }
 
         const float g_val     = expf(g_log);
@@ -769,19 +740,10 @@ gated_delta_net_cuda_vec4(
 #pragma unroll
         for (int r = 0; r < vec_per_lane; r++) {
             const float4 q4 = q_t4[r * lanes_per_col + lane_in_col];
-            s_shard[r].x = fmaf(k_reg[r].x, delta_k, g_val * s_shard[r].x);
-            s_shard[r].y = fmaf(k_reg[r].y, delta_k, g_val * s_shard[r].y);
-            s_shard[r].z = fmaf(k_reg[r].z, delta_k, g_val * s_shard[r].z);
-            s_shard[r].w = fmaf(k_reg[r].w, delta_k, g_val * s_shard[r].w);
-            attn_partial = fmaf(s_shard[r].x, q4.x, attn_partial);
-            attn_partial = fmaf(s_shard[r].y, q4.y, attn_partial);
-            attn_partial = fmaf(s_shard[r].z, q4.z, attn_partial);
-            attn_partial = fmaf(s_shard[r].w, q4.w, attn_partial);
+            gdn_update4(s_shard[r], k_reg[r], delta_k, g_val);
+            attn_partial = gdn_dot4(s_shard[r], q4, attn_partial);
             if constexpr (prologue) {
-                q_sq_partial = fmaf(q4.x, q4.x, q_sq_partial);
-                q_sq_partial = fmaf(q4.y, q4.y, q_sq_partial);
-                q_sq_partial = fmaf(q4.z, q4.z, q_sq_partial);
-                q_sq_partial = fmaf(q4.w, q4.w, q_sq_partial);
+                q_sq_partial = gdn_dot4(q4, q4, q_sq_partial);
             }
         }
 

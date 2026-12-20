@@ -29,24 +29,26 @@ static __device__ __forceinline__ void gdn_mma_for_each_state(int v0, int warp, 
 template <int PER_WARP, int V, int N, int warps, typename Acc>
 static __device__ __forceinline__ void gdn_mma_load_state_tiles(
         Acc (&state)[PER_WARP], const void * ptr, ggml_type t, int64_t soff, int v0, int warp) {
+    auto load = [&](const auto * p) {
+        gdn_mma_for_each_state<PER_WARP, V, N, warps, Acc>(v0, warp, [&](int j, int i, int k) { state[j].x[i] = ggml_cuda_cast<float>(p[soff + k]); });
+    };
     if (t == GGML_TYPE_F16) {
-        const half * p = reinterpret_cast<const half *>(ptr) + soff;
-        gdn_mma_for_each_state<PER_WARP, V, N, warps, Acc>(v0, warp, [&](int j, int i, int k) { state[j].x[i] = __half2float(p[k]); });
+        load((const half *) ptr);
     } else {
-        const float * p = reinterpret_cast<const float *>(ptr) + soff;
-        gdn_mma_for_each_state<PER_WARP, V, N, warps, Acc>(v0, warp, [&](int j, int i, int k) { state[j].x[i] = p[k]; });
+        load((const float *) ptr);
     }
 }
 
 template <int PER_WARP, int V, int N, int warps, typename Acc>
 static __device__ __forceinline__ void gdn_mma_store_state_tiles(
         const Acc (&state)[PER_WARP], void * ptr, ggml_type t, int64_t soff, int v0, int warp) {
+    auto store = [&](auto * p) {
+        gdn_mma_for_each_state<PER_WARP, V, N, warps, Acc>(v0, warp, [&](int j, int i, int k) { p[soff + k] = ggml_cuda_cast<std::remove_pointer_t<decltype(p)>>(state[j].x[i]); });
+    };
     if (t == GGML_TYPE_F16) {
-        half * p = reinterpret_cast<half *>(ptr) + soff;
-        gdn_mma_for_each_state<PER_WARP, V, N, warps, Acc>(v0, warp, [&](int j, int i, int k) { p[k] = __float2half_rn(state[j].x[i]); });
+        store((half *) ptr);
     } else {
-        float * p = reinterpret_cast<float *>(ptr) + soff;
-        gdn_mma_for_each_state<PER_WARP, V, N, warps, Acc>(v0, warp, [&](int j, int i, int k) { p[k] = state[j].x[i]; });
+        store((float *) ptr);
     }
 }
 
@@ -103,49 +105,28 @@ template <int C, int V> struct alignas(128) shared {
     static __device__ __forceinline__ int lower_index(int r, int c) { return r * C + c; }
 };
 
-// C=16, V=64 layout: delta, p, inverse and lower reuse the q slot after Q*S and Q*K^T, so 2 blocks fit in 100 KB per SM.
-struct alignas(128) shared_c16_v64 {
+// C=16 layout of the compact kernels: delta, p, inverse and lower reuse the q slot after Q*S and Q*K^T.
+template <int V> struct alignas(128) shared_c16 {
     matrix<16, D> k;
     union {
         matrix<16, D> q;
         struct {
-            matrix<16, 64> delta;
+            matrix<16, V>  delta;
             matrix<16, 16> p;
             matrix<16, 16> inverse;
             float          lower[16 * 16];
         } post;
     } u;
     union {
-        matrix<D, 64>  state;
-        matrix<16, 64> solved;
+        matrix<D, V>  state;
+        matrix<16, V> solved;
     } scratch;
     float prefix[16], beta[16], decay[16], end_decay[16];
 
     static __device__ __forceinline__ int lower_index(int r, int c) { return r * 16 + c; }
 };
-static_assert(sizeof(shared_c16_v64) == 49408, "shared_c16_v64 must fit 2 blocks in 100 KB");
-
-// C=16, V=32 layout: the same reuse of the q slot, so 3 blocks fit in 100 KB per SM.
-struct alignas(128) shared_c16_v32 {
-    matrix<16, D> k;
-    union {
-        matrix<16, D> q;
-        struct {
-            matrix<16, 32> delta;
-            matrix<16, 16> p;
-            matrix<16, 16> inverse;
-            float          lower[16 * 16];
-        } post;
-    } u;
-    union {
-        matrix<D, 32>  state;
-        matrix<16, 32> solved;
-    } scratch;
-    float prefix[16], beta[16], decay[16], end_decay[16];
-
-    static __device__ __forceinline__ int lower_index(int r, int c) { return r * 16 + c; }
-};
-static_assert(sizeof(shared_c16_v32) == 33024, "shared_c16_v32 must fit 3 CTAs/SM on Ada");
+static_assert(sizeof(shared_c16<64>) == 49408, "V=64 must fit 2 blocks in 100 KB");
+static_assert(sizeof(shared_c16<32>) == 33024, "V=32 must fit 3 blocks in 100 KB");
 
 #if defined(AMPERE_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)) || defined(AMD_MFMA_AVAILABLE)
 using namespace ggml_cuda_mma;
@@ -202,52 +183,20 @@ __device__ __forceinline__ tile_t load(const matrix<R, C> & m, int row, int col,
 
 // B is addressed as B-transpose. Preserve both BF16 first-order residual terms.
 // Stagger the al/bl lifetimes to keep fewer fragments live at a time.
-template <int K, bool TA = false, bool TB = false, int UNROLL = 0, int AR, int AC, int BR, int BC>
+template <int K, bool TA = false, bool TB = false, int UNROLL = K / 16, int AR, int AC, int BR, int BC>
 __device__ __forceinline__ void product(acc & c, const matrix<AR, AC> & a, const matrix<BR, BC> & b, int row, int col) {
-    if constexpr (UNROLL == 1) {
-#pragma unroll 1
-        for (int k = 0; k < K; k += 16) {
-            const auto bh = load<b_tile, TB>(b, col, k, false);
-            {
-                const auto al = load<a_tile, TA>(a, row, k, true);
-                mma(c, al, bh);
-            }
-            const auto ah = load<a_tile, TA>(a, row, k, false);
-            mma(c, ah, bh);
-            {
-                const auto bl = load<b_tile, TB>(b, col, k, true);
-                mma(c, ah, bl);
-            }
+#pragma unroll UNROLL
+    for (int k = 0; k < K; k += 16) {
+        const auto bh = load<b_tile, TB>(b, col, k, false);
+        {
+            const auto al = load<a_tile, TA>(a, row, k, true);
+            mma(c, al, bh);
         }
-    } else if constexpr (UNROLL == 2) {
-#pragma unroll 2
-        for (int k = 0; k < K; k += 16) {
-            const auto bh = load<b_tile, TB>(b, col, k, false);
-            {
-                const auto al = load<a_tile, TA>(a, row, k, true);
-                mma(c, al, bh);
-            }
-            const auto ah = load<a_tile, TA>(a, row, k, false);
-            mma(c, ah, bh);
-            {
-                const auto bl = load<b_tile, TB>(b, col, k, true);
-                mma(c, ah, bl);
-            }
-        }
-    } else {
-#pragma unroll
-        for (int k = 0; k < K; k += 16) {
-            const auto bh = load<b_tile, TB>(b, col, k, false);
-            {
-                const auto al = load<a_tile, TA>(a, row, k, true);
-                mma(c, al, bh);
-            }
-            const auto ah = load<a_tile, TA>(a, row, k, false);
-            mma(c, ah, bh);
-            {
-                const auto bl = load<b_tile, TB>(b, col, k, true);
-                mma(c, ah, bl);
-            }
+        const auto ah = load<a_tile, TA>(a, row, k, false);
+        mma(c, ah, bh);
+        {
+            const auto bl = load<b_tile, TB>(b, col, k, true);
+            mma(c, ah, bl);
         }
     }
 }
@@ -596,6 +545,59 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
 }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Stage the chunk of tokens t0..t0+15 in shared memory: q*scale and k, and the gate prefix sums, beta and decays.
+// qoff: offset of q and k for this lane, goff: offset of g and beta.
+template <int V>
+static __device__ __forceinline__ void gdn_c16_stage_chunk(
+        shared_c16<V> & s, const ggml_cuda_gdn_mma_args<float> & a, const int64_t qoff, const int64_t goff, const int64_t t0, const int valid) {
+    constexpr int C         = 16;
+    constexpr int warp_size = 32;
+    constexpr int warps     = 8;
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+#pragma unroll
+    for (int j = 0; j < C / warps; ++j) {
+        const int t = warp + warps * j;
+        const int d = 4 * lane;
+        float4 q = make_float4(0, 0, 0, 0);
+        float4 k = make_float4(0, 0, 0, 0);
+        if (t0 + t < a.n_tokens) {
+            const int64_t off = qoff + (t0 + t) * a.sq2;
+            if ((((uintptr_t) (a.q + off) | (uintptr_t) (a.k + off)) & 15) == 0) {
+                q = *reinterpret_cast<const float4 *>(a.q + off);
+                k = *reinterpret_cast<const float4 *>(a.k + off);
+            } else {
+                q = make_float4(a.q[off], a.q[off + 1], a.q[off + 2], a.q[off + 3]);
+                k = make_float4(a.k[off], a.k[off + 1], a.k[off + 2], a.k[off + 3]);
+            }
+        }
+        s.u.q.store2(t, d, make_float2(q.x * a.scale, q.y * a.scale));
+        s.u.q.store2(t, d + 2, make_float2(q.z * a.scale, q.w * a.scale));
+        s.k.store2(t, d, make_float2(k.x, k.y));
+        s.k.store2(t, d + 2, make_float2(k.z, k.w));
+    }
+    if (warp == 0) {
+        float       g    = lane < valid ? a.g[goff + (t0 + lane) * a.sb2] : 0.f;
+        const float beta = lane < valid ? a.beta[goff + (t0 + lane) * a.sb2] : 0.f;
+#pragma unroll
+        for (int offset = 1; offset < C; offset *= 2) {
+            const float previous = ggml_cuda_shfl_up(g, offset, warp_size);
+            if (lane >= offset) {
+                g += previous;
+            }
+        }
+        if (lane < C) {
+            s.prefix[lane] = g;
+            s.beta[lane]   = beta;
+            s.decay[lane]  = expf(g);
+        }
+        const float g_end = ggml_cuda_shfl(g, valid - 1, warp_size);
+        if (lane < C) {
+            s.end_decay[lane] = expf(g_end - g);
+        }
+    }
+}
+
 static __global__ __launch_bounds__(256, 2) void gdn_single_c16_v64_b2(ggml_cuda_gdn_mma_args<float> a) {
 #if defined(AMPERE_MMA_AVAILABLE)
     constexpr int C         = 16;
@@ -604,7 +606,7 @@ static __global__ __launch_bounds__(256, 2) void gdn_single_c16_v64_b2(ggml_cuda
     constexpr int warps     = 8;
     constexpr int N         = 8;
     extern __shared__ __align__(128) unsigned char bytes[];
-    auto & s = *reinterpret_cast<shared_c16_v64 *>(bytes);
+    auto & s = *reinterpret_cast<shared_c16<64> *>(bytes);
     const int lane  = threadIdx.x;
     const int warp  = threadIdx.y;
     const int tid   = warp * warp_size + lane;
@@ -618,58 +620,13 @@ static __global__ __launch_bounds__(256, 2) void gdn_single_c16_v64_b2(ggml_cuda
         const int64_t soff = ((int64_t) seq * a.H + h) * D * D;
         gdn_mma_load_state_tiles<PER_WARP, V, N, warps>(state, a.state, a.state_in_type, soff, v0, warp);
     }
-    const float * q_base    = a.q    + (seq / a.rq3) * a.sq3 + (h % a.H_k) * a.sq1 + 4 * lane;
-    const float * k_base    = a.k    + (seq / a.rq3) * a.sq3 + (h % a.H_k) * a.sq1 + 4 * lane;
+    const int64_t qoff      = (seq / a.rq3) * a.sq3 + (h % a.H_k) * a.sq1 + 4 * lane;
+    const int64_t goff      = seq * a.sb3 + h * a.sb1;
     const float * v_base    = a.v    + seq * a.sv3 + h * a.sv1 + v0;
-    const float * g_base    = a.g    + seq * a.sb3 + h * a.sb1;
-    const float * beta_base = a.beta + seq * a.sb3 + h * a.sb1;
     float *       out       = a.dst  + ((int64_t) seq * a.n_tokens * a.H + h) * D + v0;
-    auto read_qk = [&](int64_t t, float4 & q, float4 & k) {
-        q = k = make_float4(0, 0, 0, 0);
-        if (t < a.n_tokens) {
-            const int64_t off = t * a.sq2;
-            if ((((uintptr_t) (q_base + off) | (uintptr_t) (k_base + off)) & 15) == 0) {
-                q = *reinterpret_cast<const float4 *>(q_base + off);
-                k = *reinterpret_cast<const float4 *>(k_base + off);
-            } else {
-                q = make_float4(q_base[off], q_base[off + 1], q_base[off + 2], q_base[off + 3]);
-                k = make_float4(k_base[off], k_base[off + 1], k_base[off + 2], k_base[off + 3]);
-            }
-        }
-    };
     for (int64_t t0 = 0; t0 < a.n_tokens; t0 += C) {
         const int valid = min((int64_t) C, a.n_tokens - t0);
-#pragma unroll
-        for (int j = 0; j < C / warps; ++j) {
-            const int t = warp + warps * j;
-            const int d = 4 * lane;
-            float4 q, k;
-            read_qk(t0 + t, q, k);
-            s.u.q.store2(t, d, make_float2(q.x * a.scale, q.y * a.scale));
-            s.u.q.store2(t, d + 2, make_float2(q.z * a.scale, q.w * a.scale));
-            s.k.store2(t, d, make_float2(k.x, k.y));
-            s.k.store2(t, d + 2, make_float2(k.z, k.w));
-        }
-        if (warp == 0) {
-            float       g    = lane < valid ? g_base[(t0 + lane) * a.sb2] : 0.f;
-            const float beta = lane < valid ? beta_base[(t0 + lane) * a.sb2] : 0.f;
-#pragma unroll
-            for (int offset = 1; offset < C; offset *= 2) {
-                const float previous = ggml_cuda_shfl_up(g, offset, warp_size);
-                if (lane >= offset) {
-                    g += previous;
-                }
-            }
-            if (lane < C) {
-                s.prefix[lane] = g;
-                s.beta[lane]   = beta;
-                s.decay[lane]  = expf(g);
-            }
-            const float g_end = ggml_cuda_shfl(g, valid - 1, warp_size);
-            if (lane < C) {
-                s.end_decay[lane] = expf(g_end - g);
-            }
-        }
+        gdn_c16_stage_chunk(s, a, qoff, goff, t0, valid);
 #pragma unroll
         for (int j = 0; j < PER_WARP; ++j) {
             const int ti = warp + j * warps;
@@ -817,33 +774,6 @@ static __global__ __launch_bounds__(256, 2) void gdn_single_c16_v64_b2(ggml_cuda
 #endif
 }
 
-static bool init_c16_v64_b2(int device) {
-    static std::once_flag once[GGML_CUDA_MAX_DEVICES];
-    static bool           available[GGML_CUDA_MAX_DEVICES] = {};
-    std::call_once(once[device], [device] {
-        ggml_cuda_set_device(device);
-        const auto & info = ggml_cuda_info().devices[device];
-        int smem_per_sm = 0, reserved_smem = 0;
-        if (cudaDeviceGetAttribute(&smem_per_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, device) != cudaSuccess ||
-            cudaDeviceGetAttribute(&reserved_smem, cudaDevAttrReservedSharedMemoryPerBlock, device) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return;
-        }
-        // only when 2 blocks fit in the shared memory of one SM
-        if (sizeof(shared_c16_v64) > info.smpbo ||
-            2 * (sizeof(shared_c16_v64) + (size_t) reserved_smem) > (size_t) smem_per_sm) {
-            return;
-        }
-        const auto status = cudaFuncSetAttribute((const void *) gdn_single_c16_v64_b2,
-                                                 cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(shared_c16_v64));
-        available[device] = status == cudaSuccess;
-        if (status != cudaSuccess) {
-            (void) cudaGetLastError();
-        }
-    });
-    return available[device];
-}
-
 static __global__ __launch_bounds__(256, 3) void gdn_single_c16_v32_b3(ggml_cuda_gdn_mma_args<float> a) {
 #if defined(AMPERE_MMA_AVAILABLE)
     constexpr int C         = 16;
@@ -852,7 +782,7 @@ static __global__ __launch_bounds__(256, 3) void gdn_single_c16_v32_b3(ggml_cuda
     constexpr int warps     = 8;
     constexpr int N         = 8;
     extern __shared__ __align__(128) unsigned char bytes[];
-    auto & s = *reinterpret_cast<shared_c16_v32 *>(bytes);
+    auto & s = *reinterpret_cast<shared_c16<32> *>(bytes);
     const int lane  = threadIdx.x;
     const int warp  = threadIdx.y;
     const int slice = blockIdx.x % (D / V);
@@ -872,47 +802,7 @@ static __global__ __launch_bounds__(256, 3) void gdn_single_c16_v32_b3(ggml_cuda
 
     for (int64_t t0 = 0; t0 < a.n_tokens; t0 += C) {
         const int valid = min((int64_t) C, a.n_tokens - t0);
-#pragma unroll
-        for (int j = 0; j < C / warps; ++j) {
-            const int t = warp + warps * j;
-            const int d = 4 * lane;
-            float4 q = make_float4(0, 0, 0, 0);
-            float4 k = make_float4(0, 0, 0, 0);
-            if (t0 + t < a.n_tokens) {
-                const int64_t off = qoff + (t0 + t) * a.sq2;
-                if ((((uintptr_t) (a.q + off) | (uintptr_t) (a.k + off)) & 15) == 0) {
-                    q = *reinterpret_cast<const float4 *>(a.q + off);
-                    k = *reinterpret_cast<const float4 *>(a.k + off);
-                } else {
-                    q = make_float4(a.q[off], a.q[off + 1], a.q[off + 2], a.q[off + 3]);
-                    k = make_float4(a.k[off], a.k[off + 1], a.k[off + 2], a.k[off + 3]);
-                }
-            }
-            s.u.q.store2(t, d, make_float2(q.x * a.scale, q.y * a.scale));
-            s.u.q.store2(t, d + 2, make_float2(q.z * a.scale, q.w * a.scale));
-            s.k.store2(t, d, make_float2(k.x, k.y));
-            s.k.store2(t, d + 2, make_float2(k.z, k.w));
-        }
-        if (warp == 0) {
-            float       g    = lane < valid ? a.g[goff + (t0 + lane) * a.sb2] : 0.f;
-            const float beta = lane < valid ? a.beta[goff + (t0 + lane) * a.sb2] : 0.f;
-#pragma unroll
-            for (int offset = 1; offset < C; offset *= 2) {
-                const float previous = ggml_cuda_shfl_up(g, offset, warp_size);
-                if (lane >= offset) {
-                    g += previous;
-                }
-            }
-            if (lane < C) {
-                s.prefix[lane] = g;
-                s.beta[lane]   = beta;
-                s.decay[lane]  = expf(g);
-            }
-            const float g_end = ggml_cuda_shfl(g, valid - 1, warp_size);
-            if (lane < C) {
-                s.end_decay[lane] = expf(g_end - g);
-            }
-        }
+        gdn_c16_stage_chunk(s, a, qoff, goff, t0, valid);
 #pragma unroll
         for (int j = 0; j < PER_WARP; ++j) {
             const int ti = warp + j * warps;
@@ -1081,10 +971,12 @@ static __global__ __launch_bounds__(256, 3) void gdn_single_c16_v32_b3(ggml_cuda
 #endif
 }
 
-static bool init_c16_v32_b3(int device) {
+// only when BLOCKS blocks fit in the shared memory of one SM
+template <int V, int BLOCKS>
+static bool init_c16(int device, const void * kernel) {
     static std::once_flag once[GGML_CUDA_MAX_DEVICES];
     static bool           available[GGML_CUDA_MAX_DEVICES] = {};
-    std::call_once(once[device], [device] {
+    std::call_once(once[device], [device, kernel] {
         ggml_cuda_set_device(device);
         const auto & info = ggml_cuda_info().devices[device];
         int smem_per_sm = 0, reserved_smem = 0;
@@ -1093,12 +985,11 @@ static bool init_c16_v32_b3(int device) {
             (void) cudaGetLastError();
             return;
         }
-        if (sizeof(shared_c16_v32) > info.smpbo ||
-            3 * (sizeof(shared_c16_v32) + (size_t) reserved_smem) > (size_t) smem_per_sm) {
+        if (sizeof(shared_c16<V>) > info.smpbo ||
+            BLOCKS * (sizeof(shared_c16<V>) + (size_t) reserved_smem) > (size_t) smem_per_sm) {
             return;
         }
-        const auto status = cudaFuncSetAttribute((const void *) gdn_single_c16_v32_b3,
-                                                 cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(shared_c16_v32));
+        const auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(shared_c16<V>));
         available[device] = status == cudaSuccess;
         if (status != cudaSuccess) {
             (void) cudaGetLastError();
@@ -1184,11 +1075,11 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args<T> 
         return init<T, 16, 32, 2>(device) ? gdn_path::slice32_two_blocks : gdn_path::ar;
     }
     // V=32 with 3 blocks per SM when the grid fits in one wave: no tail of V=64 blocks, less state work per SM.
-    if (std::is_same_v<T, float> && a.H * a.n_seqs * 4 <= info.nsm * 3 && init_c16_v32_b3(device)) {
+    if (std::is_same_v<T, float> && a.H * a.n_seqs * 4 <= info.nsm * 3 && init_c16<32, 3>(device, (const void *) gdn_single_c16_v32_b3)) {
         return gdn_path::slice32_three_blocks;
     }
     // a larger grid: V=64 with 2 blocks per SM has twice the active warps and half the Gram work of V=32
-    if (std::is_same_v<T, float> && init_c16_v64_b2(device)) {
+    if (std::is_same_v<T, float> && init_c16<64, 2>(device, (const void *) gdn_single_c16_v64_b2)) {
         return gdn_path::slice64_two_blocks;
     }
     return init<T, 16, 128>(device) ? gdn_path::whole_head : gdn_path::ar;
@@ -1222,11 +1113,11 @@ bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args<T> & a, c
 #if !defined(GGML_USE_MUSA)
     } else if (path == gdn_path::slice32_three_blocks) {
         if constexpr (std::is_same_v<T, float>) {
-            gdn_single_c16_v32_b3<<<a.H * a.n_seqs * 4, dim3(32, 8), sizeof(shared_c16_v32), stream>>>(a);
+            gdn_single_c16_v32_b3<<<a.H * a.n_seqs * 4, dim3(32, 8), sizeof(shared_c16<32>), stream>>>(a);
         }
     } else if (path == gdn_path::slice64_two_blocks) {
         if constexpr (std::is_same_v<T, float>) {
-            gdn_single_c16_v64_b2<<<a.H * a.n_seqs * 2, dim3(32, 8), sizeof(shared_c16_v64), stream>>>(a);
+            gdn_single_c16_v64_b2<<<a.H * a.n_seqs * 2, dim3(32, 8), sizeof(shared_c16<64>), stream>>>(a);
         }
 #endif
     } else {
