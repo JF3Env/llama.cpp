@@ -332,9 +332,9 @@ static constexpr __host__ __device__ tile_x_sizes mmq_get_dp4a_tile_x_sizes(ggml
 }
 
 static constexpr __host__ __device__ int ggml_cuda_mmq_get_iq_lut_words(const ggml_type type, const int J) {
-    // Stage IQ LUTs into shared memory while maximizing Ada occupancy (100 KiB SMEM/SM, 1 KiB reserved/CTA):
-    // - IQ2_XXS uses I=64, 128 thr, occ=4 at J=16 so its 2 KiB LUT fits in 23.3 KiB (4 CTAs/SM); <= 2 KiB fits at I=128 for J >= 24.
-    // - IQ1_M/IQ2_S use I=64, 128 thr, occ=3 at J=16 so their 8 KiB LUTs fit in 31.3 KiB (3 CTAs/SM).
+    // Stage the IQ LUTs in shared memory where the occupancy stays (100 KiB per SM, 1 KiB reserved per block):
+    // - IQ2_XXS: I=64 and 4 blocks per SM at J=16, the 2 KiB LUT also fits at I=128 for J >= 24.
+    // - IQ1_M/IQ2_S: I=64 and 3 blocks per SM at J=16 with their 8 KiB LUTs.
     // - IQ1_S stays at I=128 and stages LUT from J >= 64.
     // - IQ2_XS re-quantizes to Q8_0 on load and reads the LUT from global memory.
     switch (type) {

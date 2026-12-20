@@ -17,7 +17,7 @@
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
-#include "q8_1-few-store.cuh"
+#include "q8_1-targets.cuh"
 #include "quantize.cuh"
 #include "rope.cuh"
 #include "set-rows.cuh"
@@ -3864,8 +3864,8 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             i = j;
         }
     }
-    // Move an independent gate MUL_MAT ahead of [RMS_NORM, MUL(w)] when it feeds [RESHAPE -> UNARY -> MUL(norm, gated)]
-    // (e.g. Qwen3.8/Qwen3Next GDN output norm+gate), enabling single-kernel norm+gate+Q8_1 fusion.
+    // Move an independent gate MUL_MAT ahead of [RMS_NORM, MUL(w)] when it feeds [RESHAPE -> UNARY -> MUL(norm, gated)],
+    // so that norm, gate and Q8_1 fuse into one kernel.
     for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
         const ggml_tensor * rms = cgraph->nodes[i + 0];
         const ggml_tensor * mw  = cgraph->nodes[i + 1];

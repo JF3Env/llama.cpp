@@ -3,7 +3,7 @@
 #include "common-launch.cuh"
 #include "unary.cuh"
 #include "convert.cuh"
-#include "q8_1-few-store.cuh"
+#include "q8_1-store.cuh"
 
 static __device__ __forceinline__ float op_abs(float x) {
     return fabsf(x);

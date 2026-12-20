@@ -59,11 +59,11 @@ static constexpr __host__ __device__ int mmq_few_unit_size(const ggml_type type)
     }
 }
 
-// Units of 256 values per ring stage: 1 for fused gate/up (loads 1 unit of up + 1 unit of gate per stage),
-// Q6_K, Q8_0 (halves smem 69.6->34.8 KB for 2 CTAs/SM on Ada), Q4_K ncg=1 (drops 244->167 regs & enables
-// cp.async pipelining at K=2048), Q3_K ncg=2 (eliminates 40B local spill), MUL_MAT_ID (enables cp.async
-// overlap on short-K MoE), F8_E4M3, 3 column groups (fewer free registers) and 32-row tiles (2 blocks per SM), else 2.
+// Units of 256 values per ring stage: 1 for Q6_K, 3 column groups (fewer free registers) and 32-row tiles (2 blocks per SM), else 2.
+// Also 1 for fused gate/up (a stage holds a unit of each), Q8_0 (2 blocks per SM), Q4_K with 1 column group and Q3_K with 2 (no spills),
+// and MUL_MAT_ID, whose short K needs small stages for the loads to overlap.
 // fp4: NVFP4 with 4-bit src1, which has enough free registers for 2 units with 3 column groups.
+// F8_E4M3: 1 unit, else a block needs 72 KB of shared memory and only one fits into an SM.
 static constexpr __host__ __device__ int mmq_few_nunits_stage(
         const ggml_type type, const int ncg, const int nmt, const bool fp4, const bool has_fusion = false, const bool has_ids = false) {
     return has_fusion || has_ids || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_F8_E4M3 ||
@@ -71,8 +71,8 @@ static constexpr __host__ __device__ int mmq_few_nunits_stage(
            (ncg > 2 && !fp4) || nmt > 1 ? 1 : 2;
 }
 
-// A third ring stage keeps 2 full stages in flight for unfused Q6_K and Q4_K (ncg=1, nmt=1, 27.6 KB -> 3 CTAs/SM);
-// fused gate/up, MUL_MAT_ID (K=512 = 2 units), tall tiles, and Q8_0 stay at 2 stages to preserve occupancy.
+// A third ring stage keeps 2 full stages in flight for Q6_K and for Q4_K with 1 column group.
+// Fused gate/up, MUL_MAT_ID and tall tiles keep 2 stages, a third one costs occupancy.
 static constexpr __host__ __device__ int mmq_few_nstages(
         const ggml_type type, const int ncg = 1, const int nmt = 1, const bool has_fusion = false, const bool has_ids = false) {
     if (has_fusion || has_ids || nmt > 1) {
@@ -467,7 +467,7 @@ static __device__ __forceinline__ void mmq_few_vec_dot_q3_K(const char * const (
     for (int n = 0; n < 2; ++n) {
         int hm[2][2];
         int qs[2][2];
-        int sc[2][2]; // unpack only the 8 scales needed for this half to eliminate 255-reg spilling
+        int sc[2][2]; // only the 8 scales of this half, all 16 do not fit in registers
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
             const block_q3_K * bx = (const block_q3_K *) x[r];
@@ -2313,7 +2313,7 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
     if (has_ids) { // after MMVQ, which is faster up to its max. batch size
         return get_mmvq_mmid_max_batch(type, cc) + 1;
     }
-    switch (type) { // all GPUs except DGX Spark, tuned on RTX 5090 / RTX PRO 5000 / RTX 4070 sm_89
+    switch (type) { // all GPUs except DGX Spark, tuned on RTX 5090 / RTX PRO 5000 / RTX 4070
         case GGML_TYPE_Q4_0:    return 5;
         case GGML_TYPE_Q2_K:    return 3;
         case GGML_TYPE_Q3_K:    return 3;

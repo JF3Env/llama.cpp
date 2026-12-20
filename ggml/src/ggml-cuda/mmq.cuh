@@ -1092,8 +1092,7 @@ static constexpr __device__ int mul_mat_q_stream_k_fixup_nthreads() {
     // GCN wave64 needs the full MMQ thread count to keep the same nthreads/64 wavefronts.
     return ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1);
 #elif defined(AMPERE_MMA_AVAILABLE)
-    // On Ampere+ (sm_80+), full nthreads (8 warps) halves sum[J/nwarps] registers and doubles
-    // warp occupancy to hide ~89% long_scoreboard DRAM latency when J is divisible by nwarps.
+    // Ampere and newer: when nwarps divides J, all warps halve the sum[] registers and hide more memory latency.
     constexpr int nthreads = ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1);
     constexpr int nwarps   = nthreads / ggml_cuda_get_physical_warp_size();
     return (J % nwarps == 0) ? nthreads : (nthreads / 2);
@@ -1309,7 +1308,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     const int64_t tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
     const int64_t tiles_efficiency_percent = int64_t(100) * ntiles_dst / (nsm*tiles_nwaves);
     // GCN and CDNA configs run several blocks per CU, so stream-k uses one block per occupancy slot.
-    // On Ada dense matrices with 128-thread occ>=2 tiles, fill all occupancy slots per SM.
+    // on Ada, dense matrices with 128-thread tiles of occupancy >= 2 fill all occupancy slots
     const bool multi_block_cu = GGML_CUDA_CC_IS_GCN(cc) || GGML_CUDA_CC_IS_CDNA(cc);
     const bool ada_multi_block = cc == GGML_CUDA_CC_ADA_LOVELACE && args.ids_dst == nullptr &&
         config.nthreads <= 128 && config.occupancy > 1;
@@ -1375,7 +1374,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     const dim3 block_nums_fixup(block_nums_stream_k.x, config.I/warp_size, 1);
 
     // GCN wave64 already halves the warp count relative to NVIDIA warp32, so halving nwarps again would halve fixup parallelism.
-    // Ampere+ NVIDIA GPUs also use full nwarps when J % nwarps == 0 to halve sum[] regs and double active warps.
+    // Ampere and newer use all warps when nwarps divides J, as the matmul does.
     const bool full_nwarps_fixup = GGML_CUDA_CC_IS_GCN(cc) ||
         (ampere_mma_available(ggml_cuda_highest_compiled_arch(cc)) && (J % nwarps == 0));
     const int nwarps_fixup = full_nwarps_fixup ? nwarps : nwarps/2;

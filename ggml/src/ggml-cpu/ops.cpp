@@ -11339,8 +11339,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     const int64_t K = ggml_get_op_params_i32(dst, 0);
     GGML_ASSERT(K >= 1);
     // per-seq stride in elements (seq s starts at state + s * seq_stride)
-    const size_t  state_el_size    = ggml_type_size(src_state->type);
-    const int64_t state_seq_stride = src_state->nb[3] / state_el_size;
+    const int64_t state_seq_stride = src_state->nb[3] / ggml_type_size(src_state->type);
 
     // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
     const ggml_tensor * src_pk    = dst->src[6];
@@ -11400,16 +11399,10 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
         // copy input state into the working buffer and operate in-place
         // state layout [S_v, S_v, H, n_seqs]: seq iv3 starts at iv3 * state_seq_stride.
         const int64_t s_in_elem = iv3 * state_seq_stride + iv1 * S_v * S_v;
-        if (src_state->type == GGML_TYPE_F32) {
-            const float * s_in = (const float *) state_in_base + s_in_elem;
-            memcpy(s_out, s_in, S_v * S_v * sizeof(float));
-        } else if (src_state->type == GGML_TYPE_F16) {
-            const ggml_fp16_t * s_in = (const ggml_fp16_t *) state_in_base + s_in_elem;
-            for (int64_t i = 0; i < S_v * S_v; ++i) {
-                s_out[i] = GGML_FP16_TO_FP32(s_in[i]);
-            }
+        if (src_state->type == GGML_TYPE_F16) {
+            ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) state_in_base + s_in_elem, s_out, S_v * S_v);
         } else {
-            GGML_ABORT("unsupported gated_delta_net state type");
+            memcpy(s_out, (const float *) state_in_base + s_in_elem, S_v * S_v * sizeof(float));
         }
 
         if (src_pk) {

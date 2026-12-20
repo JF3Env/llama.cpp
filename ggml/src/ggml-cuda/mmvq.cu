@@ -1686,9 +1686,7 @@ static __global__ void mul_mat_vec_q(
     }
 
 
-    // Half-warp-per-row fast path (16 threads/row, zero barriers):
-    // When rows_per_half_warp == 2 (!has_fusion, Q4_K/Q5_K), each half-warp computes 2 contiguous rows
-    // reusing hoisted Q8_1 activations in registers and writing float2, cutting y loads 2x while preserving full SM occupancy.
+    // Half warp per row, no barriers. With rows_per_half_warp == 2 a half warp computes 2 rows with the same y registers.
     constexpr int k_threads = qi / vdr;
     if constexpr (half_warp && small_k && ncols_dst == 1 && rows_per_cuda_block == 2 * nwarps && warp_size == 32 && k_threads <= 16) {
         constexpr int hw_size = 16;
@@ -1826,11 +1824,8 @@ static __global__ void mul_mat_vec_q(
         return;
     } else if constexpr (!has_fusion && !smem_lut && small_k && ncols_dst > 1 && warp_size == 32 && k_threads <= 16 &&
                          ((half_warp && rows_per_cuda_block == 2 * nwarps) || (!half_warp && rows_per_cuda_block == nwarps))) {
-        // Zero-barrier multi-column short-K fast path (ncols_dst = 2..8):
-        // half_warp=true assigns 16 lanes/row (2 rows/warp = 2*nwarps rows/block) when blocks_per_row_x * k_threads <= 16;
-        // half_warp=false assigns 32 lanes/row (1 row/warp = nwarps rows/block) when blocks_per_row_x * k_threads <= 32.
-        // Eliminates 50%-87.5% idle threads and 41%-56% __syncthreads() barrier stalls (e.g. Qwen4 hc_up Q4_K [256, 8192]
-        // and ffn_down_shexp Q5_K [512, 2048] during MTP/DFlash speculative verification).
+        // Short K and 2..8 columns, no barriers: 16 lanes per row with half_warp, else 32.
+        // A row of blocks_per_row_x * k_threads iterations then fits in one group of lanes.
         constexpr int group_size = half_warp ? 16 : 32;
         const int sub_warp = half_warp ? (threadIdx.x / 16) : 0;
         const int sub_lane = half_warp ? (threadIdx.x % 16) : threadIdx.x;
@@ -1867,11 +1862,9 @@ static __global__ void mul_mat_vec_q(
     } else if constexpr (!has_fusion && small_k && ncols_dst > 1 && smem_lut &&
                          ((!half_warp && rows_per_cuda_block == nwarps) || (half_warp && ncols_dst == 2 && rows_per_cuda_block == 2 * nwarps)) &&
                          vdr * warp_size >= qi && mmvq_iq_smem_lut_words<type>() > 0) {
-        // Multi-column IQ path: zero reduction barrier (warp-level reduction only) and single-decode weight reuse
-        // across ncols_dst columns. Compact LUTs (<= 4 KB: IQ3_XXS/IQ2_XXS/IQ3_S/IQ2_XS) stage in SMEM; 8 KB LUTs
-        // (IQ1_S/IQ1_M/IQ2_S) read L1TEX-cached global LUTs (0 B SMEM, no bank conflicts). When half_warp=true
-        // (ncols_dst=2), each warp owns 2 rows and reuses preloaded Q8_1 activations u[2][8] across both rows,
-        // halving y LDG pressure and eliminating small_k=0 CTA barrier stalls (e.g. K=5120: 20/4 = 5 exact warp iters).
+        // Multi-column IQ path: warp reductions only, each weight decoded once for all columns.
+        // LUTs of at most 4 KB go to shared memory, larger ones are read from global memory through L1.
+        // With half_warp (2 columns) a warp computes 2 rows with the same y registers.
         constexpr int  smem_lut_words = mmvq_iq_smem_lut_words<type>();
         constexpr bool stage_smem     = smem_lut_words <= 1024;
         [[maybe_unused]] __shared__ alignas(16) uint32_t s_lut[stage_smem ? smem_lut_words : 1];
@@ -2824,8 +2817,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
         bool       use    = nwarps > 1 && blocks_per_row_x <= nwarps * blocks_per_iter_1warp;
         if (!use && cc == GGML_CUDA_CC_ADA_LOVELACE && c_ncols_dst == 1 && nwarps > 1 && !has_ids &&
             vdr * warp_size >= qi && (int64_t) nrows_x * nchannels_dst >= 1024) {
-            // Compact 256-weight superblocks (Q2_K, Q3_K and all IQ1/IQ2/IQ3 with shared-memory staged LUT grids)
-            // where 1-warp-per-row eliminates barrier stalls and L1TEX LUT contention on Ada Lovelace (sm_89).
+            // small 256-weight superblocks: one warp per row has no barriers and less LUT contention in L1
             constexpr bool is_low_bit_ada =
                 type == GGML_TYPE_Q2_K    || type == GGML_TYPE_Q3_K    ||
                 type == GGML_TYPE_IQ1_S   || type == GGML_TYPE_IQ1_M   ||
@@ -2871,8 +2863,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
     // Whether doubling nwarps pays off on the ncols_dst == 1 path, where K sets the K loop trip count.
     const auto should_halve_iters = [&] {
-        // Ada Lovelace (46 SMs): narrow-N long-K Q8_0 (e.g. Qwen4 HC down_inject [8192, 260])
-        // has only ~5.6 CTAs/SM at nwarps=4 (41% active warps, 22% LG throttle); doubling to 8 warps lifts occupancy.
+        // on Ada, Q8_0 with few rows and a long K has too few warps per SM at 4 warps per block
         if (cc == GGML_CUDA_CC_ADA_LOVELACE && type == GGML_TYPE_Q8_0 && !has_ids &&
             nrows_x <= 512 && blocks_per_row_x >= 64) {
             return true;

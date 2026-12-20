@@ -258,8 +258,7 @@ __global__ void topk_moe_cuda(const float *         logits,
 
     float wt_sum = 0.f;
 
-    // Fast scalar slot when n_expert_used <= warp_size (true for almost all MoE models, e.g. Qwen4 256x8)
-    // avoids 8-way predicated writes and cuts latency on single-token decode while keeping 0 local spills.
+    // with n_expert_used <= warp_size each lane keeps one slot, no predicated writes into the array
     float output_weights[experts_per_thread];
 
 #pragma unroll
@@ -405,10 +404,8 @@ static __device__ __forceinline__ float topk_ordered_u32_to_float(uint32_t k) {
     return __uint_as_float(k ^ mask);
 }
 
-// Compact, single-warp-per-row fast path for standard 256-expert Top-8 softmax+norm MoE routing
-// on Ampere/Ada/Blackwell (sm_80+). Uses 2x float4 LDG.E.128, order-preserving uint32 keys with
-// hardware REDUX.SYNC.{MAX,MIN}.U32 (replacing 40 dependent SHFL.BFLY hops), a compact rolled k-loop
-// (~2 KB SASS fitting in L0 I-cache), and coalesced 32-byte writes for ids/weights.
+// One warp per row for 256-expert top-8 softmax+norm routing on Ampere and newer.
+// The float keys map to order-preserving uint32, so the warp max and min use __reduce_max_sync and __reduce_min_sync.
 template <bool multi_warp>
 __launch_bounds__(multi_warp ? TOPK_MOE_ROWS_PER_BLOCK * 32 : 32, 1)
 static __global__ void topk_moe_softmax_norm_256_k8(

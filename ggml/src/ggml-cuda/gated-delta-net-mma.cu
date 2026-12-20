@@ -103,9 +103,7 @@ template <int C, int V> struct alignas(128) shared {
     static __device__ __forceinline__ int lower_index(int r, int c) { return r * C + c; }
 };
 
-// Compact shared layout for C=16, V=64 that overlays post-Q matrices (delta, p, inverse, lower)
-// onto q's 8 KB slot once Q*S and Q*K^T finish, reducing smem from 56,576 B to 49,408 B so
-// 2 CTAs/SM fit in Ada Lovelace's 100 KB shared memory (2 * (49,408 + 1,024) = 100,864 <= 102,400).
+// C=16, V=64 layout: delta, p, inverse and lower reuse the q slot after Q*S and Q*K^T, so 2 blocks fit in 100 KB per SM.
 struct alignas(128) shared_c16_v64 {
     matrix<16, D> k;
     union {
@@ -125,12 +123,9 @@ struct alignas(128) shared_c16_v64 {
 
     static __device__ __forceinline__ int lower_index(int r, int c) { return r * 16 + c; }
 };
-static_assert(sizeof(shared_c16_v64) == 49408, "shared_c16_v64 must fit 2 CTAs/SM on Ada");
+static_assert(sizeof(shared_c16_v64) == 49408, "shared_c16_v64 must fit 2 blocks in 100 KB");
 
-// Compact shared layout for C=16, V=32 that overlays post-Q matrices (delta, p, inverse, lower)
-// onto q's 8 KB slot once Q*S and Q*K^T finish, reducing smem from 38,144 B to 33,024 B so
-// 3 CTAs/SM fit in Ada Lovelace's 100 KB shared memory (3 * (33,024 + 1,024) = 102,144 <= 102,400).
-// On 46-SM Ada (138 CTAs/wave), H=32 (128 CTAs) finishes in 1 wave with 25% less state work per SM.
+// C=16, V=32 layout: the same reuse of the q slot, so 3 blocks fit in 100 KB per SM.
 struct alignas(128) shared_c16_v32 {
     matrix<16, D> k;
     union {
@@ -206,7 +201,7 @@ __device__ __forceinline__ tile_t load(const matrix<R, C> & m, int row, int col,
 }
 
 // B is addressed as B-transpose. Preserve both BF16 first-order residual terms.
-// Stagger al/bl lifetimes to cut peak fragment register pressure (eliminates spills at 128 regs).
+// Stagger the al/bl lifetimes to keep fewer fragments live at a time.
 template <int K, bool TA = false, bool TB = false, int UNROLL = 0, int AR, int AC, int BR, int BC>
 __device__ __forceinline__ void product(acc & c, const matrix<AR, AC> & a, const matrix<BR, BC> & b, int row, int col) {
     if constexpr (UNROLL == 1) {
@@ -682,7 +677,7 @@ static __global__ __launch_bounds__(256, 2) void gdn_single_c16_v64_b2(ggml_cuda
         }
         __syncthreads();
 
-        // Stage 1 (s.u.q live): Q*S -> base_output (all 8 warps), K*K^T (warps 0..1) and Q*K^T (warps 2..3) in regs
+        // Stage 1 (s.u.q live): Q*S -> base_output (all 8 warps), K*K^T (warps 0..1) and Q*K^T (warps 2..3) in registers
         acc base_output;
         {
             acc qs;
@@ -834,7 +829,7 @@ static bool init_c16_v64_b2(int device) {
             (void) cudaGetLastError();
             return;
         }
-        // Only enable when 2 CTAs/SM genuinely fit in SM shared memory (e.g. Ada 100 KB / Ampere+ >= 100 KB).
+        // only when 2 blocks fit in the shared memory of one SM
         if (sizeof(shared_c16_v64) > info.smpbo ||
             2 * (sizeof(shared_c16_v64) + (size_t) reserved_smem) > (size_t) smem_per_sm) {
             return;
@@ -1000,7 +995,7 @@ static __global__ __launch_bounds__(256, 3) void gdn_single_c16_v32_b3(ggml_cuda
         }
         __syncthreads();
 
-        // Stage 4: warps 0..3 compute solved = inverse * delta (reusing dead stage1_acc in regs);
+        // Stage 4: warps 0..3 compute solved = inverse * delta (reusing the stage1_acc registers);
         // warps 4..7 prescale their state tiles concurrently.
         if (warp < 4) {
             const int c = warp * N;
@@ -1019,9 +1014,8 @@ static __global__ __launch_bounds__(256, 3) void gdn_single_c16_v32_b3(ggml_cuda
         }
         __syncthreads();
 
-        // Stage 5+6 overlapped: warps 0..3 write delta = solved * end_decay, signal barrier 2
-        // via bar.arrive without waiting, sync among warps 0..3, and fall directly into Stage 6
-        // while warps 4..7 finish out = base_output + P * solved.
+        // Stage 5+6 overlapped: warps 0..3 write delta = solved * end_decay, arrive at barrier 2 without a wait and go on to stage 6.
+        // Warps 4..7 compute out = base_output + P * solved at the same time.
         if (warp < 4) {
             const int c = warp * N;
 #pragma unroll
@@ -1189,13 +1183,11 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args<T> 
         }
         return init<T, 16, 32, 2>(device) ? gdn_path::slice32_two_blocks : gdn_path::ar;
     }
-    // When V=32 fits in a single full wave at 3 CTAs/SM (e.g. H=32 -> 128 <= 138 CTAs on 46-SM Ada),
-    // compact V=32 @ 3 CTAs/SM eliminates the V=64 2-CTA-vs-1-CTA tail imbalance and cuts state MMA per SM by 25%.
+    // V=32 with 3 blocks per SM when the grid fits in one wave: no tail of V=64 blocks, less state work per SM.
     if (std::is_same_v<T, float> && a.H * a.n_seqs * 4 <= info.nsm * 3 && init_c16_v32_b3(device)) {
         return gdn_path::slice32_three_blocks;
     }
-    // When whole-head grid exceeds SM count/2, compact V=64 @ 2 CTAs/SM doubles active warp occupancy
-    // and halves Gram duplication vs V=32, cutting tail-wave latency on mid-SM GPUs (e.g. H=48 on 46-SM Ada).
+    // a larger grid: V=64 with 2 blocks per SM has twice the active warps and half the Gram work of V=32
     if (std::is_same_v<T, float> && init_c16_v64_b2(device)) {
         return gdn_path::slice64_two_blocks;
     }

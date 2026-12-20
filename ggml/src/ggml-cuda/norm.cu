@@ -5,7 +5,7 @@
 #include "common-math.cuh"
 #include "norm.cuh"
 #include "convert.cuh"
-#include "q8_1-few-store.cuh"
+#include "q8_1-store.cuh"
 #include <cstdint>
 
 template <int block_size, bool do_multiply = false, bool do_add = false>

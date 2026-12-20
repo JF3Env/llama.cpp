@@ -176,11 +176,8 @@ static int ggml_cuda_mmq_get_J_best(
         }
     }
 
-    // On Ada Lovelace (sm_89), when a dense matrix produces very few output tiles at J_best
-    // (ntiles * 2 < nsm), large J forces heavy Stream-K splitting, tmp_fixup traffic, or idle SMs.
-    // - Unfused: step J=128 -> J=64 (e.g. Qwen4 Q8_0 [260,8192] / [64,2048], pp128 small dense projections).
-    // - Fused gate+up+GLU (no Stream-K): step J down (down to 32) until ntiles * 2 >= nsm so a single
-    //   fused wave (32..46 CTAs) replaces 2x Stream-K + 2x fixup + GLU (e.g. Qwen4 Q5_K shexp pp128/256/512).
+    // On Ada, a dense matrix with few tiles (ntiles * 2 < nsm) leaves SMs idle or needs much Stream-K work at a large J.
+    // Unfused: J=128 becomes 64. Fused gate+up+GLU: J goes down to 32 until one fused wave fills the GPU.
     if (cc == GGML_CUDA_CC_ADA_LOVELACE && nrows_x > 0 && nsm > 0 && J_best > 0) {
         if (is_fusion) {
             while (J_best >= 64) {
@@ -707,8 +704,7 @@ bool ggml_cuda_mmq_fusion_is_efficient(
     const int64_t nrows_tile = cfg.I / 2;
     const int64_t ntiles     = (ncols + J_best - 1)/J_best * ((nrows_x + nrows_tile - 1)/nrows_tile) * nchannels;
     // Same condition as launch_mul_mat_q uses to run the stream-k kernel with one block per tile.
-    // On Ada Lovelace (sm_89), a single fused wave (>= 65% of SM slots, e.g. 32 CTAs @ occ=1 or 64 CTAs @ occ=2) still
-    // beats 2x Stream-K + 2x fixup + standalone GLU by eliminating fixup traffic, 2nd Y read, and GLU launches.
+    // On Ada a fused wave counts all occupancy slots: even when it is not full, it is faster than 2 Stream-K matmuls with fixups and a GLU.
     const int64_t nslots = (cc == GGML_CUDA_CC_ADA_LOVELACE && cfg.occupancy > 1) ? (int64_t) nsm * cfg.occupancy : (int64_t) nsm;
     const int64_t tiles_nwaves             = (ntiles + nslots - 1) / nslots;
     const int64_t tiles_efficiency_percent = 100 * ntiles / (nslots*tiles_nwaves);

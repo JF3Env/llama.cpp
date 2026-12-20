@@ -1757,8 +1757,8 @@ struct llama_moe_cache::impl {
     // the slots of the cached experts (-1 for the others) and the slots of the copied experts (-1 for the others)
     // share: once the cache is full, the device leaves the CPU share of the misses to the host as moe_cache_lru::plan does: they get zero slots,
     //        are in neither of the two planes of slots, and one more plane has these experts, -1 for the others
-    // defer (with share): the copied misses are left to the host too, see impl::defer
-    ggml_tensor * build_assign(ggml_context * ctx, const group & g, int32_t il, ggml_tensor * ids, bool share = false, bool defer = false) const {
+    // host_copied (with share): the copied misses are left to the host too, see impl::defer
+    ggml_tensor * build_assign(ggml_context * ctx, const group & g, int32_t il, ggml_tensor * ids, bool share = false, bool host_copied = false) const {
         ggml_tensor * args[] = { ids, g.dev.map, g.dev.lru, g.dev.crf, g.dev.last_use, g.dev.clock, g.dev.decay, g.dev.carry };
         ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_I32, ggml_nelements(ids), share ? 5 : 4, 1, 1, args, share ? 8 : 7, nullptr, 1,
             const_cast<char *>("ggml_internal_cache_assign"));
@@ -1768,7 +1768,7 @@ struct llama_moe_cache::impl {
         if (share) {
             res->op_params[GGML_INTERNAL_OP_PARAMS + 3] = (int32_t) cpu_share_q;
             res->op_params[GGML_INTERNAL_OP_PARAMS + 4] = n_zero;
-            res->op_params[GGML_INTERNAL_OP_PARAMS + 5] = defer ? 1 : 0;
+            res->op_params[GGML_INTERNAL_OP_PARAMS + 5] = host_copied ? 1 : 0;
         }
         return res;
     }
@@ -3186,23 +3186,19 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
     }
 
     ggml_tensor * experts = build(cur, selected_experts, lookup.slots, true, user_data);
-    if (lookup.slots_miss != nullptr) {
-        // the cached experts first, so that they are computed while the missing ones are copied, each pass gives zero for the other experts
+    if (lookup.slots_miss != nullptr || ticket != nullptr) {
+        // the cached experts and the overlap first: the device computes them while it copies the misses or the host computes its experts
         ggml_build_forward_expand(g.gf, experts);
         if (overlap != nullptr) {
             ggml_build_forward_expand(g.gf, overlap);
         }
+    }
+    if (lookup.slots_miss != nullptr) {
+        // each pass gives zero for the experts of the other pass
         experts = ggml_add(g.ctx0, experts, build(cur, selected_experts, lookup.slots_miss, true, user_data));
         g.cb(experts, "ffn_moe_down_merged", lookup.il);
     }
     if (ticket != nullptr) {
-        if (lookup.slots_miss == nullptr) {
-            // the device computes the overlap while the host computes its experts
-            ggml_build_forward_expand(g.gf, experts);
-            if (overlap != nullptr) {
-                ggml_build_forward_expand(g.gf, overlap);
-            }
-        }
         experts = pimpl->build_host_add(g.ctx0, experts, ticket, lookup.host_ids, sel, input);
         ggml_backend_sched_set_tensor_backend(g.sched, experts, pimpl->backend(lookup.il));
         g.cb(experts, "ffn_moe_down_merged", lookup.il);

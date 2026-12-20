@@ -6,7 +6,6 @@
 #include "fattn-vec-quant.cuh"
 #include "convert.cuh"
 #include "mma.cuh"
-#include "q8_1-few-store.cuh"
 
 // tokens scored per block by the tile kernel
 #define LIGHTNING_INDEXER_TILE_TOKENS 8
@@ -257,8 +256,7 @@ static __global__ void lightning_indexer_kernel_vec(
     float score_k[K_VECS_PER_WARP] = { 0.0f };
 
     if constexpr (N_HEAD <= 8) {
-        // Small head count (e.g. Qwen4 N_HEAD=4, N_EMBD=128): read Q directly through L1 cache
-        // broadcast across warps with 0 shared memory and 0 loop __syncthreads() barriers (down from 8).
+        // few heads: all warps read Q through L1, no shared memory and no barriers in the loop
 #pragma unroll
         for (int i_head = 0; i_head < N_HEAD; ++i_head) {
             const float  w_val = W ? w_base[i_head] : const_w;

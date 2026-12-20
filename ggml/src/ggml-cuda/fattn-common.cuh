@@ -968,8 +968,7 @@ void launch_fattn(
             const int tiles_nwaves             = (ntiles_dst + max_blocks - 1) / max_blocks;
             const int tiles_efficiency_percent = 100 * ntiles_dst / (max_blocks*tiles_nwaves);
 
-            // With kv_rows (e.g. Qwen 4 QSA grouped row lists), the padded list width can be 4x-8x larger than KV_max,
-            // so Stream-K splits across dead tail padding cause severe CTA imbalance plus fixup overhead.
+            // with kv_rows the padded row list can be much longer than KV_max, Stream-K then splits over padding
             if (prefer_whole_tiles && (tiles_efficiency_percent >= 75 || (is_ada && kv_rows && ntiles_dst >= max_blocks))) {
                 return false;
             }

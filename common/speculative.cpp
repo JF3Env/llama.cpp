@@ -2959,27 +2959,24 @@ static bool common_speculative_is_neural_draft(common_speculative_type type) {
            type == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
 }
 
-// Zero-cost lossless 8-gram suffix tail extension (verified by the target model):
-// looks up the last 8 tokens of [prompt, id_last, result...] in the recent history window
-// and extends result in quantized +4/+8 steps so target verify batch sizes stay bounded
-// within the shape-keyed CUDA graph cache while preventing short false matches on prose.
+// Extend the draft with the tokens that followed the last 8 tokens of [prompt, id_last, result...] in the recent history.
+// The target model verifies them. The draft grows in steps of 4 tokens, so few batch shapes reach the target.
 static void common_speculative_extend_suffix_ngram(
         const llama_tokens & hist,
         llama_token          id_last,
         llama_tokens &       result,
         int32_t              max_total,
         int32_t              max_ext) {
-    constexpr int32_t n_key   = 8;
-    constexpr int32_t step    = 4;
+    constexpr int32_t n_key    = 8;
+    constexpr int32_t step     = 4;
+    constexpr int64_t n_window = 4096; // history tokens to search
+
     const int32_t cur_len = (int32_t) result.size();
     const int32_t room    = std::min(max_ext, max_total - cur_len);
-    if (room < step || cur_len <= 0) {
-        return;
-    }
-
-    const int64_t H = (int64_t) hist.size();
-    const int64_t L = H + 1 + cur_len;
-    if (H < n_key || L < n_key + step) {
+    const int64_t H       = (int64_t) hist.size();
+    // the last match start that is followed by at least step tokens before result
+    const int64_t end_p   = H + 1 - n_key - step;
+    if (room < step || cur_len <= 0 || end_p < 0) {
         return;
     }
 
@@ -2993,43 +2990,20 @@ static void common_speculative_extend_suffix_ngram(
         return result[(size_t) (idx - H - 1)];
     };
 
-    llama_token q[n_key];
-    for (int32_t k = 0; k < n_key; ++k) {
-        q[k] = tok_at(L - n_key + k);
-    }
-
-    // Scan recent history (up to 4096 tokens back) for the most recent exact 8-gram match
-    // with at least step continuation tokens strictly before result starts.
-    const int64_t end_p   = H + 1 - n_key - step;
-    const int64_t start_p = std::max<int64_t>(0, end_p - 4096);
-    if (end_p < 0) {
-        return;
-    }
-
-    for (int64_t p = end_p; p >= start_p; --p) {
-        if (tok_at(p + n_key - 1) != q[n_key - 1] || tok_at(p) != q[0]) {
+    const int64_t key_pos = H + 1 + cur_len - n_key;
+    for (int64_t p = end_p; p >= std::max<int64_t>(0, end_p - n_window); --p) {
+        int32_t k = 0;
+        while (k < n_key && tok_at(p + k) == tok_at(key_pos + k)) {
+            ++k;
+        }
+        if (k < n_key) {
             continue;
         }
-        bool match = true;
-        for (int32_t k = 1; k < n_key - 1; ++k) {
-            if (tok_at(p + k) != q[k]) {
-                match = false;
-                break;
-            }
+        const int32_t n_add = (int32_t) std::min<int64_t>(room, H + 1 - p - n_key) / step * step;
+        for (int32_t i = 0; i < n_add; ++i) {
+            result.push_back(tok_at(p + n_key + i));
         }
-        if (match) {
-            const int64_t avail = (H + 1) - (p + n_key);
-            int32_t n_add = (int32_t) std::min<int64_t>(room, avail);
-            // Quantize to multiples of 4 (+4, +8, +12, +16) to keep CUDA graph shapes bounded.
-            n_add = (n_add / step) * step;
-            if (n_add >= step) {
-                result.reserve((size_t) (cur_len + n_add));
-                for (int32_t k = 0; k < n_add; ++k) {
-                    result.push_back(tok_at(p + n_key + k));
-                }
-            }
-            return;
-        }
+        return;
     }
 }
 

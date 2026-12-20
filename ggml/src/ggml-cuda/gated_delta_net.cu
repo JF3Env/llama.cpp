@@ -373,13 +373,10 @@ gated_delta_net_cuda(const T *     q,
 }
 
 // Vectorized float4 (128-bit coalesced LDG.E.128 / STG.E.128) S_v=128 GDN kernel for !KDA.
-// Each warp segment of lanes_per_col lanes owns 1 state column (128 floats = 32 float4s -> 128B/256B coalesced).
-// For multi-token prologue execution (!single_token && prologue), the 8-warp CTA (32 cols/CTA)
-// cooperatively precomputes chunks of 8 tokens into shared memory (9.4 KiB): 1 warp per token loads
-// k/q (coalesced LDG.E.128) and v (128B coalesced), computes bit-exact 8-lane k_sq/q_sq simultaneously
-// across lanes 0..15, runs MUFU transcendentals once per token (instead of 32x per CTA), and stages
-// raw k/q/v + (g_val, g_log, beta, k_scale, out_scale) in SMEM so the inner state loop has zero MUFU,
-// zero global k/q/v loads, and bit-exact floating-point parity with the non-SMEM path.
+// lanes_per_col lanes own one state column of 128 floats.
+// With the multi-token prologue, the block stages chunks of 8 tokens in shared memory, one warp per token:
+// k, q, v and the per-token scalars, with the transcendentals done once per token.
+// The state loop then has no global k/q/v loads, and the results are bit-exact with the path without the chunk.
 struct gdn_vec4_chunk_smem {
     static constexpr int T_CHUNK = 8;
     float4 k[T_CHUNK][32];

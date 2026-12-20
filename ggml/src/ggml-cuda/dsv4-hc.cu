@@ -4,7 +4,7 @@
 #include "common-reduce.cuh"
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
-#include "q8_1-few-store.cuh"
+#include "q8_1-store.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
@@ -764,7 +764,7 @@ static __global__ void dsv4_hc_post_f32_vec4(
     }
 }
 
-// Low-token parallel-stream vec4 path: assigns (n_embd/4, hc, n_tokens) across all SMs with zero barriers.
+// for few tokens: one thread per (n_embd/4, hc, token), no barriers
 template <bool has_comb, bool gated>
 static __global__ void dsv4_hc_post_f32_vec4_par(
         const float * x,

@@ -104,9 +104,8 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     return s * 0x01010101;
 }
 
-// Fast PTX prmt.b32 sign-mask expansion and carry-free negation for IQ2/IQ3 grids.
-// Every byte g_j in iq2xxs/iq2xs/iq2s/iq3xxs/iq3s grids satisfies 1 <= g_j <= 62 (never 0, never >= 128),
-// so (g ^ m) + (m & 0x01010101u) is bit-exact with __vsub4(g ^ m, m) with zero inter-byte carry.
+// Sign mask expansion with prmt.b32 for the IQ2/IQ3 grids.
+// All grid bytes are in [1, 62], so (g ^ m) + (m & 0x01010101u) equals __vsub4(g ^ m, m): no byte carries into the next.
 static __device__ __forceinline__ uint32_t iq_unpack_ksigns_byte(const uint32_t v) {
     const uint32_t x = v & 0x7Fu;
     return x ^ ((__popc(x) & 1u) << 7);

@@ -109,7 +109,7 @@ static __global__ void ssm_conv_long_token(const T * __restrict__ src0, const fl
 
     extern __shared__ float smem[];
 
-    // 4 warps cooperatively load 32 contiguous rows (8 rows/warp), 100% coalesced along token dimension
+    // 4 warps load 32 rows, coalesced along the tokens
 #pragma unroll
     for (int r = warp; r < (int) split_d_inner; r += 4) {
         const T *     x_row = x_block + (int64_t) r * stride_x;

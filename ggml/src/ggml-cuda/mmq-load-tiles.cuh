@@ -1330,9 +1330,8 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
 // ---------------------------------------------------------------------------------------------
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-// 16B-aligned bank-conflict-free store of 8 int32 words (32 bytes) at x_qs_row + 8*kqsx.
-// Swapping the two int4 halves for kqsx >= 4 makes each quarter-warp (kqsx = 0..7)
-// cover all 32 SMEM banks with 0 bank conflicts (2x STS.128 = 8 wavefronts vs 8x STS.32 = 32).
+// Store 8 int32 at x_qs_row + 8*kqsx as 2 int4.
+// For kqsx >= 4 the two halves swap, so a quarter warp covers all 32 banks with no conflicts.
 static __device__ __forceinline__ void ggml_cuda_mmq_store_x_qs_8_vec4(
         int * __restrict__ x_qs_row, const int kqsx, const int gs[8]) {
     const int swap = (kqsx >> 2) & 1;

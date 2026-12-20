@@ -424,9 +424,8 @@ struct common_params_speculative {
         return synth_len != -1.0 || !synth_rates.empty();
     }
 
-    // opt-in lossless 8-gram suffix tail extension for neural speculative drafting (e.g. coding/editing agents):
-    // set LLAMA_SPEC_SUFFIX_EXT=8 (clamped [0, 16]); default 0 avoids widening recurrent replay buffers and
-    // dynamic CUDA graph transitions on non-repetitive prose.
+    // LLAMA_SPEC_SUFFIX_EXT in [0, 16]: the max tokens of the suffix extension of model drafts, off by default.
+    // It helps repetitive text such as code edits; elsewhere it only makes the recurrent replay buffers larger.
     static int32_t suffix_ext_max() {
         static const int32_t val = [] {
             const char * env = std::getenv("LLAMA_SPEC_SUFFIX_EXT");
