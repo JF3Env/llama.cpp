@@ -729,7 +729,7 @@ static void host_fn(void * user) {
 // ggml_internal_host_call and ggml_internal_host_add, for several rounds on the same host memory:
 // the function gets a condition and two more arguments and leaves rows, which are added to x after other nodes
 // n_per_row, n_rows: of x; use_rows: the add takes the rows where the condition is not negative, else all of them;
-// every third round has a condition without such an element: nothing is added
+// every third round has a condition without such an element: the function is not called and nothing is added
 static test_result test_host(ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err, int n_per_row, int n_rows, bool use_rows) {
     const int n_rounds = 6;
     const int n_runs   = 3;
@@ -840,7 +840,7 @@ static test_result test_host(ggml_backend_t backend, ggml_backend_dev_t dev, std
             const std::string at = "run " + std::to_string(run) + ", round " + std::to_string(r) + ": ";
 
             const int32_t count = (int32_t) std::count_if(cond[r].begin(), cond[r].end(), [](int32_t v) { return v >= 0; });
-            if (hc.n_calls != 1 || hc.count != count) {
+            if (hc.n_calls != (count > 0 ? 1 : 0) || (count > 0 && hc.count != count)) {
                 err = at + "the function was called " + std::to_string(hc.n_calls) + " times, with the count " + std::to_string(hc.count) + " instead of " + std::to_string(count);
                 return TEST_FAIL;
             }

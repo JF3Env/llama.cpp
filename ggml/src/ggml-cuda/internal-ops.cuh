@@ -1,7 +1,10 @@
 #include "common.cuh"
 
 #include <atomic>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -22,17 +25,24 @@ struct ggml_cuda_internal_async {
     std::vector<const ggml_tensor *> books; // book ops that did not join yet, on the stream after them
     std::vector<const ggml_tensor *> calls; // host calls that did not join yet, on the last stream
 
-    // a host call waits on a thread of the CUDA runtime until a thread of the application has called its function:
-    // the thread that queues the graph, or the one that waits for the backend (see ggml_cuda_internal_async_serve)
+    // a host call rings a doorbell in mapped memory, a thread of the backend calls the function and answers in the same memory,
+    // and a kernel waits for the answer: no node of the CUDA runtime waits for the host, so a call does not wait for a graph launch
+    static constexpr int max_requests = 4096;
     struct host_request {
-        ggml_cuda_internal_async * as;
         void (*fn)(void *);
         void * user;
-        std::atomic<int64_t> n_served{0};
     };
-    std::vector<std::unique_ptr<host_request>>      requests; // of all the host calls of the context, the captured graphs keep them
-    std::atomic<host_request *>                     pending{nullptr};
-    std::vector<std::pair<host_request *, int64_t>> waits;    // of calls: n_served of the request after the call, -1 if the call is captured
+    std::vector<std::unique_ptr<host_request>> requests;                    // of all the host calls of the context, the captured graphs keep them
+    std::atomic<host_request *>                table[max_requests] = {};    // the requests by their index in the doorbell
+    int32_t *                                  bell = nullptr;              // see CUDA_HOST_CALL_RING
+    int32_t *                                  ring = nullptr;              // the count of RING, in device memory
+    std::atomic_flag                           serving = ATOMIC_FLAG_INIT;  // a thread calls the functions now
+    std::atomic<int64_t>                       t_arm{0};                    // when the last graph was queued, in us
+    std::atomic<bool>                          sleeping{false};
+    std::atomic<bool>                          stop{false};
+    std::mutex                                 mtx;
+    std::condition_variable                    cv;
+    std::thread                                poller;
 
     ~ggml_cuda_internal_async();
 };
@@ -48,3 +58,6 @@ bool ggml_cuda_internal_async_reads(const ggml_backend_cuda_context & ctx, const
 
 // before the backend waits for its stream: call the functions of the host calls of the stream, until it is idle
 void ggml_cuda_internal_async_serve(ggml_backend_cuda_context & ctx);
+
+// before a graph is queued: the thread that calls the functions of the host calls polls their doorbells
+void ggml_cuda_internal_async_arm(ggml_backend_cuda_context & ctx);

@@ -745,17 +745,20 @@ static bool cache_reads_fill(const ggml_cuda_internal_async & as, const ggml_ten
 // args: cond I32, then up to 3 more tensors of any type
 // params: address of the host memory (int64), of the function void (*)(void *) (int64) and of its argument (int64)
 // the host memory gets the number of elements >= 0 of cond (int32) and, if it is not 0, the args from byte 64 on, one after the other,
-// each padded to 64 bytes. Then the function is called, in any case
+// each padded to 64 bytes. Then the function is called, only if that number is not 0
 // result: I32 [1], that number
-// the copy and the call run on a side stream next to the nodes after the op, until a node takes the result
-// the function is called by the thread that queues the graph or waits for the backend, which has the threads of the application to compute:
-// the stream waits for it on a thread of the CUDA runtime. If no thread comes in time, e.g. because it waits for the device
-// in some other way, that thread calls the function
-// the thread of the runtime spins while it waits: an application is slowed down by it when its own threads or other programs
-// use all the CPUs
+// the copy runs on a side stream next to the nodes after the op. Then the kernel rings a doorbell in mapped memory of the backend:
+// a thread of the backend polls it, calls the function and answers in the same memory. The node that takes the result waits for the
+// answer in a kernel. One call of the backend is open at a time. The thread spins while graphs are queued: an application is slowed
+// down by it when its own threads or other programs use all the CPUs
 #define CUDA_HOST_CALL_MAX_ARGS 4
-#define CUDA_HOST_CALL_ARGS 64
-#define CUDA_HOST_CALL_TIMEOUT_MS 100
+#define CUDA_HOST_CALL_ARGS     64
+#define CUDA_HOST_CALL_IDLE_US  20000
+
+// the doorbell, in int32
+#define CUDA_HOST_CALL_RING 0 // the device adds 1 for each call with a count > 0, after REQ and the arguments
+#define CUDA_HOST_CALL_REQ  1 // the index of the request of that call
+#define CUDA_HOST_CALL_DONE 2 // the host sets it to RING after the function has returned
 
 struct host_call_args {
     const char * data[CUDA_HOST_CALL_MAX_ARGS];
@@ -764,7 +767,8 @@ struct host_call_args {
 };
 
 // one block, the arguments are small
-static __global__ void host_call_store(const host_call_args args, char * host_ptr, int32_t * dst_ptr) {
+// ring: the count of the doorbell, in device memory
+static __global__ void host_call_store(const host_call_args args, char * host_ptr, int32_t * dst_ptr, int32_t * bell_ptr, int32_t * ring, const int32_t req) {
     char    * GGML_CUDA_RESTRICT host = host_ptr;
     int32_t * GGML_CUDA_RESTRICT dst  = dst_ptr;
 
@@ -795,6 +799,12 @@ static __global__ void host_call_store(const host_call_args args, char * host_pt
         __syncthreads();
     }
 
+    if (threadIdx.x == 0) {
+        dst[0]                     = count;
+        *(volatile int32_t *) host = count;
+        bell_ptr[CUDA_HOST_CALL_REQ] = req;
+    }
+
     if (count > 0) {
         int64_t offset = CUDA_HOST_CALL_ARGS;
 #pragma unroll
@@ -821,29 +831,54 @@ static __global__ void host_call_store(const host_call_args args, char * host_pt
         }
     }
 
-    if (threadIdx.x == 0) {
-        dst[0]            = count;
-        *(int32_t *) host = count;
-    }
+    // the host reads the arguments after the doorbell
+    __threadfence_system();
+    __syncthreads();
 
-    // the host reads the memory after the kernel
+    if (threadIdx.x == 0 && count > 0) {
+        const int32_t r = *ring + 1;
+        *ring = r;
+        ((volatile int32_t *) bell_ptr)[CUDA_HOST_CALL_RING] = r;
+    }
+}
+
+// one thread: wait for the answer of the host to the last call
+static __global__ void host_call_wait(const int32_t * bell_ptr, const int32_t * ring_ptr) {
+    const volatile int32_t * bell = bell_ptr;
+    const int32_t ring = *ring_ptr;
+    while (bell[CUDA_HOST_CALL_DONE] != ring) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        __nanosleep(100);
+#endif // defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    }
+    // the nodes after this one read the results of the function
     __threadfence_system();
 }
 
-static void host_call_run(ggml_cuda_internal_async::host_request * req) {
-    req->fn(req->user);
-    req->n_served.fetch_add(1);
+static int64_t host_call_now_us() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-// call the function of the host call that waits for it, if any
-static void host_call_serve(ggml_cuda_internal_async & as) {
-    if (as.pending.load(std::memory_order_acquire) == nullptr) {
-        return;
+// call the function of the host call that rang, true if any. One thread at a time
+static bool host_call_serve(ggml_cuda_internal_async & as) {
+    volatile int32_t * bell = as.bell;
+    if (bell == nullptr || bell[CUDA_HOST_CALL_RING] == bell[CUDA_HOST_CALL_DONE] || as.serving.test_and_set(std::memory_order_acquire)) {
+        return false;
     }
-    ggml_cuda_internal_async::host_request * req = as.pending.exchange(nullptr, std::memory_order_acq_rel);
-    if (req != nullptr) {
-        host_call_run(req);
+    const int32_t ring   = bell[CUDA_HOST_CALL_RING];
+    const bool    served = ring != bell[CUDA_HOST_CALL_DONE];
+    if (served) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const int32_t req = bell[CUDA_HOST_CALL_REQ];
+        const ggml_cuda_internal_async::host_request * r = req >= 0 && req < ggml_cuda_internal_async::max_requests ? as.table[req].load(std::memory_order_acquire) : nullptr;
+        if (r != nullptr) {
+            r->fn(r->user);
+        }
+        std::atomic_thread_fence(std::memory_order_release);
+        bell[CUDA_HOST_CALL_DONE] = ring;
     }
+    as.serving.clear(std::memory_order_release);
+    return served;
 }
 
 // one step of a wait without a system call
@@ -857,28 +892,40 @@ static inline void host_call_relax() {
 #endif
 }
 
-// on a thread of the CUDA runtime, one call at a time: they are on one stream
-static void CUDART_CB host_call_gate(void * data) {
-    ggml_cuda_internal_async::host_request * req = (ggml_cuda_internal_async::host_request *) data;
-
-    const int64_t n = req->n_served.load();
-    req->as->pending.store(req);
-
-    // the wait yields only now and then: a loop of yields is a loop of system calls, and those slow down the thread that computes
-    // on the other logical CPU of the core
-    const auto t0 = std::chrono::steady_clock::now();
-    for (int64_t i = 1; req->n_served.load() == n; ++i) {
-        if (i % 1024 != 0) {
+// the thread that calls the functions: it spins while graphs are queued, and sleeps when no graph was queued for some time
+static void host_call_poll(ggml_cuda_internal_async * as) {
+    int64_t t_active = host_call_now_us();
+    bool    served   = false;
+    for (int64_t i = 1; !as->stop.load(std::memory_order_relaxed); ++i) {
+        served = host_call_serve(*as) || served;
+        if (i % 4096 != 0) {
             host_call_relax();
             continue;
         }
-        std::this_thread::yield();
-        if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(CUDA_HOST_CALL_TIMEOUT_MS)) {
-            ggml_cuda_internal_async::host_request * expected = req;
-            if (req->as->pending.compare_exchange_strong(expected, nullptr)) {
-                host_call_run(req);
-            }
+        const int64_t t = host_call_now_us();
+        if (served) {
+            t_active = t;
+            served   = false;
         }
+        if (t - std::max(t_active, as->t_arm.load(std::memory_order_relaxed)) < CUDA_HOST_CALL_IDLE_US) {
+            continue;
+        }
+        // a graph that is queued wakes the thread; the timeout is for a graph that runs longer than the idle time
+        std::unique_lock<std::mutex> lock(as->mtx);
+        as->sleeping.store(true, std::memory_order_seq_cst);
+        as->cv.wait_for(lock, std::chrono::milliseconds(100), [as] {
+            return as->stop.load() || host_call_now_us() - as->t_arm.load() < CUDA_HOST_CALL_IDLE_US;
+        });
+        as->sleeping.store(false, std::memory_order_relaxed);
+        t_active = host_call_now_us();
+    }
+}
+
+static void ggml_cuda_internal_async_wake(ggml_cuda_internal_async & as) {
+    as.t_arm.store(host_call_now_us(), std::memory_order_seq_cst);
+    if (as.sleeping.load(std::memory_order_seq_cst)) {
+        std::lock_guard<std::mutex> lock(as.mtx);
+        as.cv.notify_all();
     }
 }
 
@@ -905,6 +952,12 @@ static bool ggml_cuda_internal_host_call_supported(const ggml_tensor * op) {
     return host == nullptr || ((uintptr_t) host % 64 == 0 && ggml_cuda_internal_host_mapped(host) && ggml_cuda_internal_address(op, 1) != nullptr);
 }
 
+// stream waits for the answer to the last call
+static void host_call_join(const ggml_cuda_internal_async & as, cudaStream_t stream) {
+    host_call_wait<<<1, 1, 0, stream>>>(as.bell, as.ring);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_internal_async & as = *ctx.internal_async;
 
@@ -920,38 +973,41 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
     // the request of the call, also for the graphs that capture it
     void (*fn)(void *) = (void (*)(void *)) ggml_cuda_internal_address(dst, 1);
     void * user        = ggml_cuda_internal_address(dst, 2);
-    ggml_cuda_internal_async::host_request * req = nullptr;
-    for (const auto & r : as.requests) {
-        if (r->fn == fn && r->user == user) {
-            req = r.get();
+    int32_t req = -1;
+    for (size_t i = 0; i < as.requests.size(); ++i) {
+        if (as.requests[i]->fn == fn && as.requests[i]->user == user) {
+            req = (int32_t) i;
         }
     }
-    if (req == nullptr) {
+    if (req < 0) {
+        GGML_ASSERT(as.requests.size() < (size_t) ggml_cuda_internal_async::max_requests);
         as.requests.push_back(std::make_unique<ggml_cuda_internal_async::host_request>());
-        req = as.requests.back().get();
-        req->as   = &as;
-        req->fn   = fn;
-        req->user = user;
+        as.requests.back()->fn   = fn;
+        as.requests.back()->user = user;
+        req = (int32_t) as.requests.size() - 1;
+        as.table[req].store(as.requests.back().get(), std::memory_order_release);
     }
+
+    // the doorbell, and the thread that polls it
+    if (as.bell == nullptr) {
+        CUDA_CHECK(cudaHostAlloc((void **) &as.bell, 64, cudaHostAllocMapped));
+        memset(as.bell, 0, 64);
+        CUDA_CHECK(cudaMalloc((void **) &as.ring, sizeof(int32_t)));
+        CUDA_CHECK(cudaMemcpy(as.ring, as.bell, sizeof(int32_t), cudaMemcpyHostToDevice));
+        as.poller = std::thread(host_call_poll, &as);
+    }
+    ggml_cuda_internal_async_wake(as);
 
     cudaStream_t side = cache_side_stream(as, CUDA_CACHE_FILL_STREAMS + 1);
     cache_stream_wait(as, side, ctx.stream());
 
-    // without a capture, the function is called before the call joins
-    cudaStreamCaptureStatus capture;
-    CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &capture));
-    int64_t n_served = -1;
-    if (capture == cudaStreamCaptureStatusNone) {
-        n_served = req->n_served.load() + 1;
-        for (const auto & w : as.waits) {
-            n_served += w.first == req && w.second >= 0;
-        }
+    // one call is open at a time, and the function of an open call may read the memory that the copy overwrites
+    if (!as.calls.empty()) {
+        host_call_join(as, side);
     }
     as.calls.push_back(dst);
-    as.waits.emplace_back(req, n_served);
 
-    // a plain launch: the kernel must not start before the function of the call before it has returned
-    host_call_store<<<1, CUDA_CACHE_BLOCK_SIZE, 0, side>>>(args, host, (int32_t *) dst->data);
+    host_call_store<<<1, CUDA_CACHE_BLOCK_SIZE, 0, side>>>(args, host, (int32_t *) dst->data, as.bell, as.ring, req);
     CUDA_CHECK(cudaGetLastError());
 
     // a node that writes to the arguments waits for the copy, not for the function
@@ -959,13 +1015,6 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
         CUDA_CHECK(cudaEventCreateWithFlags(&as.event_call, cudaEventDisableTiming));
     }
     CUDA_CHECK(cudaEventRecord(as.event_call, side));
-
-#if CUDART_VERSION >= 13040
-    // the runtime spins while it waits for the copy, the function starts a few us earlier than with cudaLaunchHostFunc
-    CUDA_CHECK(cudaLaunchHostFunc_v2(side, host_call_gate, req, cudaHostTaskSpinWait));
-#else
-    CUDA_CHECK(cudaLaunchHostFunc(side, host_call_gate, req));
-#endif // CUDART_VERSION >= 13040
 }
 
 // grid: [rows, chunks of a row]
@@ -1052,6 +1101,20 @@ static bool host_reads_call(const ggml_cuda_internal_async & as, const ggml_tens
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 ggml_cuda_internal_async::~ggml_cuda_internal_async() {
+    if (poller.joinable()) {
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            stop.store(true);
+        }
+        cv.notify_all();
+        poller.join();
+    }
+    if (ring != nullptr) {
+        CUDA_CHECK(cudaFree(ring));
+    }
+    if (bell != nullptr) {
+        CUDA_CHECK(cudaFreeHost(bell));
+    }
     if (event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(event));
     }
@@ -1072,9 +1135,6 @@ bool ggml_cuda_internal_async_open(const ggml_backend_cuda_context & ctx) {
 void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
     ggml_cuda_internal_async & as = *ctx.internal_async;
-
-    // the thread that queues the graph calls the functions of its host calls
-    host_call_serve(as);
 
     // a node that takes or updates a tensor of the state of an open book kernel
     bool join = node == nullptr;
@@ -1107,16 +1167,8 @@ void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_t
     if (!as.calls.empty()) {
         if (node == nullptr || host_reads_call(as, node)) {
             cache_stream_wait(as, ctx.stream(), as.streams[CUDA_CACHE_FILL_STREAMS + 1]);
-
-            // the functions are called before the nodes after this one: such a node may wait for the stream (e.g. a MUL_MAT_ID that reads
-            // its ids on the host), and the function of a call that the stream waits for would not be called then
-            for (const auto & w : as.waits) {
-                while (w.first->n_served.load() < w.second) {
-                    host_call_serve(as);
-                }
-            }
+            host_call_join(as, ctx.stream());
             as.calls.clear();
-            as.waits.clear();
         } else {
             bool wait = false;
             for (const ggml_tensor * call : as.calls) {
@@ -1152,6 +1204,20 @@ void ggml_cuda_internal_async_serve(ggml_backend_cuda_context & ctx) {
         }
     }
     (void) cudaGetLastError(); // not ready is no error
+
+    // the thread that called the functions has set DONE after their writes
+    (void) ((volatile int32_t *) as.bell)[CUDA_HOST_CALL_DONE];
+    std::atomic_thread_fence(std::memory_order_acquire);
+#else
+    GGML_UNUSED(ctx);
+#endif
+}
+
+void ggml_cuda_internal_async_arm(ggml_backend_cuda_context & ctx) {
+#ifdef GGML_CUDA_INTERNAL_CACHE_OPS
+    if (ctx.internal_async->bell != nullptr) {
+        ggml_cuda_internal_async_wake(*ctx.internal_async);
+    }
 #else
     GGML_UNUSED(ctx);
 #endif
