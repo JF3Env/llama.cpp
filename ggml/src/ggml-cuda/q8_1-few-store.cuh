@@ -8,42 +8,72 @@ static constexpr int GGML_CUDA_Q8_1_FEW_NCOLS = 8;
 static constexpr int GGML_CUDA_Q8_1_FEW_INT4  = 4 * WARP_SIZE + 4 * 4;
 static constexpr int GGML_CUDA_Q8_1_MMQ_INT4  = 9; // sizeof(block_q8_1_mmq) / sizeof(int4) = 144 / 16
 
-enum ggml_cuda_q8_1_few_mode : int {
-    GGML_CUDA_Q8_1_FEW_NONE     = 0,
-    GGML_CUDA_Q8_1_FEW_DIRECT   = 1,
-    GGML_CUDA_Q8_1_FEW_COLLAPSE = 2,
-    GGML_CUDA_Q8_1_FEW_ANY_2D   = 3,
+// which q8_1 copies a producer writes besides its F32 output; a kernel variant per mode
+enum ggml_cuda_q8_1_mode : int {
+    GGML_CUDA_Q8_1_NONE    = 0,
+    GGML_CUDA_Q8_1_MMVQ    = 1, // block_q8_1 rows only
+    GGML_CUDA_Q8_1_FEW_D4  = 2, // MMQ_FEW tiles with the D4 layout only
+    GGML_CUDA_Q8_1_FEW_DS4 = 3, // MMQ_FEW tiles with the DS4 layout only
+    GGML_CUDA_Q8_1_FEW_ANY = 4, // MMQ_FEW tiles and block_q8_1 rows, each when its pointer is set
+    GGML_CUDA_Q8_1_MMQ_D4  = 5,
+    GGML_CUDA_Q8_1_MMQ_DS4 = 6,
+    GGML_CUDA_Q8_1_MMQ_ANY = 7,
+};
+
+// how a producer output may map onto the src1 of the matmul that reads it
+enum ggml_cuda_q8_1_shape : int {
+    GGML_CUDA_Q8_1_SHAPE_NONE     = 0, // no tiles, block_q8_1 rows only
+    GGML_CUDA_Q8_1_SHAPE_DIRECT   = 1, // same shape
+    GGML_CUDA_Q8_1_SHAPE_COLLAPSE = 2, // dims 0 and 1 of the producer form one row of src1
+    GGML_CUDA_Q8_1_SHAPE_ANY_2D   = 3, // any 2D src1 with the same number of elements
 };
 
 struct ggml_cuda_q8_1_targets {
-    void *  mmvq         = nullptr;
-    int4 *  few_d4       = nullptr;
-    int4 *  few_ds4      = nullptr;
-    int64_t few_ne10     = 0;
-    int64_t few_ne11     = 0;
-    int64_t few_ne12     = 0;
-    int64_t few_ne13     = 0;
-    bool    few_collapse = false;
-    int4 *  mmq_d4       = nullptr;
-    int4 *  mmq_ds4      = nullptr;
-    int64_t mmq_ne10     = 0;
-    int64_t mmq_ne11     = 0;
-    int64_t mmq_ne12     = 0;
-    int64_t mmq_ne13     = 0;
-    bool    mmq_collapse = false;
+    void *  mmvq     = nullptr; // block_q8_1 rows for MMVQ
+    int4 *  d4       = nullptr; // tiles with the D4 layout
+    int4 *  ds4      = nullptr; // tiles with the DS4 layout
+    bool    mmq      = false;   // the tiles are MMQ tiles, else MMQ_FEW tiles
+    bool    collapse = false;   // dims 0 and 1 of the producer form one tile row
+    int64_t ne10     = 0;       // src1 shape of the tiles
+    int64_t ne11     = 0;
 
-    bool any() const {
-        return mmvq != nullptr || has_few() || has_mmq();
+    bool tiles()   const { return d4 != nullptr || ds4 != nullptr; }
+    bool any()     const { return mmvq != nullptr || tiles(); }
+    bool has_few() const { return tiles() && !mmq; }
+    bool has_mmq() const { return tiles() && mmq; }
+
+    ggml_cuda_q8_1_mode mode() const {
+        if (!tiles()) {
+            return mmvq != nullptr ? GGML_CUDA_Q8_1_MMVQ : GGML_CUDA_Q8_1_NONE;
+        }
+        if (mmvq == nullptr && (d4 == nullptr) != (ds4 == nullptr)) {
+            if (mmq) {
+                return d4 != nullptr ? GGML_CUDA_Q8_1_MMQ_D4 : GGML_CUDA_Q8_1_MMQ_DS4;
+            }
+            return d4 != nullptr ? GGML_CUDA_Q8_1_FEW_D4 : GGML_CUDA_Q8_1_FEW_DS4;
+        }
+        return mmq ? GGML_CUDA_Q8_1_MMQ_ANY : GGML_CUDA_Q8_1_FEW_ANY;
     }
 
-    bool has_few() const {
-        return few_d4 != nullptr || few_ds4 != nullptr;
-    }
-
-    bool has_mmq() const {
-        return mmq_d4 != nullptr || mmq_ds4 != nullptr;
+    // for kernels that check the pointers at run time: 0 none, 1 block_q8_1 rows only, 2 MMQ_FEW tiles, 3 MMQ tiles
+    int kind() const {
+        return has_mmq() ? 3 : has_few() ? 2 : mmvq != nullptr ? 1 : 0;
     }
 };
+
+// calls f(std::integral_constant<int, mode>{}) for a mode in [0, n_modes)
+template <int n_modes, int m = 0, typename F>
+static void ggml_cuda_q8_1_dispatch(const int mode, F && f) {
+    if constexpr (m < n_modes) {
+        if (mode == m) {
+            f(std::integral_constant<int, m>{});
+            return;
+        }
+        ggml_cuda_q8_1_dispatch<n_modes, m + 1>(mode, f);
+    } else {
+        GGML_ABORT("invalid q8_1 mode %d", mode);
+    }
+}
 
 static __device__ __forceinline__ void ggml_cuda_zero_mmq_few_pad(
         int4 * __restrict__ yg,
@@ -384,45 +414,3 @@ static __device__ __forceinline__ void ggml_cuda_store_mmq_warp32(
         }
     }
 }
-
-void ggml_cuda_op_rms_norm_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_q8_1_targets & q8_1_targets);
-void ggml_cuda_op_rms_norm_fused_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor, const ggml_cuda_q8_1_targets & q8_1_targets);
-void ggml_cuda_op_dsv4_hc_pre_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_q8_1_targets & q8_1_targets,
-        const ggml_tensor * weights_scale = nullptr);
-// fused [SCALE -> [VIEW] -> SILU ->] MUL_MAT(w_up Q4_K [QK_K, 4*n_embd], lo) -> DSV4_HC_PRE(gated, hc = 4), n_tokens == 1 (+ optional Q8_1)
-bool ggml_cuda_dsv4_hc_pre_q4k_fused_supported(const ggml_tensor * mm, const ggml_tensor * hc_pre);
-void ggml_cuda_op_dsv4_hc_pre_q4k_fused(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, ggml_tensor * hc_pre,
-        const ggml_cuda_q8_1_targets & q8_1_targets,
-        ggml_tensor * scale_node = nullptr, bool write_scale_dst = false);
-bool ggml_cuda_op_dsv4_hc_post_rms_norm_mul_q8_1(ggml_backend_cuda_context & ctx,
-        ggml_tensor * hc_post_dst, const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out,
-        const ggml_tensor * rms_node, const ggml_tensor * norm_w, ggml_tensor * norm_dst,
-        const ggml_cuda_q8_1_targets & q8_1_targets);
-bool ggml_cuda_op_dsv4_hc_post_rms_norm_mul_shexp_q8_1(ggml_backend_cuda_context & ctx,
-        const ggml_tensor * w_gate, const ggml_tensor * x_in, const ggml_tensor * gate_in,
-        const ggml_tensor * shexp, const ggml_tensor * moe_out,
-        ggml_tensor * hc_post_dst, const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out,
-        const ggml_tensor * rms_node, const ggml_tensor * norm_w, ggml_tensor * norm_dst,
-        const ggml_cuda_q8_1_targets & q8_1_targets);
-void ggml_cuda_op_swiglu_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_q8_1_targets & q8_1_targets);
-void ggml_cuda_op_unary_mul_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node, const ggml_cuda_q8_1_targets & q8_1_targets);
-
-void ggml_cuda_op_dot_sigmoid_bcast_mul_add(
-        ggml_backend_cuda_context & ctx, const ggml_tensor * w_gate, const ggml_tensor * x,
-        const ggml_tensor * shexp, const ggml_tensor * moe_out, ggml_tensor * dst);
-
-void ggml_cuda_op_kpool_rms_norm_mul_rope_set_rows(
-        ggml_backend_cuda_context & ctx, const ggml_tensor * src_cache, const ggml_tensor * src_idxs,
-        int kpool, float scale_val, const ggml_tensor * rms_norm, const ggml_tensor * norm_w,
-        const ggml_tensor * rope, ggml_tensor * set_rows);
-
-void ggml_cuda_op_set_rows_concat_fill(
-        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, float fill_val,
-        int64_t ne_pad, const ggml_tensor * idxs, ggml_tensor * dst);
-
-void ggml_cuda_op_rms_norm_mul_gate_q8_1(
-        ggml_backend_cuda_context & ctx, const ggml_tensor * rms_norm, const ggml_tensor * norm_w,
-        const ggml_tensor * gate, ggml_unary_op gate_op, ggml_tensor * dst,
-        const ggml_cuda_q8_1_targets & q8_1_targets);
-
-void ggml_cuda_lightning_indexer_const_w(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float const_w);

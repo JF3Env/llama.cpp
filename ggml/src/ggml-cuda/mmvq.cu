@@ -3365,8 +3365,7 @@ void ggml_cuda_mul_mat_vec_q(
         GGML_ASSERT(nbytes_key == nbytes_src1_q8_1);
 
         bool cache_hit = false;
-        void * src1_q8_1_ptr = ctx.q8_1_cache.lookup_or_acquire(
-            ggml_cuda_q8_1_cache::SLOT_MMVQ, ctx.device, src1, cache_key, nbytes_src1_q8_1, cache_hit);
+        void * src1_q8_1_ptr = ctx.q8_1_cache.lookup_or_acquire_mmvq(ctx.device, src1, cache_key, nbytes_src1_q8_1, cache_hit);
         if (src1_q8_1_ptr == nullptr) {
             src1_q8_1_pool.alloc(nbytes_src1_q8_1);
             src1_q8_1_ptr = src1_q8_1_pool.get();

@@ -222,9 +222,10 @@ static int ggml_cuda_mmq_get_J_best(
 
 static ggml_cuda_mmq_q_out ggml_cuda_mmq_q_out_acquire(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * ids, const ggml_tensor * dst,
-        const int64_t ncols, const int J_best, const bool fallback, const ggml_prec prec_src1, const int cc) {
+        const int64_t ncols, const int J_best, const bool fallback, const ggml_prec prec_src1, const int cc,
+        const ggml_cuda_mm_fusion_args_host & fusion) {
     ggml_cuda_mmq_q_out q_out = {};
-    const int ds_layout = ctx.mmq_glu_ds_layout;
+    const int ds_layout = fusion.q_out_ds_layout;
     if (ds_layout < 0 || fallback || dst->type != GGML_TYPE_F32 || dst->ne[3] != 1 || (!ids && dst->ne[2] != 1) ||
             dst->ne[0] % MATRIX_ROW_PADDING != 0 || !ggml_is_contiguous(dst) || !turing_mma_available(cc)) {
         return q_out;
@@ -238,37 +239,18 @@ static ggml_cuda_mmq_q_out ggml_cuda_mmq_q_out_acquire(
     const size_t padding = GGML_PAD(128 * sizeof(block_q8_1_mmq), 4096);
     const size_t nbytes  = (size_t) ncols * (size_t) (dst->ne[0] / QK8_1_MMQ) * sizeof(block_q8_1_mmq) + padding;
 
-    ggml_cuda_q8_1_cache::key_t key = {};
-    key.src_data    = dst->data;
-    key.ids_data    = ids ? ids->data : nullptr;
-    key.src_type    = dst->type;
-    key.ne10        = dst->ne[0];
-    key.ne11        = ncols;
-    key.ne12        = 1;
-    key.ne13        = 1;
-    key.ne10_padded = dst->ne[0];
-    if (!ids) {
-        const size_t ts = ggml_type_size(dst->type);
-        key.s11   = dst->nb[1] / ts;
-        key.s12   = dst->nb[2] / ts;
-        key.s13   = dst->nb[3] / ts;
-        key.flags = (uint32_t) ds_layout;
-    } else {
-        key.flags = 0x10000000u | (uint32_t) ds_layout;
-    }
-
-    void * ptr = ctx.q8_1_cache.acquire_slot_producer(
-        ggml_cuda_q8_1_cache::SLOT_MMQ_GLU_OUT, ctx.device, dst, key, nbytes, ids);
+    void * ptr = ctx.q8_1_cache.acquire_slot_producer(ggml_cuda_q8_1_cache::SLOT_MMQ_GLU_OUT, ctx.device, dst,
+        ggml_cuda_q8_1_cache::make_glu_key(dst, ids, ncols, ds_layout), nbytes, ids);
     if (ptr == nullptr) {
         return q_out;
     }
     q_out.q         = ptr;
     q_out.ds_layout = ds_layout;
     q_out.ncols     = (int) ncols;
-    q_out.write_dst = (ctx.mmq_glu_skip_for == nullptr);
+    q_out.write_dst = fusion.q_out_skip_for == nullptr;
     if (!q_out.write_dst) {
         GGML_ASSERT(ctx.mmq_glu_pending == nullptr);
-        ctx.mmq_glu_pending = ctx.mmq_glu_skip_for;
+        ctx.mmq_glu_pending = fusion.q_out_skip_for;
     }
     return q_out;
 }
@@ -412,21 +394,8 @@ void ggml_cuda_mul_mat_q(
                 bool cache_hit = false;
 
                 if (ne12 == 1 && ne13 == 1 && ne10 == ne10_padded && src1->type == GGML_TYPE_F32) {
-                    ggml_cuda_q8_1_cache::key_t glu_key = {};
-                    glu_key.src_data    = src1->data;
-                    glu_key.ids_data    = nullptr;
-                    glu_key.src_type    = src1->type;
-                    glu_key.ne10        = ne10;
-                    glu_key.ne11        = ne11;
-                    glu_key.ne12        = 1;
-                    glu_key.ne13        = 1;
-                    glu_key.s11         = s11;
-                    glu_key.s12         = s12;
-                    glu_key.s13         = s13;
-                    glu_key.ne10_padded = ne10;
-                    glu_key.flags       = (uint32_t) ds_layout;
-                    void * glu_ptr = ctx.q8_1_cache.lookup_slot(
-                        ggml_cuda_q8_1_cache::SLOT_MMQ_GLU_OUT, ctx.device, glu_key, nbytes_src1_q8_1);
+                    void * glu_ptr = ctx.q8_1_cache.lookup_slot(ggml_cuda_q8_1_cache::SLOT_MMQ_GLU_OUT, ctx.device,
+                        ggml_cuda_q8_1_cache::make_glu_key(src1, nullptr, ne11, ds_layout), nbytes_src1_q8_1);
                     if (glu_ptr != nullptr) {
                         src1_q8_1_ptr = glu_ptr;
                         cache_hit = true;
@@ -442,16 +411,7 @@ void ggml_cuda_mul_mat_q(
                     else if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4)  slot_idx = ggml_cuda_q8_1_cache::SLOT_MMQ_DS4;
                     else if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) slot_idx = ggml_cuda_q8_1_cache::SLOT_MMQ_D2S6;
 
-                    ggml_cuda_q8_1_cache::key_t cache_key = {};
-                    cache_key.src_data    = src1->data;
-                    cache_key.src_type    = src1->type;
-                    cache_key.ne10        = ne10;
-                    cache_key.ne11        = ne11;
-                    cache_key.ne12        = ne12;
-                    cache_key.ne13        = ne13;
-                    cache_key.s11         = s11;
-                    cache_key.s12         = s12;
-                    cache_key.s13         = s13;
+                    ggml_cuda_q8_1_cache::key_t cache_key = ggml_cuda_q8_1_cache::make_key(src1);
                     cache_key.ne10_padded = ne10_padded;
 
                     src1_q8_1_ptr = ctx.q8_1_cache.lookup_or_acquire(
@@ -476,7 +436,7 @@ void ggml_cuda_mul_mat_q(
         const int64_t s13 = ne12*s12;
 
         const ggml_cuda_mmq_q_out q_out = gate && ne2 == 1 ?
-            ggml_cuda_mmq_q_out_acquire(ctx, src0, nullptr, dst, ne1, J_best, fallback, prec_src1, cc) :
+            ggml_cuda_mmq_q_out_acquire(ctx, src0, nullptr, dst, ne1, J_best, fallback, prec_src1, cc, *fusion) :
             ggml_cuda_mmq_q_out{};
 
         const mmq_args args = {
@@ -522,18 +482,8 @@ void ggml_cuda_mul_mat_q(
     void * src1_q8_1_ptr = nullptr;
     if (!use_native_fp4 && !dedup_bcast && ne10 == ne10_padded && src1->type == GGML_TYPE_F32) {
         const mmq_q8_1_ds_layout ds_layout = mmq_get_q8_1_ds_layout(src0->type, cc);
-        ggml_cuda_q8_1_cache::key_t glu_key = {};
-        glu_key.src_data    = src1->data;
-        glu_key.ids_data    = ids->data;
-        glu_key.src_type    = src1->type;
-        glu_key.ne10        = ne10;
-        glu_key.ne11        = ne_get_rows;
-        glu_key.ne12        = 1;
-        glu_key.ne13        = 1;
-        glu_key.ne10_padded = ne10;
-        glu_key.flags       = 0x10000000u | (uint32_t) ds_layout;
-        src1_q8_1_ptr = ctx.q8_1_cache.lookup_slot(
-            ggml_cuda_q8_1_cache::SLOT_MMQ_GLU_OUT, ctx.device, glu_key, nbytes_src1_q8_1);
+        src1_q8_1_ptr = ctx.q8_1_cache.lookup_slot(ggml_cuda_q8_1_cache::SLOT_MMQ_GLU_OUT, ctx.device,
+            ggml_cuda_q8_1_cache::make_glu_key(src1, ids, ne_get_rows, ds_layout), nbytes_src1_q8_1);
         if (src1_q8_1_ptr != nullptr && ctx.mmq_glu_pending == dst) {
             ctx.mmq_glu_pending = nullptr;
         }
@@ -584,7 +534,7 @@ void ggml_cuda_mul_mat_q(
     const int64_t s13 = ne12*s12;
 
     const ggml_cuda_mmq_q_out q_out = gate ?
-        ggml_cuda_mmq_q_out_acquire(ctx, src0, ids, dst, ne_get_rows, J_best, fallback, prec_src1, cc) :
+        ggml_cuda_mmq_q_out_acquire(ctx, src0, ids, dst, ne_get_rows, J_best, fallback, prec_src1, cc, *fusion) :
         ggml_cuda_mmq_q_out{};
 
     // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.

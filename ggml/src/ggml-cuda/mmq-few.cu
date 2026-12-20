@@ -59,13 +59,6 @@ static constexpr __host__ __device__ int mmq_few_unit_size(const ggml_type type)
     }
 }
 
-// Q4_K, Q5_K, and IQ1_S also need the src1 sums for their mins/delta.
-// IQ1_M folds per-8-element delta = +-0.125 exactly into int8 weights (8*w in [-9, +9]) using D4.
-static constexpr __host__ __device__ mmq_q8_1_ds_layout mmq_few_ds_layout(const ggml_type type) {
-    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_IQ1_S ?
-        MMQ_Q8_1_DS_LAYOUT_DS4 : MMQ_Q8_1_DS_LAYOUT_D4;
-}
-
 // Units of 256 values per ring stage: 1 for fused gate/up (loads 1 unit of up + 1 unit of gate per stage),
 // Q6_K, Q8_0 (halves smem 69.6->34.8 KB for 2 CTAs/SM on Ada), Q4_K ncg=1 (drops 244->167 regs & enables
 // cp.async pipelining at K=2048), Q3_K ncg=2 (eliminates 40B local spill), MUL_MAT_ID (enables cp.async
@@ -2189,18 +2182,7 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
         const int slot_idx = ds_layout == MMQ_Q8_1_DS_LAYOUT_D4  ? ggml_cuda_q8_1_cache::SLOT_MMQ_FEW_D4 :
                              ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4 ? ggml_cuda_q8_1_cache::SLOT_MMQ_FEW_DS4 : -1;
 
-        ggml_cuda_q8_1_cache::key_t cache_key = {};
-        cache_key.src_data    = src1->data;
-        cache_key.src_type    = src1->type;
-        cache_key.ne10        = ne10;
-        cache_key.ne11        = ne11;
-        cache_key.ne12        = ne12;
-        cache_key.ne13        = ne13;
-        cache_key.s11         = nb11 / nb10;
-        cache_key.s12         = nb12 / nb10;
-        cache_key.s13         = nb13 / nb10;
-        cache_key.ne10_padded = ne10;
-        cache_key.flags       = nvfp4_order ? 1u : 0u;
+        const ggml_cuda_q8_1_cache::key_t cache_key = ggml_cuda_q8_1_cache::make_key(src1, nvfp4_order ? 1u : 0u);
 
         bool cache_hit = false;
         src1_q_ptr = (int4 *) ctx.q8_1_cache.lookup_or_acquire(

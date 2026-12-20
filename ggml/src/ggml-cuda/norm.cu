@@ -643,28 +643,16 @@ static void group_norm_f32_cuda(
         const dim3 block_dims(BLOCK_SIZE, 1, 1); \
         const ggml_cuda_kernel_launch_params launch_params{ blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float) : 0, stream }; \
         if constexpr (VEC && std::is_same_v<T, float> && !do_add && !do_scale && std::is_void_v<T_convert>) { \
-            if (q8_1_targets.any()) { \
-                const bool has_m   = q8_1_targets.mmvq    != nullptr; \
-                const bool has_mmq = q8_1_targets.has_mmq(); \
-                const bool has_d4  = has_mmq ? (q8_1_targets.mmq_d4  != nullptr) : (q8_1_targets.few_d4  != nullptr); \
-                const bool has_ds  = has_mmq ? (q8_1_targets.mmq_ds4 != nullptr) : (q8_1_targets.few_ds4 != nullptr); \
-                int4 * d4_ptr      = has_mmq ? q8_1_targets.mmq_d4  : q8_1_targets.few_d4; \
-                int4 * ds_ptr      = has_mmq ? q8_1_targets.mmq_ds4 : q8_1_targets.few_ds4; \
-                int    collapse_i  = has_mmq ? (int) q8_1_targets.mmq_collapse : (int) q8_1_targets.few_collapse; \
-                auto kernel = (has_m && !has_d4 && !has_ds)            ? rms_norm_f32<T, BLOCK_SIZE, VPT, VEC, do_multiply, do_add, do_scale, T_add, void, 1> : \
-                              (!has_mmq && !has_m && has_d4 && !has_ds) ? rms_norm_f32<T, BLOCK_SIZE, VPT, VEC, do_multiply, do_add, do_scale, T_add, void, 2> : \
-                              (!has_mmq && !has_m && !has_d4 && has_ds) ? rms_norm_f32<T, BLOCK_SIZE, VPT, VEC, do_multiply, do_add, do_scale, T_add, void, 3> : \
-                              (!has_mmq)                                ? rms_norm_f32<T, BLOCK_SIZE, VPT, VEC, do_multiply, do_add, do_scale, T_add, void, 4> : \
-                              (!has_m && has_d4 && !has_ds)             ? rms_norm_f32<T, BLOCK_SIZE, VPT, VEC, do_multiply, do_add, do_scale, T_add, void, 5> : \
-                              (!has_m && !has_d4 && has_ds)             ? rms_norm_f32<T, BLOCK_SIZE, VPT, VEC, do_multiply, do_add, do_scale, T_add, void, 6> : \
-                                                                          rms_norm_f32<T, BLOCK_SIZE, VPT, VEC, do_multiply, do_add, do_scale, T_add, void, 7>; \
-                ggml_cuda_kernel_launch(kernel, launch_params, \
-                    x, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, \
-                    mul, mul_stride_row, mul_stride_channel, mul_stride_sample, \
-                    mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed, \
-                    add, add_stride_row, add_stride_channel, add_stride_sample, \
-                    add_ncols_packed, add_nrows_packed, add_nchannels_packed, add_nsamples_packed, scale_out, rms_norm_convert_dst<void>{}, \
-                    (block_q8_1 *) q8_1_targets.mmvq, d4_ptr, ds_ptr, collapse_i); \
+            if (q8_1.any()) { \
+                ggml_cuda_q8_1_dispatch<8>(q8_1.mode(), [&](auto mode) { \
+                    ggml_cuda_kernel_launch(rms_norm_f32<T, BLOCK_SIZE, VPT, VEC, do_multiply, do_add, do_scale, T_add, void, decltype(mode)::value>, \
+                        launch_params, x, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, \
+                        mul, mul_stride_row, mul_stride_channel, mul_stride_sample, \
+                        mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed, \
+                        add, add_stride_row, add_stride_channel, add_stride_sample, \
+                        add_ncols_packed, add_nrows_packed, add_nchannels_packed, add_nsamples_packed, scale_out, rms_norm_convert_dst<void>{}, \
+                        (block_q8_1 *) q8_1.mmvq, q8_1.d4, q8_1.ds4, (int) q8_1.collapse); \
+                }); \
                 break; \
             } \
         } \
@@ -688,7 +676,7 @@ static bool rms_norm_f32_dispatch(
         const ggml_tensor * add_t, const int64_t add_stride_row, const int64_t add_stride_channel, const int64_t add_stride_sample,
         const uint3    add_ncols_packed, const uint3 add_nrows_packed, const uint3 add_nchannels_packed, const uint3 add_nsamples_packed,
         cudaStream_t   stream, const float scale_out = 1.0f, const rms_norm_convert_dst<T_convert> convert = {},
-        const ggml_cuda_q8_1_targets & q8_1_targets = {}) {
+        const ggml_cuda_q8_1_targets & q8_1 = {}) {
     static_assert(!do_add || do_multiply, "fusing add is not supported without multiplying");
     static_assert(!do_scale || !do_multiply, "fusing scale is not supported with multiplying");
 
@@ -709,10 +697,10 @@ static bool rms_norm_f32_dispatch(
     }
 
     const int n4 = ncols / 4;
-    GGML_ASSERT(!q8_1_targets.any() || (vec && n4 <= 4096 && std::is_same_v<T, float> && !do_add && !do_scale));
-    GGML_ASSERT(q8_1_targets.mmvq == nullptr || ncols % QK8_1 == 0);
-    GGML_ASSERT(!q8_1_targets.has_few() || (q8_1_targets.few_collapse ? (ncols % 64 == 0) : (ncols % QK_K == 0)));
-    GGML_ASSERT(!q8_1_targets.has_mmq() || (q8_1_targets.mmq_collapse ? (ncols % 128 == 0) : (ncols % MATRIX_ROW_PADDING == 0)));
+    GGML_ASSERT(!q8_1.any() || (vec && n4 <= 4096 && std::is_same_v<T, float> && !do_add && !do_scale));
+    GGML_ASSERT(q8_1.mmvq == nullptr || ncols % QK8_1 == 0);
+    GGML_ASSERT(!q8_1.has_few() || ncols % (q8_1.collapse ? 64 : QK_K) == 0);
+    GGML_ASSERT(!q8_1.has_mmq() || ncols % (q8_1.collapse ? 128 : MATRIX_ROW_PADDING) == 0);
     if constexpr (!std::is_void_v<T_convert>) {
         if (!vec || ncols % QK8_1 != 0 || n4 > 4096) {
             return false;
@@ -773,13 +761,13 @@ template <bool do_scale = false, typename T>
 static void rms_norm_f32_cuda(
         const ggml_tensor * x_t, T * dst, const int ncols, const int nrows, const int nchannels, const int nsamples,
         const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample, const float eps, cudaStream_t stream,
-        const float scale_out = 1.0f, const ggml_cuda_q8_1_targets & q8_1_targets = {}) {
+        const float scale_out = 1.0f, const ggml_cuda_q8_1_targets & q8_1 = {}) {
     const dim3 blocks_num(nrows, MIN(nchannels, UINT16_MAX), MIN(nsamples, UINT16_MAX));
     rms_norm_f32_dispatch</*do_multiply*/false, /*do_add*/false, do_scale>(
         blocks_num, x_t, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps,
         nullptr, 0, 0, 0, make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0),
         nullptr, 0, 0, 0, make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0),
-        stream, scale_out, {}, q8_1_targets);
+        stream, scale_out, {}, q8_1);
 }
 
 // with convert.data set: launches only if the q8_1 rows can be written too, returns whether it launched
@@ -812,11 +800,11 @@ static bool rms_norm_mul_f32_cuda(const ggml_tensor * x_t,
                                   const float    eps,
                                   cudaStream_t   stream,
                                   const rms_norm_convert_dst<block_q8_1> & convert = {},
-                                  const ggml_cuda_q8_1_targets & q8_1_targets = {}) {
+                                  const ggml_cuda_q8_1_targets & q8_1 = {}) {
     const dim3 blocks_num(nrows, MIN(nchannels, UINT16_MAX), MIN(nsamples, UINT16_MAX));
     if (mul_t == nullptr) {
         GGML_ASSERT(convert.data == nullptr);
-        rms_norm_f32_cuda(x_t, dst, ncols, nrows, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, stream, 1.0f, q8_1_targets);
+        rms_norm_f32_cuda(x_t, dst, ncols, nrows, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, stream, 1.0f, q8_1);
         return true;
     }
     const uint3 mul_ncols_packed     = init_fastdiv_values(mul_ncols);
@@ -826,7 +814,7 @@ static bool rms_norm_mul_f32_cuda(const ggml_tensor * x_t,
     const uint3 zero_packed          = make_uint3(0, 0, 0);
 
     if (convert.data != nullptr) {
-        GGML_ASSERT(add_t == nullptr && !q8_1_targets.any());
+        GGML_ASSERT(add_t == nullptr && !q8_1.any());
         return rms_norm_f32_dispatch</*do_multiply*/true, /*do_add*/false, /*do_scale*/false, float, block_q8_1>(
             blocks_num, x_t, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps,
             mul_t, mul_stride_row, mul_stride_channel, mul_stride_sample,
@@ -839,7 +827,7 @@ static bool rms_norm_mul_f32_cuda(const ggml_tensor * x_t,
             blocks_num, x_t, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps,
             mul_t, mul_stride_row, mul_stride_channel, mul_stride_sample,
             mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
-            nullptr, 0, 0, 0, zero_packed, zero_packed, zero_packed, zero_packed, stream, 1.0f, {}, q8_1_targets);
+            nullptr, 0, 0, 0, zero_packed, zero_packed, zero_packed, zero_packed, stream, 1.0f, {}, q8_1);
     } else {
         const uint3 add_ncols_packed     = init_fastdiv_values(add_ncols);
         const uint3 add_nrows_packed     = init_fastdiv_values(add_nrows);
@@ -1020,7 +1008,11 @@ void ggml_cuda_op_group_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     group_norm_f32_cuda(src0_d, dst_d, num_groups * src0->ne[3], eps, group_size, ggml_nelements(src0), stream);
 }
 
-void ggml_cuda_op_rms_norm_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_q8_1_targets & q8_1_targets) {
+void ggml_cuda_op_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    ggml_cuda_op_rms_norm_q8_1(ctx, dst, {});
+}
+
+void ggml_cuda_op_rms_norm_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_q8_1_targets & q8_1) {
     const ggml_tensor * src0 = dst->src[0];
     cudaStream_t stream = ctx.stream();
 
@@ -1040,14 +1032,8 @@ void ggml_cuda_op_rms_norm_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * d
     const int64_t s03 = nb03 / ts0;
 
     rms_norm_launch_typed(dst, [&](auto * dst_d) {
-        rms_norm_f32_cuda(src0, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream, 1.0f, q8_1_targets);
+        rms_norm_f32_cuda(src0, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream, 1.0f, q8_1);
     });
-}
-
-void ggml_cuda_op_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst, void * q8_1_dst) {
-    ggml_cuda_q8_1_targets targets = {};
-    targets.mmvq = q8_1_dst;
-    ggml_cuda_op_rms_norm_q8_1(ctx, dst, targets);
 }
 
 void ggml_cuda_op_rms_norm_scale_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * scale_tensor) {
@@ -1076,7 +1062,11 @@ void ggml_cuda_op_rms_norm_scale_fused(ggml_backend_cuda_context & ctx, ggml_ten
     rms_norm_f32_cuda<true>(src0, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream, scale);
 }
 
-void ggml_cuda_op_rms_norm_fused_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor, const ggml_cuda_q8_1_targets & q8_1_targets) {
+void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor) {
+    ggml_cuda_op_rms_norm_fused_q8_1(ctx, dst, mul_tensor, {});
+}
+
+void ggml_cuda_op_rms_norm_fused_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor, const ggml_cuda_q8_1_targets & q8_1) {
     const ggml_tensor * rms_norm_src = (ggml_tensor *) dst->src[0];
     float eps = 0.0f;
 
@@ -1123,7 +1113,7 @@ void ggml_cuda_op_rms_norm_fused_q8_1(ggml_backend_cuda_context & ctx, ggml_tens
     const int mul_nsamples  = mul_src->ne[3];
 
     // [TAG_CONVERT_SCRATCH] also write the q8_1 rows for the matmuls linked by graph_optimize
-    ggml_tensor * scratch = q8_1_targets.any() ? nullptr : ggml_cuda_convert_scratch(mul_tensor);
+    ggml_tensor * scratch = q8_1.any() ? nullptr : ggml_cuda_convert_scratch(mul_tensor);
     if (scratch != nullptr && ctx.curr_stream_no == 0) {
         const int64_t nrows = ne01*ne02*ne03;
 
@@ -1161,14 +1151,8 @@ void ggml_cuda_op_rms_norm_fused_q8_1(ggml_backend_cuda_context & ctx, ggml_tens
                               mul_ncols, mul_nrows, mul_nchannels, mul_nsamples,
                               /*add_s00*/ 0, 0, 0,
                               0, 0, 0, 0,
-                              eps, stream, {}, q8_1_targets);
+                              eps, stream, {}, q8_1);
     });
-}
-
-void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor, void * q8_1_dst) {
-    ggml_cuda_q8_1_targets targets = {};
-    targets.mmvq = q8_1_dst;
-    ggml_cuda_op_rms_norm_fused_q8_1(ctx, dst, mul_tensor, targets);
 }
 
 void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
@@ -1451,7 +1435,7 @@ static __global__ void rms_norm_mul_gate_f32_vec4(
 template <float (*gate_op)(float)>
 static void rms_norm_mul_gate_dispatch(
         ggml_backend_cuda_context & ctx, const ggml_tensor * rms_norm, const ggml_tensor * norm_w,
-        const ggml_tensor * gate, ggml_tensor * dst, const ggml_cuda_q8_1_targets & q8_1_targets) {
+        const ggml_tensor * gate, ggml_tensor * dst, const ggml_cuda_q8_1_targets & q8_1) {
     const ggml_tensor * x = rms_norm->src[0];
     float eps = 0.0f;
     memcpy(&eps, rms_norm->op_params, sizeof(float));
@@ -1463,9 +1447,9 @@ static void rms_norm_mul_gate_dispatch(
     const int nsamples  = (int) x->ne[3];
     const int n4        = ncols / 4;
     GGML_ASSERT(ncols % 4 == 0 && n4 > 0 && n4 <= 256);
-    GGML_ASSERT(q8_1_targets.mmvq == nullptr || ncols % QK8_1 == 0);
-    GGML_ASSERT(!q8_1_targets.has_few() || (q8_1_targets.few_collapse ? (ncols % 64 == 0 && (nrows * ncols) % QK_K == 0) : (ncols % QK_K == 0)));
-    GGML_ASSERT(!q8_1_targets.has_mmq() || (q8_1_targets.mmq_collapse ? (ncols % 128 == 0 && (nrows * ncols) % MATRIX_ROW_PADDING == 0) : (ncols % MATRIX_ROW_PADDING == 0)));
+    GGML_ASSERT(q8_1.mmvq == nullptr || ncols % QK8_1 == 0);
+    GGML_ASSERT(!q8_1.has_few() || (q8_1.collapse ? (ncols % 64 == 0 && (nrows * ncols) % QK_K == 0) : (ncols % QK_K == 0)));
+    GGML_ASSERT(!q8_1.has_mmq() || (q8_1.collapse ? (ncols % 128 == 0 && (nrows * ncols) % MATRIX_ROW_PADDING == 0) : (ncols % MATRIX_ROW_PADDING == 0)));
 
     const int64_t x_s1 = x->nb[1] / sizeof(float);
     const int64_t x_s2 = x->nb[2] / sizeof(float);
@@ -1488,54 +1472,12 @@ static void rms_norm_mul_gate_dispatch(
         constexpr int bs = decltype(bs_tag)::value;
         const size_t shmem = bs > WARP_SIZE ? 32 * sizeof(float) : 0;
         const ggml_cuda_kernel_launch_params lp(blocks_num, dim3(bs, 1, 1), shmem, stream);
-        const bool has_m   = q8_1_targets.mmvq != nullptr;
-        const bool has_mmq = q8_1_targets.has_mmq();
-        const bool has_d4  = has_mmq ? (q8_1_targets.mmq_d4  != nullptr) : (q8_1_targets.few_d4  != nullptr);
-        const bool has_ds  = has_mmq ? (q8_1_targets.mmq_ds4 != nullptr) : (q8_1_targets.few_ds4 != nullptr);
-        int4 * d4_ptr      = has_mmq ? q8_1_targets.mmq_d4  : q8_1_targets.few_d4;
-        int4 * ds_ptr      = has_mmq ? q8_1_targets.mmq_ds4 : q8_1_targets.few_ds4;
-        int    collapse_i  = has_mmq ? (int) q8_1_targets.mmq_collapse : (int) q8_1_targets.few_collapse;
-        if (!q8_1_targets.any()) {
-            ggml_cuda_kernel_launch(rms_norm_mul_gate_f32_vec4<bs, 1, gate_op, 0>, lp,
+        ggml_cuda_q8_1_dispatch<8>(q8_1.mode(), [&](auto mode) {
+            ggml_cuda_kernel_launch(rms_norm_mul_gate_f32_vec4<bs, 1, gate_op, decltype(mode)::value>, lp,
                 (const float *) x->data, (const float *) norm_w->data, (const float *) gate->data, (float *) dst->data,
                 ncols, nchannels, nsamples, x_s1, x_s2, x_s3, m_s1, m_s2, m_s3, m_nr_fd, m_nc_fd, m_ns_fd,
-                g_s1, g_s2, g_s3, eps, nullptr, nullptr, nullptr, 0);
-        } else if (has_m && !has_d4 && !has_ds) {
-            ggml_cuda_kernel_launch(rms_norm_mul_gate_f32_vec4<bs, 1, gate_op, 1>, lp,
-                (const float *) x->data, (const float *) norm_w->data, (const float *) gate->data, (float *) dst->data,
-                ncols, nchannels, nsamples, x_s1, x_s2, x_s3, m_s1, m_s2, m_s3, m_nr_fd, m_nc_fd, m_ns_fd,
-                g_s1, g_s2, g_s3, eps, (block_q8_1 *) q8_1_targets.mmvq, nullptr, nullptr, 0);
-        } else if (!has_mmq && !has_m && has_d4 && !has_ds) {
-            ggml_cuda_kernel_launch(rms_norm_mul_gate_f32_vec4<bs, 1, gate_op, 2>, lp,
-                (const float *) x->data, (const float *) norm_w->data, (const float *) gate->data, (float *) dst->data,
-                ncols, nchannels, nsamples, x_s1, x_s2, x_s3, m_s1, m_s2, m_s3, m_nr_fd, m_nc_fd, m_ns_fd,
-                g_s1, g_s2, g_s3, eps, nullptr, d4_ptr, nullptr, collapse_i);
-        } else if (!has_mmq && !has_m && !has_d4 && has_ds) {
-            ggml_cuda_kernel_launch(rms_norm_mul_gate_f32_vec4<bs, 1, gate_op, 3>, lp,
-                (const float *) x->data, (const float *) norm_w->data, (const float *) gate->data, (float *) dst->data,
-                ncols, nchannels, nsamples, x_s1, x_s2, x_s3, m_s1, m_s2, m_s3, m_nr_fd, m_nc_fd, m_ns_fd,
-                g_s1, g_s2, g_s3, eps, nullptr, nullptr, ds_ptr, collapse_i);
-        } else if (!has_mmq) {
-            ggml_cuda_kernel_launch(rms_norm_mul_gate_f32_vec4<bs, 1, gate_op, 4>, lp,
-                (const float *) x->data, (const float *) norm_w->data, (const float *) gate->data, (float *) dst->data,
-                ncols, nchannels, nsamples, x_s1, x_s2, x_s3, m_s1, m_s2, m_s3, m_nr_fd, m_nc_fd, m_ns_fd,
-                g_s1, g_s2, g_s3, eps, (block_q8_1 *) q8_1_targets.mmvq, d4_ptr, ds_ptr, collapse_i);
-        } else if (!has_m && has_d4 && !has_ds) {
-            ggml_cuda_kernel_launch(rms_norm_mul_gate_f32_vec4<bs, 1, gate_op, 5>, lp,
-                (const float *) x->data, (const float *) norm_w->data, (const float *) gate->data, (float *) dst->data,
-                ncols, nchannels, nsamples, x_s1, x_s2, x_s3, m_s1, m_s2, m_s3, m_nr_fd, m_nc_fd, m_ns_fd,
-                g_s1, g_s2, g_s3, eps, nullptr, d4_ptr, nullptr, collapse_i);
-        } else if (!has_m && !has_d4 && has_ds) {
-            ggml_cuda_kernel_launch(rms_norm_mul_gate_f32_vec4<bs, 1, gate_op, 6>, lp,
-                (const float *) x->data, (const float *) norm_w->data, (const float *) gate->data, (float *) dst->data,
-                ncols, nchannels, nsamples, x_s1, x_s2, x_s3, m_s1, m_s2, m_s3, m_nr_fd, m_nc_fd, m_ns_fd,
-                g_s1, g_s2, g_s3, eps, nullptr, nullptr, ds_ptr, collapse_i);
-        } else {
-            ggml_cuda_kernel_launch(rms_norm_mul_gate_f32_vec4<bs, 1, gate_op, 7>, lp,
-                (const float *) x->data, (const float *) norm_w->data, (const float *) gate->data, (float *) dst->data,
-                ncols, nchannels, nsamples, x_s1, x_s2, x_s3, m_s1, m_s2, m_s3, m_nr_fd, m_nc_fd, m_ns_fd,
-                g_s1, g_s2, g_s3, eps, (block_q8_1 *) q8_1_targets.mmvq, d4_ptr, ds_ptr, collapse_i);
-        }
+                g_s1, g_s2, g_s3, eps, (block_q8_1 *) q8_1.mmvq, q8_1.d4, q8_1.ds4, (int) q8_1.collapse);
+        });
     };
 
     if (n4 <= 32) {
@@ -1547,14 +1489,14 @@ static void rms_norm_mul_gate_dispatch(
     }
 }
 
-void ggml_cuda_op_rms_norm_mul_gate_q8_1(
+void ggml_cuda_op_rms_norm_mul_gate(
         ggml_backend_cuda_context & ctx, const ggml_tensor * rms_norm, const ggml_tensor * norm_w,
         const ggml_tensor * gate, ggml_unary_op gate_op, ggml_tensor * dst,
-        const ggml_cuda_q8_1_targets & q8_1_targets) {
+        const ggml_cuda_q8_1_targets & q8_1) {
     if (gate_op == GGML_UNARY_OP_SIGMOID) {
-        rms_norm_mul_gate_dispatch<norm_gate_sigmoid>(ctx, rms_norm, norm_w, gate, dst, q8_1_targets);
+        rms_norm_mul_gate_dispatch<norm_gate_sigmoid>(ctx, rms_norm, norm_w, gate, dst, q8_1);
     } else if (gate_op == GGML_UNARY_OP_SILU) {
-        rms_norm_mul_gate_dispatch<norm_gate_silu>(ctx, rms_norm, norm_w, gate, dst, q8_1_targets);
+        rms_norm_mul_gate_dispatch<norm_gate_silu>(ctx, rms_norm, norm_w, gate, dst, q8_1);
     } else {
         GGML_ABORT("unsupported gate op for rms_norm_mul_gate");
     }

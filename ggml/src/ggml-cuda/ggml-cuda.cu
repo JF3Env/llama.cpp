@@ -2509,31 +2509,28 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
     return use_cuda_graph;
 }
 
+// the key also mixes in the op and shape of the first 8 and last 4 nodes: a graph of other shapes that starts with the same node gets its own CUDA graph
 static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
-    static const bool shape_key_enabled = [] {
-        const char * env = getenv("GGML_CUDA_GRAPH_SHAPE_KEY");
-        return env == nullptr || atoi(env) != 0;
-    }();
-    if (!shape_key_enabled || cgraph->n_nodes <= 0) {
+    static const bool shape_key = ggml_cuda_env_int("GGML_CUDA_GRAPH_SHAPE_KEY", 1) != 0;
+    if (!shape_key) {
         return cgraph->nodes[0];
     }
-    auto mix64 = [](uint64_t h, uint64_t v) -> uint64_t {
+    uint64_t h = (uintptr_t) cgraph->nodes[0];
+    const auto mix = [&h](uint64_t v) {
         h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
-        return h;
     };
-    uint64_t h = (uint64_t) (uintptr_t) cgraph->nodes[0];
+    const auto mix_node = [&](int i) {
+        const ggml_tensor * t = cgraph->nodes[i];
+        mix(t->op);
+        mix((uint64_t) t->ne[0] ^ ((uint64_t) t->ne[1] << 21) ^ ((uint64_t) t->ne[2] << 42));
+    };
     const int n = cgraph->n_nodes;
-    h = mix64(h, (uint64_t) n);
-    const int head_n = n < 8 ? n : 8;
-    for (int i = 0; i < head_n; ++i) {
-        const ggml_tensor * t = cgraph->nodes[i];
-        h = mix64(h, (uint64_t) t->op);
-        h = mix64(h, (uint64_t) t->ne[0] ^ ((uint64_t) t->ne[1] << 21) ^ ((uint64_t) t->ne[2] << 42));
+    mix(n);
+    for (int i = 0; i < std::min(n, 8); ++i) {
+        mix_node(i);
     }
-    for (int i = std::max(head_n, n - 4); i < n; ++i) {
-        const ggml_tensor * t = cgraph->nodes[i];
-        h = mix64(h, (uint64_t) t->op);
-        h = mix64(h, (uint64_t) t->ne[0] ^ ((uint64_t) t->ne[1] << 21) ^ ((uint64_t) t->ne[2] << 42));
+    for (int i = std::max(8, n - 4); i < n; ++i) {
+        mix_node(i);
     }
     return (const void *) (uintptr_t) h;
 }
@@ -2669,14 +2666,10 @@ static int ggml_cuda_graph_chunk_size() {
     return chunk_size;
 }
 
-// smaller initial chunk reduces host cudaGraphLaunch latency before the GPU begins executing
-// layer 0, overlapping subsequent chunk launches with GPU work (0 = uniform chunk_size)
-static int ggml_cuda_graph_first_chunk_size() {
-    static const int first_chunk = [] {
-        const char * env = getenv("GGML_CUDA_GRAPH_FIRST_CHUNK_SIZE");
-        return env != nullptr ? atoi(env) : 64;
-    }();
-    return first_chunk;
+// a short first chunk lets the GPU start while the host launches the next chunks (0: the first chunk has chunk_size nodes too)
+static int ggml_cuda_graph_first_chunk_size(int chunk_size) {
+    static const int first_chunk = ggml_cuda_env_int("GGML_CUDA_GRAPH_FIRST_CHUNK_SIZE", 64);
+    return first_chunk > 0 && first_chunk < chunk_size ? first_chunk : chunk_size;
 }
 
 // end the capture of chunk `idx`, update or create its executable and launch it
@@ -2704,96 +2697,6 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 }
 #endif // USE_CUDA_GRAPH
 
-static void ggml_cuda_q8_1_cache_invalidate_tensor(ggml_cuda_q8_1_cache & cache, const ggml_tensor * t) {
-    if (t == nullptr) {
-        cache.invalidate_all();
-        return;
-    }
-    uintptr_t lo = 0, hi = 0;
-    ggml_cuda_q8_1_cache::tensor_byte_span(t, lo, hi);
-    if (lo >= hi) {
-        cache.invalidate_all();
-        return;
-    }
-    cache.invalidate_range(lo, hi);
-}
-
-static void ggml_cuda_q8_1_cache_on_node_written(ggml_cuda_q8_1_cache & cache, const ggml_tensor * node) {
-    if (node == nullptr) {
-        cache.invalidate_all();
-        return;
-    }
-    switch (node->op) {
-        case GGML_OP_NONE:
-        case GGML_OP_RESHAPE:
-        case GGML_OP_VIEW:
-        case GGML_OP_PERMUTE:
-        case GGML_OP_TRANSPOSE:
-            return;
-        case GGML_OP_CPY:
-            ggml_cuda_q8_1_cache_invalidate_tensor(cache, node);
-            ggml_cuda_q8_1_cache_invalidate_tensor(cache, node->src[1]);
-            if (node->src[1] && node->src[1]->view_src) {
-                ggml_cuda_q8_1_cache_invalidate_tensor(cache, node->src[1]->view_src);
-            }
-            return;
-        case GGML_OP_SET_ROWS:
-            ggml_cuda_q8_1_cache_invalidate_tensor(cache, node);
-            if (node->view_src) {
-                ggml_cuda_q8_1_cache_invalidate_tensor(cache, node->view_src);
-            }
-            return;
-        case GGML_OP_FILL:
-        case GGML_OP_SSM_CONV:
-        case GGML_OP_GATED_DELTA_NET:
-        case GGML_OP_FLASH_ATTN_EXT:
-            ggml_cuda_q8_1_cache_invalidate_tensor(cache, node);
-            return;
-        case GGML_OP_CUSTOM:
-            if (const char * id = ggml_internal_op_id(node)) {
-                if (strcmp(id, "ggml_internal_saxpy") == 0 || strcmp(id, "ggml_internal_top_k_rows") == 0 ||
-                        strcmp(id, "ggml_internal_host_call") == 0 || strcmp(id, "ggml_internal_host_add") == 0) {
-                    ggml_cuda_q8_1_cache_invalidate_tensor(cache, node);
-                    return;
-                }
-                if (strcmp(id, "ggml_internal_cache_assign") == 0) {
-                    ggml_cuda_q8_1_cache_invalidate_tensor(cache, node);
-                    for (int s = 1; s <= 5; ++s) {
-                        ggml_cuda_q8_1_cache_invalidate_tensor(cache, node->src[s]);
-                    }
-                    if (node->src[7] != nullptr) {
-                        ggml_cuda_q8_1_cache_invalidate_tensor(cache, node->src[7]);
-                    }
-                    return;
-                }
-                if (strcmp(id, "ggml_internal_cache_fill") == 0) {
-                    ggml_cuda_q8_1_cache_invalidate_tensor(cache, node);
-                    ggml_cuda_q8_1_cache_invalidate_tensor(cache, node->src[1]);
-                    return;
-                }
-                if (strcmp(id, "ggml_internal_cache_book") == 0) {
-                    ggml_cuda_q8_1_cache_invalidate_tensor(cache, node);
-                    for (int s = 2; s <= 4; ++s) {
-                        ggml_cuda_q8_1_cache_invalidate_tensor(cache, node->src[s]);
-                    }
-                    return;
-                }
-            }
-            cache.on_node_written(node);
-            return;
-        default:
-            cache.on_node_written(node);
-            return;
-    }
-}
-
-static void ggml_cuda_q8_1_cache_on_nodes_written(ggml_cuda_q8_1_cache & cache, ggml_tensor * const * nodes, int count) {
-    for (int i = 0; i < count; ++i) {
-        ggml_cuda_q8_1_cache_on_node_written(cache, nodes[i]);
-    }
-    cache.clear_just_produced();
-}
-
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
 
@@ -2808,8 +2711,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #ifdef USE_CUDA_GRAPH
     ggml_cuda_graph * graph       = use_cuda_graph ? cuda_ctx->cuda_graph(graph_key) : nullptr;
     const int         chunk_size  = ggml_cuda_graph_chunk_size();
-    const int         first_chunk = ggml_cuda_graph_first_chunk_size();
-    int               chunk_end   = (chunk_size > 0 && first_chunk > 0 && first_chunk < chunk_size) ? first_chunk : chunk_size;
+    const int         first_chunk = ggml_cuda_graph_first_chunk_size(chunk_size);
+    int               chunk_end   = first_chunk;
     size_t            n_chunks    = 0;
 #endif // USE_CUDA_GRAPH
 
@@ -2836,27 +2739,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         // Only perform the graph execution if CUDA graphs are not enabled, or we are capturing the graph.
         // With the use of CUDA graphs, the execution will be performed by the graph launch.
         if (!use_cuda_graph || cuda_graph_update_required) {
+            // the q8_1 copies are valid inside one evaluation only
             struct q8_1_cache_scope {
                 ggml_backend_cuda_context * ctx;
-                ggml_cuda_q8_1_cache & cache;
-                q8_1_cache_scope(ggml_backend_cuda_context * cx, bool is_capturing) : ctx(cx), cache(cx->q8_1_cache) {
-                    cache.invalidate_all();
-                    cache.graph_active = true;
-                    cache.capturing    = is_capturing;
-                    cache.stream_safe  = true;
-                    ctx->mmq_glu_skip_for  = nullptr;
-                    ctx->mmq_glu_pending   = nullptr;
-                    ctx->mmq_glu_ds_layout = -1;
+                q8_1_cache_scope(ggml_backend_cuda_context * ctx, bool capturing) : ctx(ctx) {
+                    ctx->q8_1_cache.invalidate_all();
+                    ctx->q8_1_cache.graph_active = true;
+                    ctx->q8_1_cache.capturing    = capturing;
                 }
                 ~q8_1_cache_scope() {
                     GGML_ASSERT(ctx->mmq_glu_pending == nullptr);
-                    ctx->mmq_glu_skip_for  = nullptr;
-                    ctx->mmq_glu_pending   = nullptr;
-                    ctx->mmq_glu_ds_layout = -1;
-                    cache.invalidate_all();
-                    cache.graph_active = false;
-                    cache.capturing    = false;
-                    cache.stream_safe  = false;
+                    ctx->q8_1_cache.graph_active = false;
                 }
             } q8_1_scope(cuda_ctx, use_cuda_graph && cuda_graph_update_required);
 
@@ -2935,10 +2828,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     cuda_ctx->q8_1_cache.invalidate_all();
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
-                    const int next_chunk = (n_chunks == 1 && first_chunk > 0 && first_chunk < chunk_size)
-                        ? std::min(chunk_size, std::max(first_chunk * 4, 256))
-                        : chunk_size;
-                    chunk_end = i + next_chunk;
+                    // the second chunk grows to 4x the first, to at least 256 nodes
+                    chunk_end = i + (n_chunks == 1 ? std::min(chunk_size, std::max(first_chunk * 4, 256)) : chunk_size);
                 }
 #endif // USE_CUDA_GRAPH
                 if (is_concurrent_event_active) {
@@ -2955,11 +2846,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                         is_concurrent_event_active = false;
                         concurrent_event           = nullptr;
-                        cuda_ctx->q8_1_cache.invalidate_all();
                     } else {
                         GGML_ASSERT (concurrent_event->stream_mapping.find(node) != concurrent_event->stream_mapping.end());
                         cuda_ctx->curr_stream_no = concurrent_event->stream_mapping[node];
-                        cuda_ctx->q8_1_cache.invalidate_all();
                         GGML_LOG_DEBUG("Setting stream no to %d for node %s\n", cuda_ctx->curr_stream_no, node->name);
                     }
                 } else if (i - prev_i > 1) {
@@ -2969,7 +2858,6 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                     if (is_concurrent_event_active) {
                         cuda_ctx->curr_stream_no = concurrent_event->stream_mapping[node];
-                        cuda_ctx->q8_1_cache.invalidate_all();
                         GGML_LOG_DEBUG("Setting stream no to %d for node %s\n", cuda_ctx->curr_stream_no, node->name);
                     }
                 }
@@ -2986,7 +2874,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
-                // internal_async side streams (cache_fill / cache_book) only touch MoE weight banks and cache state, never F32 activations or q8_1_cache
+                // the q8_1 copies are written and read on the main stream only
+                // the internal_async side streams do not write activations
                 const bool q8_stream_safe = (cuda_ctx->curr_stream_no == 0) && !is_concurrent_event_active;
                 if (!q8_stream_safe) {
                     cuda_ctx->q8_1_cache.invalidate_all();
@@ -2994,19 +2883,15 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 cuda_ctx->q8_1_cache.stream_safe = q8_stream_safe;
 
                 int nodes_to_skip = (ggml_cuda_fusion_disabled() || cuda_ctx->mmq_glu_pending == node) ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
-                if (cuda_ctx->mmq_glu_pending != nullptr) {
-                    for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
-                        GGML_ASSERT(cgraph->nodes[j] != cuda_ctx->mmq_glu_pending);
-                    }
-                }
 
-                // only the first node of a fused group can join
+                // only the first node of a fused group can join, or read the q8_1 GLU output in place of the F32 output
                 for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
                     GGML_ASSERT(!ggml_cuda_internal_async_reads(*cuda_ctx, cgraph->nodes[j]));
+                    GGML_ASSERT(cgraph->nodes[j] != cuda_ctx->mmq_glu_pending);
                 }
 
                 if (nodes_to_skip != 0) {
-                    ggml_cuda_q8_1_cache_on_nodes_written(cuda_ctx->q8_1_cache, cgraph->nodes + i, nodes_to_skip + 1);
+                    cuda_ctx->q8_1_cache.on_nodes_written(cgraph->nodes + i, nodes_to_skip + 1);
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
@@ -3033,68 +2918,15 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_UNUSED(integrated);
 #endif  // NDEBUG
 
-                bool ok = false;
-                if (node->op == GGML_OP_DSV4_HC_PRE && node->type == GGML_TYPE_F32 &&
-                        node->ne[0] % QK_K == 0 && ggml_is_contiguous(node)) {
-                    const ggml_cuda_q8_1_targets q8_1_targets = ggml_cuda_q8_1_try_acquire_producer_targets(
-                        cuda_ctx, cgraph, i, node, /*require_pad_multiple=*/true,
-                        GGML_CUDA_Q8_1_FEW_DIRECT, /*allow_few_3d=*/false);
-                    if (q8_1_targets.any()) {
-                        ggml_cuda_op_dsv4_hc_pre_q8_1(*cuda_ctx, node, q8_1_targets);
-                    } else {
-                        ggml_cuda_op_dsv4_hc_pre(*cuda_ctx, node, nullptr);
-                    }
-                    ok = true;
-                } else if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SILU &&
-                        node->type == GGML_TYPE_F32 && node->src[0]->type == GGML_TYPE_F32 &&
-                        ggml_is_contiguous(node->src[0]) && ggml_is_contiguous(node) && node->ne[0] % QK8_1 == 0) {
-                    void * q8_1_dst = ggml_cuda_q8_1_try_acquire_producer(cuda_ctx, cgraph, i, node, /*require_pad_multiple=*/false);
-                    ggml_cuda_op_silu(*cuda_ctx, node, q8_1_dst);
-                    ok = true;
-                } else if (node->op == GGML_OP_RMS_NORM && node->type == GGML_TYPE_F32 && node->src[0]->type == GGML_TYPE_F32 &&
-                        node->ne[0] % QK_K == 0 && node->ne[0] <= 16384 &&
-                        ((uintptr_t) node->data % 16) == 0 && ggml_cuda_is_aligned(node->src[0], 16)) {
-                    const ggml_cuda_q8_1_targets q8_1_targets = ggml_cuda_q8_1_try_acquire_producer_targets(
-                        cuda_ctx, cgraph, i, node, /*require_pad_multiple=*/true,
-                        GGML_CUDA_Q8_1_FEW_COLLAPSE, /*allow_few_3d=*/true);
-                    if (q8_1_targets.any()) {
-                        ggml_cuda_op_rms_norm_q8_1(*cuda_ctx, node, q8_1_targets);
-                    } else {
-                        ggml_cuda_op_rms_norm(*cuda_ctx, node, nullptr);
-                    }
-                    ok = true;
-                } else if (node->op == GGML_OP_GLU && ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU &&
-                        node->type == GGML_TYPE_F32 && node->src[0]->type == GGML_TYPE_F32 &&
-                        ggml_is_contiguous(node) && node->ne[0] % QK_K == 0 &&
-                        ((uintptr_t) node->data % 16) == 0 && ((uintptr_t) node->src[0]->data % 16) == 0 &&
-                        (node->src[0]->nb[1] % 16) == 0 &&
-                        (node->src[1] == nullptr || (node->src[1]->type == GGML_TYPE_F32 &&
-                            ((uintptr_t) node->src[1]->data % 16) == 0 && (node->src[1]->nb[1] % 16) == 0))) {
-                    const bool contig_in = node->src[1] != nullptr && ggml_is_contiguous(node->src[0]) && ggml_is_contiguous(node->src[1]);
-                    const ggml_cuda_q8_1_targets q8_1_targets = ggml_cuda_q8_1_try_acquire_producer_targets(
-                        cuda_ctx, cgraph, i, node, /*require_pad_multiple=*/true,
-                        contig_in ? GGML_CUDA_Q8_1_FEW_ANY_2D : GGML_CUDA_Q8_1_FEW_DIRECT, /*allow_few_3d=*/false);
-                    if (q8_1_targets.any()) {
-                        ggml_cuda_op_swiglu_q8_1(*cuda_ctx, node, q8_1_targets);
-                    } else {
-                        ggml_cuda_op_swiglu(*cuda_ctx, node, nullptr);
-                    }
-                    ok = true;
-                } else {
-                    ok = ggml_cuda_compute_forward(*cuda_ctx, node);
-                }
+                const bool ok = ggml_cuda_compute_q8_1_producer(cuda_ctx, cgraph, i) || ggml_cuda_compute_forward(*cuda_ctx, node);
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
-                ggml_cuda_q8_1_cache_on_node_written(cuda_ctx->q8_1_cache, node);
-                cuda_ctx->q8_1_cache.clear_just_produced();
+                cuda_ctx->q8_1_cache.on_nodes_written(&node, 1);
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
-                    if (is_concurrent_event_active) {
-                        cuda_ctx->q8_1_cache.invalidate_all();
-                    }
                }
             }
 

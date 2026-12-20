@@ -14,6 +14,9 @@ struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * shared_up = nullptr;
     const ggml_tensor * shared_gate = nullptr;
     ggml_tensor * shared_dst = nullptr;
+    // q8_1 tiles of the GLU output for the MMQ down projection: their ds layout, and that reader if the F32 output is not written
+    int q_out_ds_layout = -1;
+    const ggml_tensor * q_out_skip_for = nullptr;
 };
 
 struct ggml_cuda_mm_fusion_args_device {

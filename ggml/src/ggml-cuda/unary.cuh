@@ -29,7 +29,7 @@ void ggml_cuda_op_step(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_gelu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
-void ggml_cuda_op_silu(ggml_backend_cuda_context & ctx, ggml_tensor * dst, void * q8_1_dst = nullptr);
+void ggml_cuda_op_silu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_silu_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
@@ -79,7 +79,7 @@ void ggml_cuda_op_reglu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_geglu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
-void ggml_cuda_op_swiglu(ggml_backend_cuda_context & ctx, ggml_tensor * dst, void * q8_1_dst = nullptr);
+void ggml_cuda_op_swiglu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_swiglu_oai(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
@@ -91,15 +91,28 @@ void ggml_cuda_op_geglu_quick(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
 void ggml_cuda_op_xielu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
-void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node, void * q8_1_dst = nullptr);
+void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node);
 
 void ggml_cuda_op_unary_mul_strided_cont(
         ggml_backend_cuda_context & ctx, const ggml_tensor * cont_src,
         ggml_tensor * unary_node, ggml_tensor * mul_node, int64_t ne0_2d, int64_t nb01_2d);
 
-void ggml_cuda_op_scale_silu_fused(ggml_backend_cuda_context & ctx, ggml_tensor * scale_node, ggml_tensor * silu_node, bool write_scale_dst, void * q8_1_dst = nullptr);
+// q8_1_rows: block_q8_1 rows of the SILU output for MMVQ, or nullptr
+void ggml_cuda_op_scale_silu_fused(ggml_backend_cuda_context & ctx, ggml_tensor * scale_node, ggml_tensor * silu_node, bool write_scale_dst, void * q8_1_rows);
 
 void ggml_cuda_op_sigmoid_bcast_mul_add(ggml_backend_cuda_context & ctx, const ggml_tensor * gate_in, const ggml_tensor * shexp, const ggml_tensor * moe_out, ggml_tensor * dst);
+
+// MUL_MAT(w_gate [K, 1], x) -> SIGMOID -> MUL(shexp) -> ADD(moe_out)
+void ggml_cuda_op_dot_sigmoid_bcast_mul_add(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * w_gate, const ggml_tensor * x,
+        const ggml_tensor * shexp, const ggml_tensor * moe_out, ggml_tensor * dst);
+
+struct ggml_cuda_q8_1_targets;
+
+// also write q8_1 copies of the output for the matmuls that read it
+void ggml_cuda_op_silu_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_q8_1_targets & q8_1);
+void ggml_cuda_op_swiglu_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_q8_1_targets & q8_1);
+void ggml_cuda_op_unary_mul_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node, const ggml_cuda_q8_1_targets & q8_1);
 
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node);
 
