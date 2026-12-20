@@ -170,9 +170,9 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                                     const float   scale_out            = 1.0f,
                                     const rms_norm_convert_dst<T_convert> convert = {},
                                     block_q8_1 *  q8_1_dst             = nullptr,
-                                    int4 *        tile_d4               = nullptr,
-                                    int4 *        tile_ds4              = nullptr,
-                                    int           few_collapse         = 0) {
+                                    int4 *        tile_d4              = nullptr,
+                                    int4 *        tile_ds4             = nullptr,
+                                    int           tile_collapse        = 0) {
     constexpr bool do_convert = !std::is_void_v<T_convert>;
     static_assert(!do_convert || q8_mode == GGML_CUDA_Q8_1_NONE, "the q8_1 conversion and the q8_1 targets are exclusive");
     ggml_cuda_pdl_lc();
@@ -195,30 +195,15 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
             const int64_t row_flat = (int64_t(sample)*nchannels + channel)*nrows + row;
             const T * xc   = x   + sample*stride_sample + channel*stride_channel + row*stride_row;
             T       * dstc = dst + row_flat*ncols;
-            [[maybe_unused]] block_q8_1 * q8_1_row = (ggml_cuda_q8_1_mode_rows(q8_mode) && q8_1_dst != nullptr) ? (q8_1_dst + row_flat*(ncols/QK8_1)) : nullptr;
-            [[maybe_unused]] int few_col4_base = 0;
-            [[maybe_unused]] int few_row       = 0;
-            [[maybe_unused]] int few_ch        = 0;
-            [[maybe_unused]] int few_ne11      = 0;
-            [[maybe_unused]] int few_nunits    = 0;
-            [[maybe_unused]] int few_ncg       = 0;
+            // collapsed: the rows of a channel form one tile row
+            [[maybe_unused]] ggml_cuda_q8_1_tiles t = {};
+            [[maybe_unused]] int t_col4 = 0;
             if constexpr (ggml_cuda_q8_1_mode_tiles(q8_mode)) {
-                constexpr int q8_block_elems = ggml_cuda_q8_1_mode_mmq(q8_mode) ? 128 : QK_K;
-                if (few_collapse) {
-                    few_col4_base = row * (ncols / 4);
-                    few_row       = channel;
-                    few_ch        = sample;
-                    few_ne11      = nchannels;
-                    few_nunits    = (nrows * ncols) / q8_block_elems;
+                if (tile_collapse) {
+                    t      = ggml_cuda_q8_1_tiles_row<q8_mode>(channel, sample, nrows * ncols, nchannels);
+                    t_col4 = row * (ncols / 4);
                 } else {
-                    few_col4_base = 0;
-                    few_row       = row;
-                    few_ch        = sample * nchannels + channel;
-                    few_ne11      = nrows;
-                    few_nunits    = ncols / q8_block_elems;
-                }
-                if constexpr (!ggml_cuda_q8_1_mode_mmq(q8_mode)) {
-                    few_ncg = (few_ne11 + GGML_CUDA_Q8_1_FEW_NCOLS - 1) / GGML_CUDA_Q8_1_FEW_NCOLS;
+                    t = ggml_cuda_q8_1_tiles_row<q8_mode>(row, sample * nchannels + channel, ncols, nrows);
                 }
             }
 
@@ -291,37 +276,7 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                             r.w *= scale_out;
                         }
                         rms_norm_store4(dstc, i, r);
-                        if constexpr (q8_mode == GGML_CUDA_Q8_1_MMVQ) {
-                            ggml_cuda_store_q8_1_vec4(q8_1_row, i >> 3, tid & 7, r);
-                        } else if constexpr (q8_mode == GGML_CUDA_Q8_1_FEW_D4) {
-                            ggml_cuda_store_mmq_few_vec4_t<true, false, false>(
-                                tile_d4, nullptr, few_col4_base + i, few_row, few_ch, few_nunits, few_ncg, few_ne11, r);
-                        } else if constexpr (q8_mode == GGML_CUDA_Q8_1_FEW_DS4) {
-                            ggml_cuda_store_mmq_few_vec4_t<false, true, false>(
-                                nullptr, tile_ds4, few_col4_base + i, few_row, few_ch, few_nunits, few_ncg, few_ne11, r);
-                        } else if constexpr (q8_mode == GGML_CUDA_Q8_1_FEW_ANY) {
-                            if (q8_1_dst != nullptr) {
-                                ggml_cuda_store_q8_1_vec4(q8_1_row, i >> 3, tid & 7, r);
-                            }
-                            if (tile_d4 != nullptr || tile_ds4 != nullptr) {
-                                ggml_cuda_store_mmq_few_vec4(
-                                    tile_d4, tile_ds4, few_col4_base + i, few_row, few_ch, few_nunits, few_ncg, few_ne11, r);
-                            }
-                        } else if constexpr (q8_mode == GGML_CUDA_Q8_1_MMQ_D4) {
-                            ggml_cuda_store_mmq_vec4_t<true, false, false>(
-                                tile_d4, nullptr, few_col4_base + i, few_row, few_ch, few_nunits, few_ne11, r);
-                        } else if constexpr (q8_mode == GGML_CUDA_Q8_1_MMQ_DS4) {
-                            ggml_cuda_store_mmq_vec4_t<false, true, false>(
-                                nullptr, tile_ds4, few_col4_base + i, few_row, few_ch, few_nunits, few_ne11, r);
-                        } else if constexpr (q8_mode == GGML_CUDA_Q8_1_MMQ_ANY) {
-                            if (q8_1_dst != nullptr) {
-                                ggml_cuda_store_q8_1_vec4(q8_1_row, i >> 3, tid & 7, r);
-                            }
-                            if (tile_d4 != nullptr || tile_ds4 != nullptr) {
-                                ggml_cuda_store_mmq_vec4(
-                                    tile_d4, tile_ds4, few_col4_base + i, few_row, few_ch, few_nunits, few_ne11, r);
-                            }
-                        }
+                        ggml_cuda_store_q8_1_copies_vec4<q8_mode>(q8_1_dst, row_flat * (ncols / QK8_1) + (i >> 3), tid & 7, tile_d4, tile_ds4, t, t_col4 + i, r);
                         if constexpr (do_convert) {
                             xs[k] = r;
                         }
@@ -1315,7 +1270,7 @@ static __global__ void rms_norm_mul_gate_f32_vec4(
         block_q8_1 * __restrict__ q8_1_dst,
         int4 * __restrict__ tile_d4,
         int4 * __restrict__ tile_ds4,
-        const int few_collapse) {
+        const int tile_collapse) {
     ggml_cuda_pdl_lc();
     const int nrows  = gridDim.x;
     const int row    = blockIdx.x;
@@ -1337,31 +1292,15 @@ static __global__ void rms_norm_mul_gate_f32_vec4(
             const uint32_t ms = fastmodulo(sample, m_ns_fd);
             const float4 * mul4 = (const float4 *) (mul + ms * m_s3 + mc * m_s2 + mr * m_s1);
 
-            [[maybe_unused]] block_q8_1 * q8_1_row = (ggml_cuda_q8_1_mode_rows(q8_mode) && q8_1_dst != nullptr)
-                ? (q8_1_dst + row_flat * (ncols / QK8_1)) : nullptr;
-            [[maybe_unused]] int few_col4_base = 0;
-            [[maybe_unused]] int few_row       = 0;
-            [[maybe_unused]] int few_ch        = 0;
-            [[maybe_unused]] int few_ne11      = 0;
-            [[maybe_unused]] int few_nunits    = 0;
-            [[maybe_unused]] int few_ncg       = 0;
+            // collapsed: the rows of a channel form one tile row
+            [[maybe_unused]] ggml_cuda_q8_1_tiles t = {};
+            [[maybe_unused]] int t_col4 = 0;
             if constexpr (ggml_cuda_q8_1_mode_tiles(q8_mode)) {
-                constexpr int q8_block_elems = ggml_cuda_q8_1_mode_mmq(q8_mode) ? 128 : QK_K;
-                if (few_collapse) {
-                    few_col4_base = row * ncols4;
-                    few_row       = channel;
-                    few_ch        = sample;
-                    few_ne11      = nchannels;
-                    few_nunits    = (nrows * ncols) / q8_block_elems;
+                if (tile_collapse) {
+                    t      = ggml_cuda_q8_1_tiles_row<q8_mode>(channel, sample, nrows * ncols, nchannels);
+                    t_col4 = row * ncols4;
                 } else {
-                    few_col4_base = 0;
-                    few_row       = row;
-                    few_ch        = sample * nchannels + channel;
-                    few_ne11      = nrows;
-                    few_nunits    = ncols / q8_block_elems;
-                }
-                if constexpr (!ggml_cuda_q8_1_mode_mmq(q8_mode)) {
-                    few_ncg = (few_ne11 + GGML_CUDA_Q8_1_FEW_NCOLS - 1) / GGML_CUDA_Q8_1_FEW_NCOLS;
+                    t = ggml_cuda_q8_1_tiles_row<q8_mode>(row, sample * nchannels + channel, ncols, nrows);
                 }
             }
 
@@ -1391,37 +1330,7 @@ static __global__ void rms_norm_mul_gate_f32_vec4(
                         (scale * xs[k].z * ws[k].z) * gate_op(g4.z),
                         (scale * xs[k].w * ws[k].w) * gate_op(g4.w));
                     dc[i] = r;
-                    if constexpr (q8_mode == GGML_CUDA_Q8_1_MMVQ) {
-                        ggml_cuda_store_q8_1_vec4(q8_1_row, i >> 3, tid & 7, r);
-                    } else if constexpr (q8_mode == GGML_CUDA_Q8_1_FEW_D4) {
-                        ggml_cuda_store_mmq_few_vec4_t<true, false, false>(
-                            tile_d4, nullptr, few_col4_base + i, few_row, few_ch, few_nunits, few_ncg, few_ne11, r);
-                    } else if constexpr (q8_mode == GGML_CUDA_Q8_1_FEW_DS4) {
-                        ggml_cuda_store_mmq_few_vec4_t<false, true, false>(
-                            nullptr, tile_ds4, few_col4_base + i, few_row, few_ch, few_nunits, few_ncg, few_ne11, r);
-                    } else if constexpr (q8_mode == GGML_CUDA_Q8_1_FEW_ANY) {
-                        if (q8_1_dst != nullptr) {
-                            ggml_cuda_store_q8_1_vec4(q8_1_row, i >> 3, tid & 7, r);
-                        }
-                        if (tile_d4 != nullptr || tile_ds4 != nullptr) {
-                            ggml_cuda_store_mmq_few_vec4(
-                                tile_d4, tile_ds4, few_col4_base + i, few_row, few_ch, few_nunits, few_ncg, few_ne11, r);
-                        }
-                    } else if constexpr (q8_mode == GGML_CUDA_Q8_1_MMQ_D4) {
-                        ggml_cuda_store_mmq_vec4_t<true, false, false>(
-                            tile_d4, nullptr, few_col4_base + i, few_row, few_ch, few_nunits, few_ne11, r);
-                    } else if constexpr (q8_mode == GGML_CUDA_Q8_1_MMQ_DS4) {
-                        ggml_cuda_store_mmq_vec4_t<false, true, false>(
-                            nullptr, tile_ds4, few_col4_base + i, few_row, few_ch, few_nunits, few_ne11, r);
-                    } else if constexpr (q8_mode == GGML_CUDA_Q8_1_MMQ_ANY) {
-                        if (q8_1_dst != nullptr) {
-                            ggml_cuda_store_q8_1_vec4(q8_1_row, i >> 3, tid & 7, r);
-                        }
-                        if (tile_d4 != nullptr || tile_ds4 != nullptr) {
-                            ggml_cuda_store_mmq_vec4(
-                                tile_d4, tile_ds4, few_col4_base + i, few_row, few_ch, few_nunits, few_ne11, r);
-                        }
-                    }
+                    ggml_cuda_store_q8_1_copies_vec4<q8_mode>(q8_1_dst, row_flat * (ncols / QK8_1) + (i >> 3), tid & 7, tile_d4, tile_ds4, t, t_col4 + i, r);
                 }
             }
 

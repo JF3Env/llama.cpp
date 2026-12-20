@@ -6,6 +6,8 @@
 static constexpr int GGML_CUDA_Q8_1_FEW_NCOLS = 8;
 static constexpr int GGML_CUDA_Q8_1_FEW_INT4  = 4 * WARP_SIZE + 4 * 4;
 static constexpr int GGML_CUDA_Q8_1_MMQ_INT4  = 9; // sizeof(block_q8_1_mmq) / sizeof(int4) = 144 / 16
+static constexpr int GGML_CUDA_Q8_1_FEW_UNIT  = QK_K;      // values per unit of an MMQ_FEW tile row
+static constexpr int GGML_CUDA_Q8_1_MMQ_UNIT  = 4 * QK8_1; // values per block_q8_1_mmq
 
 // which q8_1 copies a producer writes besides its F32 output; a kernel variant per mode
 enum ggml_cuda_q8_1_mode : int {
@@ -34,6 +36,13 @@ enum ggml_cuda_q8_1_kind : int {
     GGML_CUDA_Q8_1_KIND_MMQ  = 3, // MMQ tiles and block_q8_1 rows, each when its pointer is set
     GGML_CUDA_Q8_1_N_KINDS   = 4,
 };
+
+// the mode of the stores of a kernel of q8_1 kind
+static constexpr __host__ __device__ int ggml_cuda_q8_1_kind_mode(int kind) {
+    return kind == GGML_CUDA_Q8_1_KIND_ROWS ? GGML_CUDA_Q8_1_MMVQ :
+           kind == GGML_CUDA_Q8_1_KIND_FEW  ? GGML_CUDA_Q8_1_FEW_ANY :
+           kind == GGML_CUDA_Q8_1_KIND_MMQ  ? GGML_CUDA_Q8_1_MMQ_ANY : GGML_CUDA_Q8_1_NONE;
+}
 
 // how a producer output may map onto the src1 of the matmul that reads it
 enum ggml_cuda_q8_1_shape : int {

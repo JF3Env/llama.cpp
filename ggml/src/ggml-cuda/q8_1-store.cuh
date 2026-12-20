@@ -31,7 +31,7 @@ static __device__ __forceinline__ void ggml_cuda_zero_mmq_few_pad(
 // Inline bit-exact MMQ_FEW Q8_1 emitter matching quantize_mmq_few_store (8 lanes x float4 = 32 floats).
 // Precondition: full 32-lane uniform warps with (col4 & 31) == (threadIdx.x & 31).
 template <bool write_d4, bool write_ds4, bool check_ptrs = false>
-static __device__ __forceinline__ void ggml_cuda_store_mmq_few_vec4_t(
+static __device__ __forceinline__ void ggml_cuda_store_mmq_few_vec4(
         int4 * __restrict__ tile_d4,
         int4 * __restrict__ tile_ds4,
         const int    col4,
@@ -112,19 +112,6 @@ static __device__ __forceinline__ void ggml_cuda_store_mmq_few_vec4_t(
             }
         }
     }
-}
-
-static __device__ __forceinline__ void ggml_cuda_store_mmq_few_vec4(
-        int4 * __restrict__ tile_d4,
-        int4 * __restrict__ tile_ds4,
-        const int    col4,
-        const int    row,
-        const int    ch,
-        const int    nunits,
-        const int    ncg,
-        const int    ne11,
-        const float4 xi) {
-    ggml_cuda_store_mmq_few_vec4_t<true, true, true>(tile_d4, tile_ds4, col4, row, ch, nunits, ncg, ne11, xi);
 }
 
 // Inline bit-exact MMQ_FEW Q8_1 emitter for 1-float-per-thread warps (32 lanes = 32 floats).
@@ -209,7 +196,7 @@ static __device__ __forceinline__ void ggml_cuda_store_mmq_few_warp32(
 // Inline bit-exact block_q8_1_mmq emitter matching quantize_mmq_q8_1 (32 lanes x float4 = 128 floats = 1 block_q8_1_mmq).
 // Precondition: full 32-lane uniform warps with (col4 & 31) == (threadIdx.x & 31).
 template <bool write_d4, bool write_ds4, bool check_ptrs = false>
-static __device__ __forceinline__ void ggml_cuda_store_mmq_vec4_t(
+static __device__ __forceinline__ void ggml_cuda_store_mmq_vec4(
         int4 * __restrict__ mmq_d4,
         int4 * __restrict__ mmq_ds4,
         const int    col4,
@@ -275,18 +262,6 @@ static __device__ __forceinline__ void ggml_cuda_store_mmq_vec4_t(
     }
 }
 
-static __device__ __forceinline__ void ggml_cuda_store_mmq_vec4(
-        int4 * __restrict__ mmq_d4,
-        int4 * __restrict__ mmq_ds4,
-        const int    col4,
-        const int    row,
-        const int    ch,
-        const int    n_kblocks,
-        const int    ne11,
-        const float4 xi) {
-    ggml_cuda_store_mmq_vec4_t<true, true, true>(mmq_d4, mmq_ds4, col4, row, ch, n_kblocks, ne11, xi);
-}
-
 // Inline bit-exact block_q8_1_mmq emitter for 1-float-per-thread warps (32 lanes = 32 floats).
 static __device__ __forceinline__ void ggml_cuda_store_mmq_warp32(
         int4 * __restrict__ mmq_d4,
@@ -339,6 +314,73 @@ static __device__ __forceinline__ void ggml_cuda_store_mmq_warp32(
         ((int32_t *) (blk + 1))[iqs4] = q4;
         if (lane32 == 0) {
             ((half2 *) blk)[ds_idx] = ds_h2;
+        }
+    }
+}
+
+// row `row` of channel ch of the tiles of mode; a tile row has n values, a channel ne11 rows
+struct ggml_cuda_q8_1_tiles {
+    int    row;
+    int    ch;
+    int    nunits; // MMQ_FEW units or block_q8_1_mmq per tile row
+    int    ncg;    // MMQ_FEW column groups
+    int    ne11;
+};
+
+template <int mode>
+static __device__ __forceinline__ ggml_cuda_q8_1_tiles ggml_cuda_q8_1_tiles_row(const int row, const int ch, const int n, const int ne11) {
+    constexpr int unit = ggml_cuda_q8_1_mode_mmq(mode) ? GGML_CUDA_Q8_1_MMQ_UNIT : GGML_CUDA_Q8_1_FEW_UNIT;
+    return { row, ch, n / unit, (ne11 + GGML_CUDA_Q8_1_FEW_NCOLS - 1) / GGML_CUDA_Q8_1_FEW_NCOLS, ne11 };
+}
+
+// The q8_1 copies of mode for one float4 per thread, see ggml_cuda_q8_1_mode:
+// block ib of the block_q8_1 rows at lane, and float4 column i4 of the tile row t.
+template <int mode>
+static __device__ __forceinline__ void ggml_cuda_store_q8_1_copies_vec4(
+        block_q8_1 * __restrict__ rows, const int64_t ib, const int lane,
+        int4 * __restrict__ tile_d4, int4 * __restrict__ tile_ds4, const ggml_cuda_q8_1_tiles & t, const int i4, const float4 v) {
+    constexpr bool any = mode == GGML_CUDA_Q8_1_FEW_ANY || mode == GGML_CUDA_Q8_1_MMQ_ANY;
+    if constexpr (mode == GGML_CUDA_Q8_1_MMVQ) {
+        ggml_cuda_store_q8_1_vec4(rows, ib, lane, v);
+    } else if constexpr (any) {
+        if (rows != nullptr) {
+            ggml_cuda_store_q8_1_vec4(rows, ib, lane, v);
+        }
+    }
+    if constexpr (ggml_cuda_q8_1_mode_tiles(mode)) {
+        constexpr bool d4  = any || mode == GGML_CUDA_Q8_1_FEW_D4  || mode == GGML_CUDA_Q8_1_MMQ_D4;
+        constexpr bool ds4 = any || mode == GGML_CUDA_Q8_1_FEW_DS4 || mode == GGML_CUDA_Q8_1_MMQ_DS4;
+        if (any && tile_d4 == nullptr && tile_ds4 == nullptr) {
+            return;
+        }
+        if constexpr (ggml_cuda_q8_1_mode_mmq(mode)) {
+            ggml_cuda_store_mmq_vec4<d4, ds4, any>(tile_d4, tile_ds4, i4, t.row, t.ch, t.nunits, t.ne11, v);
+        } else {
+            ggml_cuda_store_mmq_few_vec4<d4, ds4, any>(tile_d4, tile_ds4, i4, t.row, t.ch, t.nunits, t.ncg, t.ne11, v);
+        }
+    }
+}
+
+// as ggml_cuda_store_q8_1_copies_vec4 for one float per thread, column i of the tile row
+template <int mode>
+static __device__ __forceinline__ void ggml_cuda_store_q8_1_copies_warp32(
+        block_q8_1 * __restrict__ rows, const int64_t ib, const int lane,
+        int4 * __restrict__ tile_d4, int4 * __restrict__ tile_ds4, const ggml_cuda_q8_1_tiles & t, const int i, const float v) {
+    static_assert(mode == GGML_CUDA_Q8_1_NONE || mode == GGML_CUDA_Q8_1_MMVQ || mode == GGML_CUDA_Q8_1_FEW_ANY || mode == GGML_CUDA_Q8_1_MMQ_ANY,
+        "the warp32 stores check the pointers at run time");
+    if constexpr (mode == GGML_CUDA_Q8_1_MMVQ) {
+        ggml_cuda_store_q8_1_warp32(rows, ib, lane, v);
+    } else if constexpr (mode != GGML_CUDA_Q8_1_NONE) {
+        if (rows != nullptr) {
+            ggml_cuda_store_q8_1_warp32(rows, ib, lane, v);
+        }
+        if (tile_d4 == nullptr && tile_ds4 == nullptr) {
+            return;
+        }
+        if constexpr (mode == GGML_CUDA_Q8_1_MMQ_ANY) {
+            ggml_cuda_store_mmq_warp32(tile_d4, tile_ds4, i, t.row, t.ch, t.nunits, t.ne11, v);
+        } else {
+            ggml_cuda_store_mmq_few_warp32(tile_d4, tile_ds4, i, t.row, t.ch, t.nunits, t.ncg, t.ne11, v);
         }
     }
 }

@@ -404,25 +404,9 @@ static __global__ void unary_gated_op_f32_vec4(
         const float4 gv = g4[row * o1_4 + col4];
         const float4 r  = make_float4(op(xv.x) * gv.x, op(xv.y) * gv.y, op(xv.z) * gv.z, op(xv.w) * gv.w);
         dst4[row * n4 + col4] = r;
-        if constexpr (q8_kind == GGML_CUDA_Q8_1_KIND_ROWS) {
-            ggml_cuda_store_q8_1_vec4(q8_1_dst, row * (n4 >> 3) + (col4 >> 3), threadIdx.x & 7, r);
-        } else if constexpr (q8_kind == GGML_CUDA_Q8_1_KIND_FEW) {
-            if (q8_1_dst != nullptr) {
-                ggml_cuda_store_q8_1_vec4(q8_1_dst, row * (n4 >> 3) + (col4 >> 3), threadIdx.x & 7, r);
-            }
-            if (tile_d4 != nullptr || tile_ds4 != nullptr) {
-                ggml_cuda_store_mmq_few_vec4(
-                    tile_d4, tile_ds4, (int) col4, (int) row, 0, (int) (n4 >> 6), (int) ((nrows + GGML_CUDA_Q8_1_FEW_NCOLS - 1) >> 3), (int) nrows, r);
-            }
-        } else if constexpr (q8_kind == GGML_CUDA_Q8_1_KIND_MMQ) {
-            if (q8_1_dst != nullptr) {
-                ggml_cuda_store_q8_1_vec4(q8_1_dst, row * (n4 >> 3) + (col4 >> 3), threadIdx.x & 7, r);
-            }
-            if (tile_d4 != nullptr || tile_ds4 != nullptr) {
-                ggml_cuda_store_mmq_vec4(
-                    tile_d4, tile_ds4, (int) col4, (int) row, 0, (int) (n4 >> 5), (int) nrows, r);
-            }
-        }
+        constexpr int q8_mode = ggml_cuda_q8_1_kind_mode(q8_kind);
+        const ggml_cuda_q8_1_tiles t = ggml_cuda_q8_1_tiles_row<q8_mode>((int) row, 0, (int) (4 * n4), (int) nrows);
+        ggml_cuda_store_q8_1_copies_vec4<q8_mode>(q8_1_dst, row * (n4 >> 3) + (col4 >> 3), threadIdx.x & 7, tile_d4, tile_ds4, t, (int) col4, r);
     }
 }
 
