@@ -6594,7 +6594,7 @@ static struct ggml_tensor * ggml_gated_delta_net_impl(
     GGML_ASSERT(v->type == q->type);
     GGML_ASSERT(g->type == GGML_TYPE_F32);
     GGML_ASSERT(beta->type == GGML_TYPE_F32);
-    GGML_ASSERT(state->type == GGML_TYPE_F32 || state->type == GGML_TYPE_F16 || state->type == GGML_TYPE_BF16);
+    GGML_ASSERT(state->type == GGML_TYPE_F32 || state->type == GGML_TYPE_F16);
 
     const int64_t S_v      = v->ne[0];
     const int64_t H        = v->ne[1];

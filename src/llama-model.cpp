@@ -3113,25 +3113,14 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
         return create_memory_attn(params, cparams, layers);
     }
 
-    // For Gated DeltaNet hybrid architectures (Qwen 3.5/3.8/4), FP16 recurrent state provides
-    // 10-bit mantissa precision (8x lower rounding error than BF16, preserving WikiText-2 PPL
-    // and MTP/DFlash speculative acceptance rates) while halving state DRAM traffic and fitting
-    // all 30 Qwen 4 GDN states (30 MiB) inside AD104's 36 MiB L2 cache.
-    // Override via LLAMA_GDN_STATE_TYPE=f32|f16|bf16.
+    // Gated DeltaNet keeps its offloaded recurrent state in F16: half the traffic of F32, the sums stay F32
+    // LLAMA_GDN_STATE_TYPE=f32 keeps the state in F32
     ggml_type gdn_state_type = GGML_TYPE_F32;
     if (cparams.offload_kqv &&
         (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 ||
          arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP)) {
-        gdn_state_type = GGML_TYPE_F16;
-        if (const char * env_st = std::getenv("LLAMA_GDN_STATE_TYPE")) {
-            if (std::strcmp(env_st, "f32") == 0) {
-                gdn_state_type = GGML_TYPE_F32;
-            } else if (std::strcmp(env_st, "f16") == 0) {
-                gdn_state_type = GGML_TYPE_F16;
-            } else if (std::strcmp(env_st, "bf16") == 0) {
-                gdn_state_type = GGML_TYPE_BF16;
-            }
-        }
+        const char * env_st = std::getenv("LLAMA_GDN_STATE_TYPE");
+        gdn_state_type = env_st && std::strcmp(env_st, "f32") == 0 ? GGML_TYPE_F32 : GGML_TYPE_F16;
     }
 
     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {

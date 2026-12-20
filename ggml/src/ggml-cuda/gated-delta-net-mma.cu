@@ -13,75 +13,40 @@ namespace ggml_cuda_gated_delta_net_mma {
 constexpr int D = 128;
 using bf16      = nv_bfloat16;
 
+// calls f(j, i, offset) for element i of the state tile j of this warp; the state is F32 or F16
+template <int PER_WARP, int V, int N, int warps, typename Acc, typename F>
+static __device__ __forceinline__ void gdn_mma_for_each_state(int v0, int warp, F && f) {
+#pragma unroll
+    for (int j = 0; j < PER_WARP; ++j) {
+        const int ti = warp + j * warps, r = (ti / (V / N)) * 16, c = (ti % (V / N)) * N;
+#pragma unroll
+        for (int i = 0; i < Acc::ne; ++i) {
+            f(j, i, (v0 + c + Acc::get_j(i)) * D + r + Acc::get_i(i));
+        }
+    }
+}
+
 template <int PER_WARP, int V, int N, int warps, typename Acc>
 static __device__ __forceinline__ void gdn_mma_load_state_tiles(
         Acc (&state)[PER_WARP], const void * ptr, ggml_type t, int64_t soff, int v0, int warp) {
-    if (t == GGML_TYPE_BF16) {
-        const nv_bfloat16 * p = reinterpret_cast<const nv_bfloat16 *>(ptr) + soff;
-#pragma unroll
-        for (int j = 0; j < PER_WARP; ++j) {
-            const int ti = warp + j * warps, r = (ti / (V / N)) * 16, c = (ti % (V / N)) * N;
-#pragma unroll
-            for (int i = 0; i < Acc::ne; ++i) {
-                state[j].x[i] = ggml_cuda_cast<float>(p[(v0 + c + Acc::get_j(i)) * D + r + Acc::get_i(i)]);
-            }
-        }
-    } else if (t == GGML_TYPE_F16) {
+    if (t == GGML_TYPE_F16) {
         const half * p = reinterpret_cast<const half *>(ptr) + soff;
-#pragma unroll
-        for (int j = 0; j < PER_WARP; ++j) {
-            const int ti = warp + j * warps, r = (ti / (V / N)) * 16, c = (ti % (V / N)) * N;
-#pragma unroll
-            for (int i = 0; i < Acc::ne; ++i) {
-                state[j].x[i] = __half2float(p[(v0 + c + Acc::get_j(i)) * D + r + Acc::get_i(i)]);
-            }
-        }
+        gdn_mma_for_each_state<PER_WARP, V, N, warps, Acc>(v0, warp, [&](int j, int i, int k) { state[j].x[i] = __half2float(p[k]); });
     } else {
         const float * p = reinterpret_cast<const float *>(ptr) + soff;
-#pragma unroll
-        for (int j = 0; j < PER_WARP; ++j) {
-            const int ti = warp + j * warps, r = (ti / (V / N)) * 16, c = (ti % (V / N)) * N;
-#pragma unroll
-            for (int i = 0; i < Acc::ne; ++i) {
-                state[j].x[i] = p[(v0 + c + Acc::get_j(i)) * D + r + Acc::get_i(i)];
-            }
-        }
+        gdn_mma_for_each_state<PER_WARP, V, N, warps, Acc>(v0, warp, [&](int j, int i, int k) { state[j].x[i] = p[k]; });
     }
 }
 
 template <int PER_WARP, int V, int N, int warps, typename Acc>
 static __device__ __forceinline__ void gdn_mma_store_state_tiles(
         const Acc (&state)[PER_WARP], void * ptr, ggml_type t, int64_t soff, int v0, int warp) {
-    if (t == GGML_TYPE_BF16) {
-        nv_bfloat16 * p = reinterpret_cast<nv_bfloat16 *>(ptr) + soff;
-#pragma unroll
-        for (int j = 0; j < PER_WARP; ++j) {
-            const int ti = warp + j * warps, r = (ti / (V / N)) * 16, c = (ti % (V / N)) * N;
-#pragma unroll
-            for (int i = 0; i < Acc::ne; ++i) {
-                p[(v0 + c + Acc::get_j(i)) * D + r + Acc::get_i(i)] = ggml_cuda_cast<nv_bfloat16>(state[j].x[i]);
-            }
-        }
-    } else if (t == GGML_TYPE_F16) {
+    if (t == GGML_TYPE_F16) {
         half * p = reinterpret_cast<half *>(ptr) + soff;
-#pragma unroll
-        for (int j = 0; j < PER_WARP; ++j) {
-            const int ti = warp + j * warps, r = (ti / (V / N)) * 16, c = (ti % (V / N)) * N;
-#pragma unroll
-            for (int i = 0; i < Acc::ne; ++i) {
-                p[(v0 + c + Acc::get_j(i)) * D + r + Acc::get_i(i)] = __float2half_rn(state[j].x[i]);
-            }
-        }
+        gdn_mma_for_each_state<PER_WARP, V, N, warps, Acc>(v0, warp, [&](int j, int i, int k) { p[k] = __float2half_rn(state[j].x[i]); });
     } else {
         float * p = reinterpret_cast<float *>(ptr) + soff;
-#pragma unroll
-        for (int j = 0; j < PER_WARP; ++j) {
-            const int ti = warp + j * warps, r = (ti / (V / N)) * 16, c = (ti % (V / N)) * N;
-#pragma unroll
-            for (int i = 0; i < Acc::ne; ++i) {
-                p[(v0 + c + Acc::get_j(i)) * D + r + Acc::get_i(i)] = state[j].x[i];
-            }
-        }
+        gdn_mma_for_each_state<PER_WARP, V, N, warps, Acc>(v0, warp, [&](int j, int i, int k) { p[k] = state[j].x[i]; });
     }
 }
 

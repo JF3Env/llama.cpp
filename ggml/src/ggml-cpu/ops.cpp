@@ -11408,11 +11408,6 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
             for (int64_t i = 0; i < S_v * S_v; ++i) {
                 s_out[i] = GGML_FP16_TO_FP32(s_in[i]);
             }
-        } else if (src_state->type == GGML_TYPE_BF16) {
-            const ggml_bf16_t * s_in = (const ggml_bf16_t *) state_in_base + s_in_elem;
-            for (int64_t i = 0; i < S_v * S_v; ++i) {
-                s_out[i] = GGML_BF16_TO_FP32(s_in[i]);
-            }
         } else {
             GGML_ABORT("unsupported gated_delta_net state type");
         }

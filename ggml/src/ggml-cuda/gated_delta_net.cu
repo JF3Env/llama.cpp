@@ -37,23 +37,19 @@ struct gdn_replay_args {
     ggml_type       state_out_type;
 };
 
+// the state is F32 or F16
 static __device__ __forceinline__ float gdn_load_state_scalar(const void * ptr, int64_t idx, ggml_type t) {
-    if (t == GGML_TYPE_BF16) {
-        return ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(ptr)[idx]);
+    if (t == GGML_TYPE_F32) {
+        return reinterpret_cast<const float *>(ptr)[idx];
     }
-    if (t == GGML_TYPE_F16) {
-        return __half2float(reinterpret_cast<const half *>(ptr)[idx]);
-    }
-    return reinterpret_cast<const float *>(ptr)[idx];
+    return __half2float(reinterpret_cast<const half *>(ptr)[idx]);
 }
 
 static __device__ __forceinline__ void gdn_store_state_scalar(void * ptr, int64_t idx, float val, ggml_type t) {
-    if (t == GGML_TYPE_BF16) {
-        reinterpret_cast<nv_bfloat16 *>(ptr)[idx] = ggml_cuda_cast<nv_bfloat16>(val);
-    } else if (t == GGML_TYPE_F16) {
-        reinterpret_cast<half *>(ptr)[idx] = __float2half_rn(val);
-    } else {
+    if (t == GGML_TYPE_F32) {
         reinterpret_cast<float *>(ptr)[idx] = val;
+    } else {
+        reinterpret_cast<half *>(ptr)[idx] = __float2half_rn(val);
     }
 }
 
@@ -76,24 +72,6 @@ __device__ __forceinline__ float4 gdn_load_state4<half>(const half * ptr, int id
     return make_float4(f0.x, f0.y, f1.x, f1.y);
 }
 
-template <>
-__device__ __forceinline__ float4 gdn_load_state4<nv_bfloat16>(const nv_bfloat16 * ptr, int idx4) {
-    const uint2 u = reinterpret_cast<const uint2 *>(ptr)[idx4];
-#if defined(GGML_USE_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    nv_bfloat162 b0, b1;
-    memcpy(&b0, &u.x, sizeof(b0));
-    memcpy(&b1, &u.y, sizeof(b1));
-    const float2 f0 = __bfloat1622float2(b0);
-    const float2 f1 = __bfloat1622float2(b1);
-    return make_float4(f0.x, f0.y, f1.x, f1.y);
-#else
-    nv_bfloat16 b[4];
-    memcpy(b, &u, sizeof(b));
-    return make_float4(ggml_cuda_cast<float>(b[0]), ggml_cuda_cast<float>(b[1]),
-                       ggml_cuda_cast<float>(b[2]), ggml_cuda_cast<float>(b[3]));
-#endif
-}
-
 template <typename state_t>
 static __device__ __forceinline__ void gdn_store_state4(state_t * ptr, int idx4, float4 v);
 
@@ -110,26 +88,6 @@ __device__ __forceinline__ void gdn_store_state4<half>(half * ptr, int idx4, flo
     memcpy(&u.x, &h0, sizeof(h0));
     memcpy(&u.y, &h1, sizeof(h1));
     reinterpret_cast<uint2 *>(ptr)[idx4] = u;
-}
-
-template <>
-__device__ __forceinline__ void gdn_store_state4<nv_bfloat16>(nv_bfloat16 * ptr, int idx4, float4 v) {
-#if defined(GGML_USE_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    const nv_bfloat162 b0 = __float22bfloat162_rn(make_float2(v.x, v.y));
-    const nv_bfloat162 b1 = __float22bfloat162_rn(make_float2(v.z, v.w));
-    uint2 u;
-    memcpy(&u.x, &b0, sizeof(b0));
-    memcpy(&u.y, &b1, sizeof(b1));
-    reinterpret_cast<uint2 *>(ptr)[idx4] = u;
-#else
-    nv_bfloat16 b[4] = {
-        ggml_cuda_cast<nv_bfloat16>(v.x), ggml_cuda_cast<nv_bfloat16>(v.y),
-        ggml_cuda_cast<nv_bfloat16>(v.z), ggml_cuda_cast<nv_bfloat16>(v.w)
-    };
-    uint2 u;
-    memcpy(&u, b, sizeof(u));
-    reinterpret_cast<uint2 *>(ptr)[idx4] = u;
-#endif
 }
 
 // the scale of rms_norm_f32<float, 32, 1, true> for a row of 128 values, with the same order of the sums
@@ -904,50 +862,30 @@ static bool try_launch_gated_delta_net_vec4(
     if (!vec4_ok) {
         return false;
     }
+    // a CTA covers cols_per_warp * num_warps columns, fewer warps when the grid would not fill the SMs
+    auto launch = [&](auto kernel, const int cols_per_warp, int num_warps) {
+        while (num_warps > 1 && H * n_seqs * (S_v / (cols_per_warp * num_warps)) < nsm) {
+            num_warps /= 2;
+        }
+        const ggml_cuda_kernel_launch_params lp(dim3(H, n_seqs, S_v / (cols_per_warp * num_warps)), dim3(32, num_warps, 1), 0, stream);
+        ggml_cuda_kernel_launch(kernel, lp,
+            q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs,
+            sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+        return true;
+    };
     if constexpr (!replay && !keep_rs_t) {
         if (n_tokens == 1) {
-            constexpr int cpw = 2;
-            int num_warps = 4;
-            while (num_warps > 1 && H * n_seqs * (S_v / (cpw * num_warps)) < nsm) { num_warps /= 2; }
-            const dim3 grid_dims(H, n_seqs, S_v / (cpw * num_warps));
-            const dim3 block_dims(32, num_warps, 1);
-            const ggml_cuda_kernel_launch_params lp(grid_dims, block_dims, 0, stream);
-            if (prologue) {
-                ggml_cuda_kernel_launch(gated_delta_net_cuda_vec4<state_t, false, false, 2, true, true>, lp,
-                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs,
-                    sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
-            } else {
-                ggml_cuda_kernel_launch(gated_delta_net_cuda_vec4<state_t, false, false, 2, false, true>, lp,
-                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs,
-                    sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
-            }
-            return true;
+            return prologue ? launch(gated_delta_net_cuda_vec4<state_t, false, false, 2, true,  true>, 2, 4)
+                            : launch(gated_delta_net_cuda_vec4<state_t, false, false, 2, false, true>, 2, 4);
         }
     }
-    constexpr int cpw = 4;
     if constexpr (!keep_rs_t) {
         if (prologue) {
-            int num_warps = 8;
-            while (num_warps > 1 && H * n_seqs * (S_v / (cpw * num_warps)) < nsm) { num_warps /= 2; }
-            const dim3 grid_dims(H, n_seqs, S_v / (cpw * num_warps));
-            const dim3 block_dims(32, num_warps, 1);
-            const ggml_cuda_kernel_launch_params lp(grid_dims, block_dims, 0, stream);
-            ggml_cuda_kernel_launch(gated_delta_net_cuda_vec4<state_t, false, replay, 4, true, false, 8>, lp,
-                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs,
-                sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
-            return true;
+            return launch(gated_delta_net_cuda_vec4<state_t, false, replay, 4, true, false, 8>, 4, 8);
         }
     }
-    int num_warps = 4;
-    while (num_warps > 1 && H * n_seqs * (S_v / (cpw * num_warps)) < nsm) { num_warps /= 2; }
-    const dim3 grid_dims(H, n_seqs, S_v / (cpw * num_warps));
-    const dim3 block_dims(32, num_warps, 1);
-    const ggml_cuda_kernel_launch_params lp(grid_dims, block_dims, 0, stream);
     GGML_ASSERT(!prologue);
-    ggml_cuda_kernel_launch(gated_delta_net_cuda_vec4<state_t, keep_rs_t, replay, 4, false, false, 4>, lp,
-        q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs,
-        sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
-    return true;
+    return launch(gated_delta_net_cuda_vec4<state_t, keep_rs_t, replay, 4, false, false, 4>, 4, 4);
 }
 
 template <typename T, bool KDA, bool keep_rs_t, bool replay = false>
@@ -980,13 +918,6 @@ static void launch_gated_delta_net(
                 return;
             }
             if constexpr (!keep_rs_t) {
-                if (rep.state_in_type == GGML_TYPE_BF16 &&
-                    try_launch_gated_delta_net_vec4<nv_bfloat16, false, replay>(
-                        q_d, k_d, v_d, g_d, b_d, (const nv_bfloat16 *) s_d, dst_d, (nv_bfloat16 *) state_d,
-                        S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
-                        neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, warp_size, nsm, stream, prologue)) {
-                    return;
-                }
                 if (rep.state_in_type == GGML_TYPE_F16 &&
                     try_launch_gated_delta_net_vec4<half, false, replay>(
                         q_d, k_d, v_d, g_d, b_d, (const half *) s_d, dst_d, (half *) state_d,

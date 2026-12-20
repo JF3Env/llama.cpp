@@ -602,12 +602,11 @@ static void mul_mat_vec_f_switch_fusion(
 
 }
 
-// 128-bit vectorized full-occupancy CTA-per-row MMVF kernel for aligned F32 and BF16 weights on Ada (sm_89).
-// Uses LDG.E.128 (float4 for F32, uint4=8xBF16 for BF16) and a single-barrier parallel multi-column warp reduction.
-template <typename T, int ncols_dst, int block_size, typename T_y = float>
+// one block per row, 16 byte loads of aligned F32 or BF16 weights and F32 y, one barrier for the reduction of all columns
+template <typename T, int ncols_dst, int block_size>
 static __global__ __launch_bounds__(block_size, ncols_dst <= 2 ? (1536 / block_size) : (ncols_dst <= 6 ? (1024 / block_size) : (768 / block_size)))
 void mul_mat_vec_f_vec4(
-        const T * __restrict__ x, const T_y * __restrict__ y, float * __restrict__ dst,
+        const T * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst,
         const int ncols, const int stride_row, const int stride_col_y, const int stride_col_dst,
         const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst) {
@@ -633,45 +632,27 @@ void mul_mat_vec_f_vec4(
 
     float sumf[ncols_dst] = { 0.0f };
 
-    if constexpr (std::is_same_v<T, float> && std::is_same_v<T_y, float>) {
+    const float4 * y4            = (const float4 *) y;
+    const int      stride_col_y4 = stride_col_y / 4;
+    if constexpr (std::is_same_v<T, float>) {
         const float4 * x4 = (const float4 *) x;
-        const float4 * y4 = (const float4 *) y;
-        const int ncols4        = ncols >> 2;
-        const int stride_col_y4 = stride_col_y >> 2;
-        if constexpr (ncols_dst > 2) {
-#pragma unroll 1
-            for (int col4 = tid; col4 < ncols4; col4 += block_size) {
-                const float4 tx = x4[col4];
+#pragma unroll (ncols_dst > 2 ? 1 : 2)
+        for (int col4 = tid; col4 < ncols / 4; col4 += block_size) {
+            const float4 tx = x4[col4];
 #pragma unroll
-                for (int j = 0; j < ncols_dst; ++j) {
-                    const float4 ty = y4[j * stride_col_y4 + col4];
-                    sumf[j] = fmaf(tx.x, ty.x, sumf[j]);
-                    sumf[j] = fmaf(tx.y, ty.y, sumf[j]);
-                    sumf[j] = fmaf(tx.z, ty.z, sumf[j]);
-                    sumf[j] = fmaf(tx.w, ty.w, sumf[j]);
-                }
-            }
-        } else {
-#pragma unroll 2
-            for (int col4 = tid; col4 < ncols4; col4 += block_size) {
-                const float4 tx = x4[col4];
-#pragma unroll
-                for (int j = 0; j < ncols_dst; ++j) {
-                    const float4 ty = y4[j * stride_col_y4 + col4];
-                    sumf[j] = fmaf(tx.x, ty.x, sumf[j]);
-                    sumf[j] = fmaf(tx.y, ty.y, sumf[j]);
-                    sumf[j] = fmaf(tx.z, ty.z, sumf[j]);
-                    sumf[j] = fmaf(tx.w, ty.w, sumf[j]);
-                }
+            for (int j = 0; j < ncols_dst; ++j) {
+                const float4 ty = y4[j * stride_col_y4 + col4];
+                sumf[j] = fmaf(tx.x, ty.x, sumf[j]);
+                sumf[j] = fmaf(tx.y, ty.y, sumf[j]);
+                sumf[j] = fmaf(tx.z, ty.z, sumf[j]);
+                sumf[j] = fmaf(tx.w, ty.w, sumf[j]);
             }
         }
-    } else if constexpr (std::is_same_v<T, nv_bfloat16> && std::is_same_v<T_y, float>) {
-        const uint4  * x8 = (const uint4 *) x;
-        const float4 * y4 = (const float4 *) y;
-        const int ncols8        = ncols >> 3;
-        const int stride_col_y4 = stride_col_y >> 2;
+    } else {
+        static_assert(std::is_same_v<T, nv_bfloat16>, "F32 or BF16 weights");
+        const uint4 * x8 = (const uint4 *) x;
 #pragma unroll 1
-        for (int col8 = tid; col8 < ncols8; col8 += block_size) {
+        for (int col8 = tid; col8 < ncols / 8; col8 += block_size) {
             const uint4 bx = x8[col8];
             const nv_bfloat162 * x2 = (const nv_bfloat162 *) &bx;
             const float2 fx0 = __bfloat1622float2(x2[0]);
@@ -690,37 +671,6 @@ void mul_mat_vec_f_vec4(
                 sumf[j] = fmaf(fx2.y, ty1.y, sumf[j]);
                 sumf[j] = fmaf(fx3.x, ty1.z, sumf[j]);
                 sumf[j] = fmaf(fx3.y, ty1.w, sumf[j]);
-            }
-        }
-    } else if constexpr (std::is_same_v<T, nv_bfloat16> && std::is_same_v<T_y, nv_bfloat16>) {
-        const uint4 * x8 = (const uint4 *) x;
-        const uint4 * y8 = (const uint4 *) y;
-        const int ncols8        = ncols >> 3;
-        const int stride_col_y8 = stride_col_y >> 3;
-#pragma unroll 1
-        for (int col8 = tid; col8 < ncols8; col8 += block_size) {
-            const uint4 bx = x8[col8];
-            const nv_bfloat162 * x2 = (const nv_bfloat162 *) &bx;
-            const float2 fx0 = __bfloat1622float2(x2[0]);
-            const float2 fx1 = __bfloat1622float2(x2[1]);
-            const float2 fx2 = __bfloat1622float2(x2[2]);
-            const float2 fx3 = __bfloat1622float2(x2[3]);
-#pragma unroll
-            for (int j = 0; j < ncols_dst; ++j) {
-                const uint4 by = y8[j * stride_col_y8 + col8];
-                const nv_bfloat162 * y2 = (const nv_bfloat162 *) &by;
-                const float2 fy0 = __bfloat1622float2(y2[0]);
-                const float2 fy1 = __bfloat1622float2(y2[1]);
-                const float2 fy2 = __bfloat1622float2(y2[2]);
-                const float2 fy3 = __bfloat1622float2(y2[3]);
-                sumf[j] = fmaf(fx0.x, fy0.x, sumf[j]);
-                sumf[j] = fmaf(fx0.y, fy0.y, sumf[j]);
-                sumf[j] = fmaf(fx1.x, fy1.x, sumf[j]);
-                sumf[j] = fmaf(fx1.y, fy1.y, sumf[j]);
-                sumf[j] = fmaf(fx2.x, fy2.x, sumf[j]);
-                sumf[j] = fmaf(fx2.y, fy2.y, sumf[j]);
-                sumf[j] = fmaf(fx3.x, fy3.x, sumf[j]);
-                sumf[j] = fmaf(fx3.y, fy3.y, sumf[j]);
             }
         }
     }
@@ -821,31 +771,27 @@ void launch_mul_mat_vec_f_cuda(
     }
 #endif // !defined(GGML_USE_HIP)
 
-    if constexpr (!is_multi_token_id && std::is_same_v<T_dst, float> && (std::is_same_v<T, float> || std::is_same_v<T, nv_bfloat16>)) {
+    if constexpr (!is_multi_token_id && std::is_same_v<T_y, float> && std::is_same_v<T_dst, float> && (std::is_same_v<T, float> || std::is_same_v<T, nv_bfloat16>)) {
         const int cc = ggml_cuda_info().devices[device].cc;
-        constexpr int align_elems = std::is_same_v<T, float> ? 4 : 8;
-        constexpr int align_y     = std::is_same_v<T_y, float> ? 4 : 8;
+        constexpr int align = 16 / sizeof(T);
         if (cc == GGML_CUDA_CC_ADA_LOVELACE && warp_size == 32 && !ids && !has_fusion &&
-            ncols >= 128 * align_elems &&
-            (ncols % align_elems == 0) && (stride_row % align_elems == 0) &&
-            (stride_col_y % align_y == 0) &&
-            (stride_channel_x % align_elems == 0) && (stride_channel_y % align_y == 0) &&
-            (stride_sample_x  % align_elems == 0) && (stride_sample_y  % align_y == 0) &&
+            ncols >= 128 * align &&
+            (ncols % align == 0) && (stride_row % align == 0) && (stride_col_y % 4 == 0) &&
+            (stride_channel_x % align == 0) && (stride_channel_y % 4 == 0) &&
+            (stride_sample_x  % align == 0) && (stride_sample_y  % 4 == 0) &&
             (((uintptr_t) x & 15) == 0) && (((uintptr_t) y & 15) == 0)) {
-            const dim3 gdims(nrows, nchannels_dst, nsamples_or_ntokens);
-            const bool use_bs128 = (ncols < 256 * align_elems) || (std::is_same_v<T, float> && nrows <= 256 && ncols <= 2048);
-            if (!use_bs128) {
-                const ggml_cuda_kernel_launch_params lp(gdims, dim3(256, 1, 1), 0, stream);
-                ggml_cuda_kernel_launch(mul_mat_vec_f_vec4<T, ncols_dst, 256, T_y>, lp,
+            auto launch = [&](auto block_size) {
+                const ggml_cuda_kernel_launch_params lp(dim3(nrows, nchannels_dst, nsamples_or_ntokens), dim3(block_size, 1, 1), 0, stream);
+                ggml_cuda_kernel_launch(mul_mat_vec_f_vec4<T, ncols_dst, decltype(block_size)::value>, lp,
                     x, y, dst, (int) ncols, (int) stride_row, (int) stride_col_y, (int) stride_col_dst,
                     channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
                     sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
+            };
+            // short rows or a small F32 matrix: 128 threads give more blocks
+            if (ncols < 256 * align || (std::is_same_v<T, float> && nrows <= 256 && ncols <= 2048)) {
+                launch(std::integral_constant<int, 128>{});
             } else {
-                const ggml_cuda_kernel_launch_params lp(gdims, dim3(128, 1, 1), 0, stream);
-                ggml_cuda_kernel_launch(mul_mat_vec_f_vec4<T, ncols_dst, 128, T_y>, lp,
-                    x, y, dst, (int) ncols, (int) stride_row, (int) stride_col_y, (int) stride_col_dst,
-                    channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
-                    sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
+                launch(std::integral_constant<int, 256>{});
             }
             return;
         }
@@ -1280,9 +1226,7 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, gg
             (type_src0 == GGML_TYPE_BF16 || (type_src0 == GGML_TYPE_F32 && src0_ne[2]*src0_ne[3] == 1 && nchannels_y == 1))) {
         const bool    blackwell = cc >= GGML_CUDA_CC_BLACKWELL;
         const int     nsm       = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
-        // Ada Lovelace (sm_89, e.g. 46 SMs): 2D matrices with nrows <= 256 launch <= 8 CTAs in MMF
-        // (16%-39% DRAM utilization on Qwen 4 F32 router [2048,256] and BF16 [2048,128] at ncols=4..8);
-        // MMVF launches 128-256 CTAs (+14% on F32 [2048,256], +37% on BF16 [2048,128]); at nrows=512 BF16 MMF wins.
+        // on Ada, a 2D matrix with at most 256 rows gives MMF too few blocks, MMVF gives one block per row
         if (cc == GGML_CUDA_CC_ADA_LOVELACE && src0_ne[2]*src0_ne[3] == 1 && nchannels_y == 1 &&
                 src0_ne[1] <= 256 && ne11 <= MMVF_MAX_BATCH_SIZE) {
             return true;
