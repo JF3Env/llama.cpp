@@ -830,35 +830,7 @@ static __global__ void mul_mat_q(
             int * tile_y_init = ids_dst_shared + J;
             int * tile_x_init = tile_y_init + J*MMQ_TILE_Y_K;
             uint32_t * s_lut  = (uint32_t *) (tile_x_init + I*sram_stride);
-            const uint32_t * src_lut = nullptr;
-            if constexpr (type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M) {
-                src_lut = iq1s_grid_gpu;
-            } else if constexpr (type == GGML_TYPE_IQ2_XXS) {
-                src_lut = (const uint32_t *) iq2xxs_grid;
-            } else if constexpr (type == GGML_TYPE_IQ2_XS) {
-                src_lut = (const uint32_t *) iq2xs_grid;
-            } else if constexpr (type == GGML_TYPE_IQ2_S) {
-                src_lut = (const uint32_t *) iq2s_grid;
-            } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
-                src_lut = iq3xxs_grid;
-            } else if constexpr (type == GGML_TYPE_IQ3_S) {
-                src_lut = iq3s_grid;
-            }
-            const int tid_lut = threadIdx.y*warp_size + threadIdx.x;
-            if ((((uintptr_t) src_lut) & 15) == 0 && (iq_lut_words % 4) == 0) {
-                const uint4 * src4 = (const uint4 *) src_lut;
-                uint4       * dst4 = (uint4 *) s_lut;
-                constexpr int iq_lut_vec4 = iq_lut_words / 4;
-#pragma unroll 4
-                for (int l = tid_lut; l < iq_lut_vec4; l += nwarps*warp_size) {
-                    dst4[l] = src4[l];
-                }
-            } else {
-#pragma unroll 4
-                for (int l = tid_lut; l < iq_lut_words; l += nwarps*warp_size) {
-                    s_lut[l] = src_lut[l];
-                }
-            }
+            iq_grid_copy<type, iq_lut_words>(s_lut, threadIdx.y*warp_size + threadIdx.x, nwarps*warp_size);
         }
     }
 #endif // defined(AMPERE_MMA_AVAILABLE)

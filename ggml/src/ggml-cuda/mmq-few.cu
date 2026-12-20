@@ -105,26 +105,16 @@ static constexpr __host__ __device__ int mmq_few_sram_stride(const ggml_type typ
     return mmq_few_unaligned(type, nunits_stage) && nchunks % 2 == 0 ? 16*(nchunks + 1) : 16*nchunks;
 }
 
+// The IQ2 grids of uint2 entries are split into one half per component, with padding after the first half.
+static constexpr int MMQ_FEW_IQ2_LUT_PAD = 16;
+
 static constexpr __host__ __device__ int mmq_few_iq2_lut_stride(const ggml_type type) {
-    switch (type) {
-        case GGML_TYPE_IQ2_XXS: return 256 + 16;
-        case GGML_TYPE_IQ2_XS:  return 512 + 16;
-        case GGML_TYPE_IQ2_S:   return 1024 + 16;
-        default:                return 0;
-    }
+    const bool iq2 = type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S;
+    return iq2 ? iq_grid_words(type)/2 + MMQ_FEW_IQ2_LUT_PAD : 0;
 }
 
 static constexpr __host__ __device__ int mmq_few_iq_lut_words(const ggml_type type) {
-    switch (type) {
-        case GGML_TYPE_IQ1_S:
-        case GGML_TYPE_IQ1_M:   return NGRID_IQ1S;
-        case GGML_TYPE_IQ2_XXS: return 256 * 2 + 16;
-        case GGML_TYPE_IQ2_XS:  return 512 * 2 + 16;
-        case GGML_TYPE_IQ2_S:   return 1024 * 2 + 16;
-        case GGML_TYPE_IQ3_XXS: return 256;
-        case GGML_TYPE_IQ3_S:   return 512;
-        default:                return 0;
-    }
+    return iq_grid_words(type) + (mmq_few_iq2_lut_stride(type) > 0 ? MMQ_FEW_IQ2_LUT_PAD : 0);
 }
 
 static constexpr __host__ __device__ int mmq_few_nbytes_shared(
@@ -1256,24 +1246,11 @@ static __global__ void mul_mat_q_few(
         offset_dst = int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
     }
     if constexpr (iq_lut_words > 0) {
-        const uint32_t * src_lut = nullptr;
-        if constexpr (type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M) {
-            src_lut = iq1s_grid_gpu;
-        } else if constexpr (type == GGML_TYPE_IQ2_XXS) {
-            src_lut = (const uint32_t *) iq2xxs_grid;
-        } else if constexpr (type == GGML_TYPE_IQ2_XS) {
-            src_lut = (const uint32_t *) iq2xs_grid;
-        } else if constexpr (type == GGML_TYPE_IQ2_S) {
-            src_lut = (const uint32_t *) iq2s_grid;
-        } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
-            src_lut = iq3xxs_grid;
-        } else if constexpr (type == GGML_TYPE_IQ3_S) {
-            src_lut = iq3s_grid;
-        }
+        const uint32_t * src_lut = iq_grid<type>();
         constexpr int iq2_stride = mmq_few_iq2_lut_stride(type);
         const int tid_lut = threadIdx.y*warp_size + threadIdx.x;
         if constexpr (iq2_stride > 0) {
-            constexpr int lut_n = iq2_stride - 16;
+            constexpr int lut_n = iq_grid_words(type)/2;
             if ((((uintptr_t) src_lut) & 15) == 0 && (lut_n % 2) == 0) {
                 const uint4 * src4 = (const uint4 *) src_lut;
                 uint2       * dst_lo = (uint2 *) s_lut;
@@ -1295,20 +1272,7 @@ static __global__ void mul_mat_q_few(
                 }
             }
         } else {
-            if ((((uintptr_t) src_lut) & 15) == 0 && (iq_lut_words % 4) == 0) {
-                const uint4 * src4 = (const uint4 *) src_lut;
-                uint4       * dst4 = (uint4 *) s_lut;
-                constexpr int iq_lut_vec4 = iq_lut_words / 4;
-#pragma unroll 4
-                for (int l = tid_lut; l < iq_lut_vec4; l += nwarps*warp_size) {
-                    dst4[l] = src4[l];
-                }
-            } else {
-#pragma unroll 4
-                for (int l = tid_lut; l < iq_lut_words; l += nwarps*warp_size) {
-                    s_lut[l] = src_lut[l];
-                }
-            }
+            iq_grid_copy<type, iq_lut_words>(s_lut, tid_lut, nwarps*warp_size);
         }
         __syncthreads();
     }

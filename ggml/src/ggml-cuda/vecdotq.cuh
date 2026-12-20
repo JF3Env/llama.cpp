@@ -130,6 +130,56 @@ static __device__ __forceinline__ int iq_apply_signs4(const uint32_t grid, const
 #endif
 }
 
+// Number of 32-bit words in the grid of an IQ type, 0 if the type has no grid.
+static constexpr __host__ __device__ int iq_grid_words(const ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:   return NGRID_IQ1S;
+        case GGML_TYPE_IQ2_XXS: return 256 * 2;
+        case GGML_TYPE_IQ2_XS:  return 512 * 2;
+        case GGML_TYPE_IQ2_S:   return 1024 * 2;
+        case GGML_TYPE_IQ3_XXS: return 256;
+        case GGML_TYPE_IQ3_S:   return 512;
+        default:                return 0;
+    }
+}
+
+template <ggml_type type>
+static __device__ __forceinline__ const uint32_t * iq_grid() {
+    if constexpr (type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M) {
+        return iq1s_grid_gpu;
+    } else if constexpr (type == GGML_TYPE_IQ2_XXS) {
+        return (const uint32_t *) iq2xxs_grid;
+    } else if constexpr (type == GGML_TYPE_IQ2_XS) {
+        return (const uint32_t *) iq2xs_grid;
+    } else if constexpr (type == GGML_TYPE_IQ2_S) {
+        return (const uint32_t *) iq2s_grid;
+    } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
+        return iq3xxs_grid;
+    } else if constexpr (type == GGML_TYPE_IQ3_S) {
+        return iq3s_grid;
+    } else {
+        return nullptr;
+    }
+}
+
+// Copy the first nwords words of the grid to dst with nthreads threads, thread tid. The caller syncs.
+template <ggml_type type, int nwords>
+static __device__ __forceinline__ void iq_grid_copy(uint32_t * __restrict__ dst, const int tid, const int nthreads) {
+    const uint32_t * src = iq_grid<type>();
+    if ((((uintptr_t) src) & 15) == 0 && nwords % 4 == 0) {
+#pragma unroll 4
+        for (int i = tid; i < nwords/4; i += nthreads) {
+            ((uint4 *) dst)[i] = ((const uint4 *) src)[i];
+        }
+    } else {
+#pragma unroll 4
+        for (int i = tid; i < nwords; i += nthreads) {
+            dst[i] = src[i];
+        }
+    }
+}
+
 // VDR = vec dot ratio, how many contiguous integers each thread processes when the vec dot kernel is called
 // MMVQ = mul_mat_vec_q, MMQ = mul_mat_q
 
