@@ -110,6 +110,10 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
     constexpr int V_rows_per_thread = type_V == GGML_TYPE_F16 ? 2*cpy_ne : 4;
     constexpr int V_cols_per_iter   = warp_size / nthreads_V;
 
+    // limits from timings on a UHD 770: from these sizes on the rolled loops are faster, also where the unrolled loops do not spill registers
+    constexpr int KQ_unroll = D * ncols >= 256 ? 1 : nthreads_KQ;
+    constexpr int V_unroll  = D >= 256 ? 1 : nthreads_V;
+
     constexpr vec_dot_KQ_t vec_dot_KQ = get_vec_dot_KQ<type_K, D, nthreads_KQ, warp_size>();
     constexpr bool Q_q8_1 = type_K != GGML_TYPE_F16;
 #ifdef GGML_SYCL_F16
@@ -309,7 +313,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
             KQ_max_new[j] = KQ_max[j];
         }
 
-#pragma unroll
+#pragma unroll KQ_unroll
         for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0) {
             const int i_KQ = item_ct1.get_local_id(1) * warp_size +
                              (nthreads_KQ == warp_size ? 0 : (item_ct1.get_local_id(2) & ~(nthreads_KQ - 1))) + i_KQ_0;
@@ -373,7 +377,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
 
         sycl::group_barrier(sycl::ext::oneapi::this_work_item::get_sub_group());
 
-#pragma unroll
+#pragma unroll V_unroll
         for (int k0 = 0; k0 < warp_size; k0 += V_cols_per_iter) {
             const int k = item_ct1.get_local_id(1) * warp_size + k0 +
                           (nthreads_V == warp_size ? 0 : item_ct1.get_local_id(2) / nthreads_V);
@@ -592,7 +596,7 @@ void ggml_sycl_flash_attn_ext_vec_case_impl(ggml_backend_sycl_context & ctx, ggm
     constexpr size_t nbytes_shared = 0;
 
     const auto arch = ggml_sycl_info().devices[ggml_sycl_get_device()].hw_info.arch;
-    // D=512 does not fit the default register file; it spills up to 343 bytes per thread, against at most 57 for D <= 256. This kernel is decode only, so thread occupancy is not the limit. It is 1.9x faster at every KV depth on Battlemage.
+    // D=512 does not always fit the default register file. This kernel is decode only, so thread occupancy is not the limit.
     constexpr bool use_large_grf = D >= 512;
 
     const int nthreads = ggml_sycl_fattn_vec_get_nthreads_device(arch);
