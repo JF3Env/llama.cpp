@@ -6,13 +6,13 @@ static void pad_reflect_1d_kernel_f32(
     const int64_t ne03, const int64_t nb00, const int64_t nb01,
     const int64_t nb02, const int64_t nb03, const int64_t nb0,
     const int64_t nb1, const int64_t nb2, const int64_t nb3, const int p0,
-    const int p1, sycl::nd_item<3> item_ct1) {
+    const int p1, const uint32_t block_offset, sycl::nd_item<3> item_ct1) {
 
     const int64_t i3 = item_ct1.get_group(0);
     const int64_t i2 = item_ct1.get_group(1);
 
     const sycl::uint2 div_mod_packed =
-        fast_div_modulo(item_ct1.get_group(2), ne01);
+        fast_div_modulo(item_ct1.get_group(2) + block_offset, ne01);
     const int64_t tile1 = div_mod_packed.y();
     const int64_t tile0 = div_mod_packed.x();
     const int64_t i1 = tile1;
@@ -70,31 +70,39 @@ void ggml_sycl_op_pad_reflect_1d(ggml_backend_sycl_context &ctx,
     GGML_ASSERT(ne0 == ne00 + p0 + p1);
 
     constexpr int64_t bx = SYCL_PAD_REFLECT_1D_BLOCK_SIZE;
+    // a grid dimension holds at most 2^32 work-items
+    constexpr int64_t max_blocks = UINT32_MAX / bx;
     const int64_t tiles0 = (ne0 + bx - 1) / bx;
-    const dpct::dim3 grid_dims((unsigned)(ne01 * tiles0), (unsigned)ne02,
-                               (unsigned)ne03);
+    const int64_t nblocks = ne01 * tiles0;
+    GGML_ASSERT(nblocks <= UINT32_MAX);
     const dpct::dim3 block_dims((unsigned)bx, 1, 1);
 
-    stream->submit([&](sycl::handler &cgh) {
-        auto src0_data_ct0 = src0->data;
-        auto dst_data_ct1 = dst->data;
-        auto src0_nb_ct7 = src0->nb[0];
-        auto src0_nb_ct8 = src0->nb[1];
-        auto src0_nb_ct9 = src0->nb[2];
-        auto src0_nb_ct10 = src0->nb[3];
-        auto dst_nb_ct11 = dst->nb[0];
-        auto dst_nb_ct12 = dst->nb[1];
-        auto dst_nb_ct13 = dst->nb[2];
-        auto dst_nb_ct14 = dst->nb[3];
+    for (int64_t offset = 0; offset < nblocks; offset += max_blocks) {
+        const dpct::dim3 grid_dims((unsigned)std::min(nblocks - offset, max_blocks), (unsigned)ne02,
+                                   (unsigned)ne03);
+        const uint32_t block_offset = (uint32_t) offset;
 
-        cgh.parallel_for(sycl::nd_range<3>(grid_dims * block_dims, block_dims),
-                         [=](sycl::nd_item<3> item_ct1) {
-                             pad_reflect_1d_kernel_f32(
-                                 src0_data_ct0, dst_data_ct1, ne0, ne00,
-                                 ne01_packed, ne02, ne03, src0_nb_ct7,
-                                 src0_nb_ct8, src0_nb_ct9, src0_nb_ct10,
-                                 dst_nb_ct11, dst_nb_ct12, dst_nb_ct13,
-                                 dst_nb_ct14, p0, p1, item_ct1);
-                         });
-    });
+        stream->submit([&](sycl::handler &cgh) {
+            auto src0_data_ct0 = src0->data;
+            auto dst_data_ct1 = dst->data;
+            auto src0_nb_ct7 = src0->nb[0];
+            auto src0_nb_ct8 = src0->nb[1];
+            auto src0_nb_ct9 = src0->nb[2];
+            auto src0_nb_ct10 = src0->nb[3];
+            auto dst_nb_ct11 = dst->nb[0];
+            auto dst_nb_ct12 = dst->nb[1];
+            auto dst_nb_ct13 = dst->nb[2];
+            auto dst_nb_ct14 = dst->nb[3];
+
+            cgh.parallel_for(sycl::nd_range<3>(grid_dims * block_dims, block_dims),
+                             [=](sycl::nd_item<3> item_ct1) {
+                                 pad_reflect_1d_kernel_f32(
+                                     src0_data_ct0, dst_data_ct1, ne0, ne00,
+                                     ne01_packed, ne02, ne03, src0_nb_ct7,
+                                     src0_nb_ct8, src0_nb_ct9, src0_nb_ct10,
+                                     dst_nb_ct11, dst_nb_ct12, dst_nb_ct13,
+                                     dst_nb_ct14, p0, p1, block_offset, item_ct1);
+                             });
+        });
+    }
 }

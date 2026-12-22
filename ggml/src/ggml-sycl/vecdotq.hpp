@@ -320,7 +320,7 @@ vec_dot_q1_0_q8_1(const void *__restrict__ vbq,
 
     const block_q8_1 * bq8_1_chunk = bq8_1 + iqs;
     const float        d1          = bq1_0->d;
-    const int          v           = get_int_from_uint8_aligned(bq1_0->qs, iqs);
+    const int          v           = get_int_from_uint8(bq1_0->qs, iqs);
 
     int vi_bytes[8];
 #pragma unroll
