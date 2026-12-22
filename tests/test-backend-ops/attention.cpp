@@ -943,6 +943,9 @@ struct test_lightning_indexer : public test_case {
 };
 
 struct test_lightning_indexer_get_rows : public test_case {
+    // lives in attention.cpp, with the other lightning indexer cases
+    test_group group(ggml_tensor *) override { return TEST_GROUP_ATTENTION; }
+
     const int64_t kv;
     const int64_t nb;
 
