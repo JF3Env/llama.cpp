@@ -2970,6 +2970,29 @@ static bool buft_supported(ggml_backend_buffer_type_t buft, ggml_backend_dev_t d
     return op_supported;
 }
 
+static bool gdn_f16_state_supported(ggml_backend_dev_t dev, int64_t S_v) {
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead()*8,
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+
+    ggml_context_ptr ctx { ggml_init(params) };
+    if (!ctx) {
+        throw std::runtime_error(format("failed to create ggml context"));
+    }
+
+    ggml_tensor * q     = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, S_v, 1, 1, 1);
+    ggml_tensor * k     = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, S_v, 1, 1, 1);
+    ggml_tensor * v     = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, S_v, 1, 1, 1);
+    ggml_tensor * g     = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, 1, 1, 1, 1);
+    ggml_tensor * beta  = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, 1, 1, 1, 1);
+    ggml_tensor * state = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, S_v, S_v, 1, 1);
+    ggml_tensor * op    = ggml_gated_delta_net_ext(ctx.get(), q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
+
+    return ggml_backend_dev_supports_op(dev, op);
+}
+
 template<typename F>
 static ggml_backend_buffer_type_t select_buft(const buft_list_t & buft_list, const F & fn) {
     for (const auto & cur : buft_list) {
@@ -3114,13 +3137,18 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
     }
 
     // Gated DeltaNet keeps its offloaded recurrent state in F16: half the traffic of F32, the sums stay F32
-    // LLAMA_GDN_STATE_TYPE=f32 keeps the state in F32
+    // LLAMA_GDN_STATE_TYPE=f32 keeps the state in F32, as do devices that cannot read an F16 state
     ggml_type gdn_state_type = GGML_TYPE_F32;
     if (cparams.offload_kqv &&
         (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 ||
          arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP)) {
         const char * env_st = std::getenv("LLAMA_GDN_STATE_TYPE");
         gdn_state_type = env_st && std::strcmp(env_st, "f32") == 0 ? GGML_TYPE_F32 : GGML_TYPE_F16;
+        for (uint32_t il = 0; il < hparams.n_layer() && gdn_state_type == GGML_TYPE_F16; ++il) {
+            if (hparams.is_recr(il) && !gdn_f16_state_supported(dev_layer(il), hparams.ssm_d_state)) {
+                gdn_state_type = GGML_TYPE_F32;
+            }
+        }
     }
 
     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
