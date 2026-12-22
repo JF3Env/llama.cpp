@@ -7,8 +7,9 @@
 
 // fused-kernel recurrent-state output; strides in elements (per-seq stride is always D, set in-kernel)
 struct ggml_sycl_gated_delta_net_fused_cache {
-    float * data;        // rollback slot 0
-    int64_t slot_stride; // between rollback slots (0 when K==1)
+    void *    data;                       // rollback slot 0
+    int64_t   slot_stride;                // between rollback slots (0 when K==1)
+    ggml_type state_type = GGML_TYPE_F32; // F32 or F16
 
     // replay: the cpys of the k, v, g, beta inputs into the pending rows, null when not fused
     float * in_dst[4] = {};

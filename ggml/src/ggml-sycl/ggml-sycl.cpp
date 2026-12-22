@@ -7055,10 +7055,10 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
     // dst is the [D, n_seqs, n_written] cache view, with the per-seq stride D that the kernel assumes.
     // ggml_cpy pins src to the same element count, so src needs no shape check of its own.
     const std::array<int64_t, GGML_MAX_DIMS> expected_ne = { D, n_seqs, n_written, 1 };
-    if (dst->op != GGML_OP_VIEW || dst->type != GGML_TYPE_F32 || dst->data == nullptr ||
+    if (dst->op != GGML_OP_VIEW || (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16) || dst->data == nullptr ||
         !std::equal(expected_ne.begin(), expected_ne.end(), dst->ne) ||
-        dst->nb[0] != ggml_type_size(GGML_TYPE_F32) ||
-        dst->nb[1] != (size_t) ggml_row_size(GGML_TYPE_F32, D)) {
+        dst->nb[0] != ggml_type_size(dst->type) ||
+        dst->nb[1] != (size_t) ggml_row_size(dst->type, D)) {
         return 0;
     }
 
@@ -7074,8 +7074,9 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
         }
     }
 
-    fused_state_cpy.data        = (float *) dst->data; // rollback group 0 (newest)
-    fused_state_cpy.slot_stride = K > 1 ? (int64_t) (dst->nb[2] / sizeof(float)) : 0;
+    fused_state_cpy.data        = dst->data; // rollback group 0 (newest)
+    fused_state_cpy.state_type  = dst->type;
+    fused_state_cpy.slot_stride = K > 1 ? (int64_t) (dst->nb[2] / ggml_type_size(dst->type)) : 0;
 
     // replay (not KDA): the next 4 real nodes may store the k, v, g, beta inputs into the pending rows
     if (gdn->src[6] != nullptr && gdn->src[3]->ne[0] == 1) {
@@ -8222,7 +8223,7 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
             return true;
         case GGML_OP_GATED_DELTA_NET:
             // replay of pending tokens (src[6..9]) always has a single state slot
-            return op->src[0]->type == GGML_TYPE_F32 && op->src[5]->type == GGML_TYPE_F32 &&
+            return op->src[0]->type == GGML_TYPE_F32 && (op->src[5]->type == GGML_TYPE_F32 || op->src[5]->type == GGML_TYPE_F16) &&
                    (op->src[6] == nullptr || ggml_get_op_params_i32(op, 0) == 1);
         case GGML_OP_SSM_CONV:
             return op->type == GGML_TYPE_F32 &&

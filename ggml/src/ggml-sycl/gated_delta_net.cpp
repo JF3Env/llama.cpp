@@ -8,14 +8,15 @@
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
 #    include <sycl/ext/intel/esimd.hpp>
 
+template <typename in_t, typename out_t>
 static void launch_gated_delta_net_esimd(const float *   q,
                                          const float *   k,
                                          const float *   v,
                                          const float *   g,
                                          const float *   beta,
-                                         const float *   curr_state,
+                                         const in_t *    curr_state,
                                          float *         dst,
-                                         float *         state,
+                                         out_t *         state,
                                          int64_t         H,
                                          int64_t         n_tokens,
                                          int64_t         n_seqs,
@@ -49,8 +50,8 @@ static void launch_gated_delta_net_esimd(const float *   q,
             const int iq3      = sequence / (int) rq3;
 
             const int64_t    head      = sequence * H + h_idx;
-            simd<float, S_v> s         = block_load<float, S_v>(curr_state + head * S_v * S_v + col * S_v);
-            float *          state_col = state + head * S_v * S_v + col * S_v;
+            simd<float, S_v> s         = block_load<in_t, S_v>(curr_state + head * S_v * S_v + col * S_v);
+            out_t *          state_col = state + head * S_v * S_v + col * S_v;
             float *          attn      = dst + (sequence * n_tokens * H + h_idx) * S_v + col;
 
             for (int t = 0; t < n_tokens; ++t) {
@@ -69,7 +70,7 @@ static void launch_gated_delta_net_esimd(const float *   q,
 
                 const int slot = (int) n_tokens - 1 - t;
                 if (slot < K) {
-                    block_store<float, S_v>(state_col + slot * state_slot_stride, s);
+                    block_store<out_t, S_v>(state_col + slot * state_slot_stride, simd<out_t, S_v>(s));
                 }
             }
         });
@@ -99,6 +100,43 @@ struct gdn_replay_args {
     int64_t         st3[4]; // seq stride in floats
 };
 
+// the state is F32 or F16, the columns in registers are always F32
+template <int S_v, int C, int warp_size, int rows_per_lane>
+static __dpct_inline__ void gdn_load_state(float (&s)[C][rows_per_lane], const void * state, int64_t offset, ggml_type type) {
+    const auto load = [&](const auto * src) {
+#pragma unroll
+        for (int c = 0; c < C; c++) {
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                s[c][r] = src[offset + c * S_v + r * warp_size];
+            }
+        }
+    };
+    if (type == GGML_TYPE_F16) {
+        load((const sycl::half *) state);
+    } else {
+        load((const float *) state);
+    }
+}
+
+template <int S_v, int C, int warp_size, int rows_per_lane>
+static __dpct_inline__ void gdn_store_state(const float (&s)[C][rows_per_lane], void * state, int64_t offset, ggml_type type) {
+    const auto store = [&](auto * dst) {
+#pragma unroll
+        for (int c = 0; c < C; c++) {
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                dst[offset + c * S_v + r * warp_size] = s[c][r];
+            }
+        }
+    };
+    if (type == GGML_TYPE_F16) {
+        store((sycl::half *) state);
+    } else {
+        store((float *) state);
+    }
+}
+
 // C is the number of state columns per warp: a token's q/k shard is loaded once and shared by these columns.
 template <int S_v, int C, bool KDA, bool keep_rs_t, bool replay>
 void gated_delta_net_sycl(const float *     q,
@@ -106,9 +144,9 @@ void gated_delta_net_sycl(const float *     q,
                           const float *     v,
                           const float *     g,
                           const float *     beta,
-                          const float *     curr_state,
+                          const void *      curr_state,
                           float *           dst,
-                          float *           state,
+                          void *            state,
                           int64_t           H,
                           int64_t           n_tokens,
                           int64_t           sq1,
@@ -128,6 +166,8 @@ void gated_delta_net_sycl(const float *     q,
                           float             scale,
                           int64_t           state_slot_stride,
                           int               K,
+                          ggml_type         state_in_type,
+                          ggml_type         state_out_type,
                           const gdn_replay_args rep) {
     auto           item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const uint32_t h_idx    = item_ct1.get_group(2);
@@ -146,8 +186,6 @@ void gated_delta_net_sycl(const float *     q,
     // output state layout (per-slot D * n_seqs) — same per-(seq,head) offset as before.
     const int64_t state_in_offset      = sequence * H * S_v * S_v + h_idx * S_v * S_v;
     const int64_t state_out_offset     = (sequence * H + h_idx) * S_v * S_v;
-    state += state_out_offset;
-    curr_state += state_in_offset;
     attn_data += (sequence * n_tokens * H + h_idx) * S_v;
 
     constexpr int warp_size = ggml_sycl_get_physical_warp_size() < S_v ? ggml_sycl_get_physical_warp_size() : S_v;
@@ -156,14 +194,7 @@ void gated_delta_net_sycl(const float *     q,
     static_assert(C <= warp_size, "the attn store puts column c in lane c");
     constexpr int rows_per_lane = (S_v + warp_size - 1) / warp_size;
     float         s_shard[C][rows_per_lane];
-#pragma unroll
-    for (int c = 0; c < C; c++) {
-#pragma unroll
-        for (int r = 0; r < rows_per_lane; r++) {
-            const int i   = r * warp_size + lane;
-            s_shard[c][r] = curr_state[(col0 + c) * S_v + i];
-        }
-    }
+    gdn_load_state<S_v, C, warp_size>(s_shard, curr_state, state_in_offset + col0 * S_v + lane, state_in_type);
 
     if constexpr (replay) {
         // the same state update as the main loop below, without the attention output
@@ -222,14 +253,7 @@ void gated_delta_net_sycl(const float *     q,
         }
 
         if (rep.keep) {
-            float * out_col = state + col0 * S_v + lane;
-#pragma unroll
-            for (int c = 0; c < C; c++) {
-#pragma unroll
-                for (int r = 0; r < rows_per_lane; r++) {
-                    out_col[c * S_v + r * warp_size] = s_shard[c][r];
-                }
-            }
+            gdn_store_state<S_v, C, warp_size>(s_shard, state, state_out_offset + col0 * S_v + lane, state_out_type);
         }
     }
 
@@ -386,14 +410,7 @@ void gated_delta_net_sycl(const float *     q,
         if constexpr (keep_rs_t) {
             const int target_slot = (int) n_tokens - 1 - t;
             if (target_slot >= 0 && target_slot < K) {
-                float * slot_col = state + target_slot * state_slot_stride + col0 * S_v + lane;
-#pragma unroll
-                for (int c = 0; c < C; c++) {
-#pragma unroll
-                    for (int r = 0; r < rows_per_lane; r++) {
-                        slot_col[c * S_v + r * warp_size] = s_shard[c][r];
-                    }
-                }
+                gdn_store_state<S_v, C, warp_size>(s_shard, state, target_slot * state_slot_stride + state_out_offset + col0 * S_v + lane, state_out_type);
             }
         }
     }
@@ -402,14 +419,7 @@ void gated_delta_net_sycl(const float *     q,
         if (replay && rep.keep) {
             return;
         }
-        float * out_col = state + col0 * S_v + lane;
-#pragma unroll
-        for (int c = 0; c < C; c++) {
-#pragma unroll
-            for (int r = 0; r < rows_per_lane; r++) {
-                out_col[c * S_v + r * warp_size] = s_shard[c][r];
-            }
-        }
+        gdn_store_state<S_v, C, warp_size>(s_shard, state, state_out_offset + col0 * S_v + lane, state_out_type);
     }
 }
 
@@ -419,9 +429,9 @@ static void launch_gated_delta_net(const float *   q_d,
                                    const float *   v_d,
                                    const float *   g_d,
                                    const float *   b_d,
-                                   const float *   s_d,
+                                   const void *    s_d,
                                    float *         dst_d,
-                                   float *         state_d,
+                                   void *          state_d,
                                    int64_t         S_v,
                                    int64_t         H,
                                    int64_t         n_tokens,
@@ -443,6 +453,8 @@ static void launch_gated_delta_net(const float *   q_d,
                                    float           scale,
                                    int64_t         state_slot_stride,
                                    int             K,
+                                   ggml_type       state_in_type,
+                                   ggml_type       state_out_type,
                                    const gdn_replay_args & rep,
                                    dpct::queue_ptr stream) {
     //TODO: Add chunked kernel for even faster pre-fill
@@ -460,7 +472,8 @@ static void launch_gated_delta_net(const float *   q_d,
                              [=](sycl::nd_item<3> /*item_ct1*/) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                                  gated_delta_net_sycl<sv, C, KDA, keep_rs_t, replay>(
                                      q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2,
-                                     sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+                                     sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, state_in_type,
+                                     state_out_type, rep);
                              });
     };
     // gdn_cols_wide columns per warp cut the q/k loads but launch fewer warps, so with few heads 1 column is faster.
@@ -519,8 +532,8 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
     const float * g_d = (const float *) src_g->data;
     const float * b_d = (const float *) src_beta->data;
 
-    const float * s_d   = (const float *) src_state->data;
-    float *       dst_d = (float *) dst->data;
+    const void * s_d   = src_state->data;
+    float *      dst_d = (float *) dst->data;
 
     GGML_ASSERT(ggml_is_contiguous_rows(src_q));
     GGML_ASSERT(ggml_is_contiguous_rows(src_k));
@@ -554,9 +567,12 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
     const bool keep_rs = K > 1;
 
     // recurrent state -> dst tail (after attention scores), or the cache when fusing
-    float * state_d           = dst_d + S_v * H * n_tokens * n_seqs;
-    int64_t state_slot_stride = S_v * S_v * H * n_seqs;
+    const ggml_type state_in_type = src_state->type;
+    ggml_type state_out_type      = GGML_TYPE_F32;
+    void *    state_d             = dst_d + S_v * H * n_tokens * n_seqs;
+    int64_t   state_slot_stride   = S_v * S_v * H * n_seqs;
     if (cache != nullptr) {
+        state_out_type    = cache->state_type;
         state_d           = cache->data;
         state_slot_stride = cache->slot_stride;
     }
@@ -597,9 +613,24 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
     }
 
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
-    if (src_pk == nullptr && !kda && S_v == 128 && g_ggml_sycl_enable_esimd && state_slot_stride % 4 == 0 && (uintptr_t) state_d % 16 == 0) {
-        launch_gated_delta_net_esimd(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs, sq1, sq2, sq3,
-                                     sk1, sk2, sk3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream);
+    if (src_pk == nullptr && !kda && S_v == 128 && g_ggml_sycl_enable_esimd &&
+        state_slot_stride * ggml_type_size(state_out_type) % 16 == 0 && (uintptr_t) state_d % 16 == 0) {
+        const auto launch = [&](const auto * s_in, auto * s_out) {
+            launch_gated_delta_net_esimd(q_d, k_d, v_d, g_d, b_d, s_in, dst_d, s_out, H, n_tokens, n_seqs, sq1, sq2, sq3,
+                                         sk1, sk2, sk3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream);
+        };
+        const auto launch_out = [&](const auto * s_in) {
+            if (state_out_type == GGML_TYPE_F16) {
+                launch(s_in, (sycl::half *) state_d);
+            } else {
+                launch(s_in, (float *) state_d);
+            }
+        };
+        if (state_in_type == GGML_TYPE_F16) {
+            launch_out((const sycl::half *) s_d);
+        } else {
+            launch_out((const float *) s_d);
+        }
         return;
     }
 #endif
@@ -607,7 +638,7 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
 #define GDN_LAUNCH(KDA, KEEP, REPLAY)                                                                  \
     launch_gated_delta_net<KDA, KEEP, REPLAY>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, S_v, H, n_tokens, \
                                               n_seqs, sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3,  \
-                                              scale, state_slot_stride, K, rep, stream)
+                                              scale, state_slot_stride, K, state_in_type, state_out_type, rep, stream)
 
     if (kda) {
         if (keep_rs) {
