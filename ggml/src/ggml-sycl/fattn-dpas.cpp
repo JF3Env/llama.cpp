@@ -42,11 +42,12 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
         return false;
     }
 
-    const ggml_tensor * Q     = dst->src[0];
-    const ggml_tensor * K     = dst->src[1];
-    const ggml_tensor * V     = dst->src[2];
-    const ggml_tensor * mask  = dst->src[3];
-    const ggml_tensor * sinks = dst->src[4];
+    const ggml_tensor * Q       = dst->src[0];
+    const ggml_tensor * K       = dst->src[1];
+    const ggml_tensor * V       = dst->src[2];
+    const ggml_tensor * mask    = dst->src[3];
+    const ggml_tensor * sinks   = dst->src[4];
+    const ggml_tensor * kv_rows = dst->src[5];
 
     if (Q->type != GGML_TYPE_F32 || (K->type != GGML_TYPE_Q4_0 && K->type != GGML_TYPE_Q8_0) || V->type != K->type ||
         (sinks && sinks->type != GGML_TYPE_F32)) {
@@ -55,13 +56,22 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
     if (!fattn_dpas_head_ok(K->ne[0]) || V->ne[0] != K->ne[0] || Q->ne[0] != K->ne[0]) {
         return false;
     }
-    if (Q->ne[1] < 1 || Q->ne[1] > FA_DPAS_MAX_Q || K->ne[1] < 1) {
+    const int64_t n_q_total = Q->ne[1] * (kv_rows ? Q->ne[3] : 1);
+    if (Q->ne[1] < 1 || Q->ne[1] > FA_DPAS_MAX_Q || n_q_total > 64 || K->ne[1] < 1) {
         return false;
     }
     if (K->ne[2] < 1 || V->ne[2] != K->ne[2] || Q->ne[2] % K->ne[2] != 0 || Q->ne[2] / K->ne[2] > FA_DPAS_MAX_G) {
         return false;
     }
-    if (Q->ne[3] != K->ne[3] || V->ne[3] != K->ne[3]) {
+    if (kv_rows) {
+        if (kv_rows->type != GGML_TYPE_I32 || kv_rows->nb[0] != sizeof(int32_t) ||
+            kv_rows->ne[0] < 1 || kv_rows->ne[1] != Q->ne[3] || kv_rows->ne[2] != 1 || kv_rows->ne[3] != 1) {
+            return false;
+        }
+        if ((K->ne[3] != 1 && K->ne[3] != Q->ne[3]) || V->ne[3] != K->ne[3]) {
+            return false;
+        }
+    } else if (Q->ne[3] != K->ne[3] || V->ne[3] != K->ne[3]) {
         return false;
     }
 
@@ -73,8 +83,9 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
         return false;
     }
 
+    const int64_t n_kv_mask = kv_rows ? kv_rows->ne[0] : K->ne[1];
     if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->nb[0] != sizeof(sycl::half) ||
-                 mask->ne[0] < K->ne[1] || mask->ne[1] < Q->ne[1])) {
+                 mask->ne[0] < n_kv_mask || mask->ne[1] < Q->ne[1])) {
         return false;
     }
     if (sinks && (sinks->nb[0] != sizeof(float) || sinks->ne[0] < Q->ne[2])) {
@@ -174,28 +185,30 @@ template <int NQ> static inline void fa_dpas_split_block(const uint32_t * w, boo
 }
 
 struct fa_dpas_params {
-    const char *   Q;
-    const char *   K;
-    const char *   V;
-    const char *   mask;
-    float *        dst;
-    float *        parts;  // per-split partial results, nsplit > 1 only
-    sycl::float2 * meta;   // per-split (max, sum), nsplit > 1 only
-    float          scale;
-    const float *  sinks;  // per query head softmax sink logit, or null
-    int            G;      // query heads per KV head
-    int            nq;     // query tokens per work-group
-    int            nqc;    // token chunks
-    int            ne01;
-    int            ne02;
-    int            ne11;
-    int            ne33;
-    int            nsplit;
-    int            chunk;  // keys per split
-    int64_t        nb01, nb02, nb03;
-    int64_t        nb11, nb12, nb13;
-    int64_t        nb21, nb22, nb23;
-    int64_t        nb31, nb33;
+    const char *    Q;
+    const char *    K;
+    const char *    V;
+    const char *    mask;
+    const int32_t * kv_rows;
+    float *         dst;
+    float *         parts;  // per-split partial results, nsplit > 1 only
+    sycl::float2 *  meta;   // per-split (max, sum), nsplit > 1 only
+    float           scale;
+    const float *   sinks;  // per query head softmax sink logit, or null
+    int             G;      // query heads per KV head
+    int             nq;     // query tokens per work-group
+    int             nqc;    // token chunks
+    int             ne01;
+    int             ne02;
+    int             ne11;
+    int             ne33;
+    int             nsplit;
+    int             chunk;  // keys per split
+    int64_t         kv_rows_s1;
+    int64_t         nb01, nb02, nb03;
+    int64_t         nb11, nb12, nb13;
+    int64_t         nb21, nb22, nb23;
+    int64_t         nb31, nb33;
 };
 
 // One work-group = one KV head x nq query tokens x one slice of the keys: S = Q K^T by s8 x s4 / s8 x s8 DPAS on the
@@ -292,7 +305,16 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                 const int    k_end   = sycl::min(k_begin + p.chunk, p.ne11);
                 const char * Kh      = p.K + seq * p.nb13 + kvh * p.nb12;
                 const char * Vh      = p.V + seq * p.nb23 + kvh * p.nb22;
-                const sycl::half * mrow = p.mask ? (const sycl::half *) (p.mask + (seq % p.ne33) * p.nb33) : nullptr;
+                const sycl::half * mrow   = p.mask ? (const sycl::half *) (p.mask + (seq % p.ne33) * p.nb33) : nullptr;
+                const int32_t *    kr_seq = p.kv_rows ? p.kv_rows + (int64_t) seq * p.kv_rows_s1 : nullptr;
+
+                auto kv_idx = [&](int j) -> int64_t {
+                    if (!kr_seq) {
+                        return (int64_t) j;
+                    }
+                    const int32_t r = kr_seq[j];
+                    return r >= 0 ? (int64_t) r : 0;
+                };
 
                 // O^T: lane = query row, element m = head dim
                 fa_dpas_float8 o[NR16][XT];
@@ -314,7 +336,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                             const int key = e / RW;
                             const int q   = e - key * RW;
                             const int j   = t0 + key < k_end ? t0 + key : k_begin;
-                            sKV[key * SW + q] = ((const uint32_t *) (base + (int64_t) j * nb))[q];
+                            sKV[key * SW + q] = ((const uint32_t *) (base + kv_idx(j) * nb))[q];
                         }
                         return;
                     }
@@ -329,7 +351,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                             const int key = e / RV;
                             const int q   = e - key * RV;
                             const int j   = t0 + key < k_end ? t0 + key : k_begin;
-                            v[i] = ((const sycl::uint4 *) (base + (int64_t) j * nb))[q];
+                            v[i] = ((const sycl::uint4 *) (base + kv_idx(j) * nb))[q];
                         }
                     }
 #pragma unroll
@@ -371,13 +393,25 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                     for (int e = tid; e < TK * NL; e += FA_DPAS_WG) {
                         const int j = t0 + e / NL;
                         if (j < k_end) {
-                            char * pa = const_cast<char *>(base) + (int64_t) j * nb + (e % NL) * 64;
+                            char * pa = const_cast<char *>(base) + kv_idx(j) * nb + (e % NL) * 64;
                             sycl::ext::oneapi::experimental::prefetch(pa, sycl::ext::oneapi::experimental::properties{ sycl::ext::oneapi::experimental::prefetch_hint_L1 });
                         }
                     }
                 };
 
                 for (int t0 = k_begin; t0 < k_end; t0 += TK) {
+                    if (kr_seq) {
+                        bool any_valid = false;
+                        for (int e = lane; t0 + e < k_end && e < TK; e += 16) {
+                            if (kr_seq[t0 + e] >= 0) {
+                                any_valid = true;
+                                break;
+                            }
+                        }
+                        if (!sycl::any_of_group(sg, any_valid)) {
+                            continue;
+                        }
+                    }
                     if constexpr (ST) {
                         stage(Kh, p.nb11, t0);
                         sycl::group_barrier(it.get_group());
@@ -391,7 +425,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                         const int  ch = job / KG;
                         const int  j  = t0 + kg * 16 + lane;
                         const bool jv = j < k_end;
-                        const char *     kb = Kh + (int64_t) (jv ? j : k_begin) * p.nb11;
+                        const char *     kb = Kh + kv_idx(jv ? j : k_begin) * p.nb11;
                         const int        kp = (ST || !ODD) ? 0 : (int) (((uintptr_t) kb >> 1) & 1); // row starts 2 bytes into a dword
                         const uint32_t * kr = (const uint32_t *) (kb - 2 * kp);
                         fa_dpas_float8 s[TC];
@@ -436,7 +470,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                                     const int r = t * 8 + m;
                                     const int c = c0 + r / G;
                                     if (r < R) {
-                                        const bool  ok = jv && c < p.ne01;
+                                        const bool  ok = jv && c < p.ne01 && (!kr_seq || kr_seq[j] >= 0);
                                         const float mv = (ok && mrow) ? static_cast<float>(mrow[((int64_t) c * p.nb31) / (int64_t) sizeof(sycl::half) + j]) : 0.0f;
                                         sS[r * TK + kg * 16 + lane] = ok ? s[tt][m] + mv : -INFINITY;
                                     }
@@ -464,7 +498,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                         float       lt    = 0.0f;
 #pragma unroll
                         for (int i = 0; i < KG; ++i) {
-                            const float pv = sycl::native::exp(sv[i] - m_new);
+                            const float pv = sv[i] > -1e30f ? sycl::native::exp(sv[i] - m_new) : 0.0f;
                             sPs[r * PS + i * 16 + lane] = (short) sycl::bit_cast<uint16_t>(sycl::half(pv));
                             lt += pv;
                         }
@@ -493,29 +527,67 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                     for (int kg = 0; kg < ((ALLPV || w < NPV) ? KG : 0); ++kg) {
                         const int  j  = t0 + kg * 16 + lane;
                         const bool jv = j < k_end;
-                        const char *     vbp = Vh + (int64_t) (jv ? j : k_begin) * p.nb21;
+                        const char *     vbp = Vh + kv_idx(jv ? j : k_begin) * p.nb21;
                         const int        vp  = (ST || !ODD) ? 0 : (int) (((uintptr_t) vbp >> 1) & 1);
                         const uint32_t * vr  = (const uint32_t *) (vbp - 2 * vp);
-                        uint32_t wv[NQ + 1];
-                        uint32_t sc;
-                        uint32_t q[NQ];
-                        load_block(vr, vp, kg * 16 + lane, vb, wv);
-                        fa_dpas_split_block<NQ>(wv, (vb + vp) % 2 != 0, sc, q);
-                        const float dv = jv ? static_cast<float>(sycl::bit_cast<sycl::half>((uint16_t) sc)) : 0.0f;
                         fa_dpas_short8 va[XT];
+                        if constexpr (Q8 && DPS < 32) {
+                            constexpr int NDW = DPS / 4;
+                            const bool odd_b = (vb + vp) % 2 != 0;
+                            const int  wd_sc = (2 * vp + BB * vb) / 4;
+                            const int  wd_q  = (2 * vp + BB * vb + 2 + vd0) / 4;
+                            uint32_t   sc_w;
+                            uint32_t   qw[NDW + 1];
+                            if constexpr (ST) {
+                                sc_w = sKV[(kg * 16 + lane) * SW + wd_sc];
 #pragma unroll
-                        for (int x = 0; x < XT; ++x) {
-#pragma unroll
-                            for (int m = 0; m < 8; ++m) {
-                                const int d = vd0 + x * 8 + m;
-                                int       v;
-                                if constexpr (Q8) {
-                                    v = (int8_t) ((q[d / 4] >> (8 * (d % 4))) & 0xFF);
-                                } else {
-                                    const int byte = d % 16;
-                                    v = (int) ((q[byte / 4] >> (8 * (byte % 4) + 4 * (d / 16))) & 0xF) - 8;
+                                for (int i = 0; i < NDW; ++i) {
+                                    qw[i] = sKV[(kg * 16 + lane) * SW + wd_q + i];
                                 }
-                                va[x][m] = (short) sycl::bit_cast<uint16_t>(sycl::half((float) v * dv));
+                                qw[NDW] = odd_b ? 0u : sKV[(kg * 16 + lane) * SW + wd_q + NDW];
+                            } else {
+                                sc_w = vr[wd_sc];
+#pragma unroll
+                                for (int i = 0; i < NDW; ++i) {
+                                    qw[i] = vr[wd_q + i];
+                                }
+                                qw[NDW] = odd_b ? 0u : vr[wd_q + NDW];
+                            }
+                            const uint32_t sc = odd_b ? (sc_w >> 16) : (sc_w & 0xFFFFu);
+                            const float    dv = jv ? static_cast<float>(sycl::bit_cast<sycl::half>((uint16_t) sc)) : 0.0f;
+#pragma unroll
+                            for (int x = 0; x < XT; ++x) {
+#pragma unroll
+                                for (int i = 0; i < 2; ++i) {
+                                    const uint32_t qword = odd_b ? qw[x * 2 + i] : ((qw[x * 2 + i] >> 16) | (qw[x * 2 + i + 1] << 16));
+#pragma unroll
+                                    for (int b = 0; b < 4; ++b) {
+                                        const int v = (int8_t) ((qword >> (8 * b)) & 0xFF);
+                                        va[x][i * 4 + b] = (short) sycl::bit_cast<uint16_t>(sycl::half((float) v * dv));
+                                    }
+                                }
+                            }
+                        } else {
+                            uint32_t wv[NQ + 1];
+                            uint32_t sc;
+                            uint32_t q[NQ];
+                            load_block(vr, vp, kg * 16 + lane, vb, wv);
+                            fa_dpas_split_block<NQ>(wv, (vb + vp) % 2 != 0, sc, q);
+                            const float dv = jv ? static_cast<float>(sycl::bit_cast<sycl::half>((uint16_t) sc)) : 0.0f;
+#pragma unroll
+                            for (int x = 0; x < XT; ++x) {
+#pragma unroll
+                                for (int m = 0; m < 8; ++m) {
+                                    const int d = vd0 + x * 8 + m;
+                                    int       v;
+                                    if constexpr (Q8) {
+                                        v = (int8_t) ((q[d / 4] >> (8 * (d % 4))) & 0xFF);
+                                    } else {
+                                        const int byte = d % 16;
+                                        v = (int) ((q[byte / 4] >> (8 * (byte % 4) + 4 * (d / 16))) & 0xF) - 8;
+                                    }
+                                    va[x][m] = (short) sycl::bit_cast<uint16_t>(sycl::half((float) v * dv));
+                                }
                             }
                         }
 #pragma unroll
@@ -583,42 +655,45 @@ template <int D, int NR16, int KG, int TC, int ST, bool Q8>
 static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     constexpr int TK = 16 * KG;
 
-    const ggml_tensor * Q    = dst->src[0];
-    const ggml_tensor * K    = dst->src[1];
-    const ggml_tensor * V    = dst->src[2];
-    const ggml_tensor * mask = dst->src[3];
+    const ggml_tensor * Q       = dst->src[0];
+    const ggml_tensor * K       = dst->src[1];
+    const ggml_tensor * V       = dst->src[2];
+    const ggml_tensor * mask    = dst->src[3];
+    const ggml_tensor * kv_rows = dst->src[5];
 
     const int ne01 = Q->ne[1];
-    const int ne11 = K->ne[1];
+    const int ne11 = kv_rows ? kv_rows->ne[0] : K->ne[1];
     const int nkvh = K->ne[2];
     const int ne03 = Q->ne[3];
 
     fa_dpas_params p;
-    p.Q    = (const char *) Q->data;
-    p.K    = (const char *) K->data;
-    p.V    = (const char *) V->data;
-    p.mask = mask ? (const char *) mask->data : nullptr;
-    p.sinks = dst->src[4] ? (const float *) dst->src[4]->data : nullptr;
-    p.dst  = (float *) dst->data;
+    p.Q       = (const char *) Q->data;
+    p.K       = (const char *) K->data;
+    p.V       = (const char *) V->data;
+    p.mask    = mask ? (const char *) mask->data : nullptr;
+    p.kv_rows = kv_rows ? (const int32_t *) kv_rows->data : nullptr;
+    p.sinks   = dst->src[4] ? (const float *) dst->src[4]->data : nullptr;
+    p.dst     = (float *) dst->data;
     memcpy(&p.scale, (const float *) dst->op_params + 0, sizeof(float));
-    p.G    = Q->ne[2] / K->ne[2];
-    p.nq   = std::max(1, std::min(ne01, 16 * NR16 / p.G));
-    p.nqc  = (ne01 + p.nq - 1) / p.nq;
-    p.ne01 = ne01;
-    p.ne02 = Q->ne[2];
-    p.ne11 = ne11;
-    p.ne33 = mask ? mask->ne[3] : 1;
-    p.nb01 = Q->nb[1];
-    p.nb02 = Q->nb[2];
-    p.nb03 = Q->nb[3];
-    p.nb11 = K->nb[1];
-    p.nb12 = K->nb[2];
-    p.nb13 = K->nb[3];
-    p.nb21 = V->nb[1];
-    p.nb22 = V->nb[2];
-    p.nb23 = V->nb[3];
-    p.nb31 = mask ? mask->nb[1] : 0;
-    p.nb33 = mask ? mask->nb[3] : 0;
+    p.G          = Q->ne[2] / K->ne[2];
+    p.nq         = std::max(1, std::min(ne01, 16 * NR16 / p.G));
+    p.nqc        = (ne01 + p.nq - 1) / p.nq;
+    p.ne01       = ne01;
+    p.ne02       = Q->ne[2];
+    p.ne11       = ne11;
+    p.ne33       = mask ? mask->ne[3] : 1;
+    p.kv_rows_s1 = kv_rows ? kv_rows->nb[1] / sizeof(int32_t) : 0;
+    p.nb01       = Q->nb[1];
+    p.nb02       = Q->nb[2];
+    p.nb03       = Q->nb[3];
+    p.nb11       = K->nb[1];
+    p.nb12       = K->nb[2];
+    p.nb13       = K->ne[3] > 1 ? K->nb[3] : 0;
+    p.nb21       = V->nb[1];
+    p.nb22       = V->nb[2];
+    p.nb23       = V->ne[3] > 1 ? V->nb[3] : 0;
+    p.nb31       = mask ? mask->nb[1] : 0;
+    p.nb33       = mask ? mask->nb[3] : 0;
 
     // split the keys so that all work-groups run in one wave
     // SLM fits about 4 work-groups per Xe2 core with 16 rows, 2 with 32. Xe2 core = 8 EUs, nsm = EUs / 16.
@@ -640,8 +715,8 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
     p.meta  = meta.get();
 
     dpct::queue_ptr stream = ctx.stream();
-    // the large register file pays off for 32-row launches from about 4K keys
-    if (NR16 == 2 && ne11 >= 4096) {
+    // the large register file pays off for 32-row launches from about 1K keys
+    if (NR16 == 2 && ne11 >= 1024) {
         fattn_dpas_kernel<D, NR16, KG, TC, ST, true, Q8>(p, nkvh, ne03, stream);
     } else {
         fattn_dpas_kernel<D, NR16, KG, TC, ST, false, Q8>(p, nkvh, ne03, stream);
@@ -678,9 +753,13 @@ template <bool Q8> static void fattn_dpas_dispatch(ggml_backend_sycl_context & c
                     (uintptr_t) t->data % 16 == 0;
     }
 
-    // single token decode: staged K/V tiles are faster at long context
-    if (D == 256 && ne01 == 1 && G <= 16 && aligned16) {
-        fattn_dpas_case<256, 1, 8, 1, 1, Q8>(ctx, dst);
+    // small batch decode: staged K/V tiles are faster at long context
+    if (D == 256 && ne01 <= 4 && ne01 * G <= 32 && aligned16) {
+        if (ne01 * G <= 16) {
+            fattn_dpas_case<256, 1, 8, 1, 1, Q8>(ctx, dst);
+        } else {
+            fattn_dpas_case<256, 2, 8, 2, 1, Q8>(ctx, dst);
+        }
         return;
     }
     const bool rows16 = ne01 * G <= 16;

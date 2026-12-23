@@ -561,6 +561,9 @@ llama_model_loader::llama_model_loader(
 
     if (param_overrides_p != nullptr) {
         for (const struct llama_model_kv_override * p = param_overrides_p; p->key[0] != 0; p++) {
+            if (std::strcmp(p->key, "__spec_draft_vocab") == 0) {
+                continue;
+            }
             kv_overrides.insert({std::string(p->key), *p});
         }
     }

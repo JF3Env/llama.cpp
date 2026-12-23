@@ -400,7 +400,7 @@ static void rms_norm_f32_sycl(const float* x, float* dst, const int ncols, const
             });
     }
     else {
-        const int work_group_size = ggml_sycl_info().max_work_group_sizes[device];
+        const int work_group_size = std::min(256, ggml_sycl_info().max_work_group_sizes[device]);
         assert(work_group_size % (WARP_SIZE * WARP_SIZE) == 0);
         const sycl::range<3> block_dims(1, 1, work_group_size);
         /*
@@ -448,7 +448,7 @@ static void rms_norm_scale_f32_sycl(const float* x, float* dst, const int ncols,
             });
     }
     else {
-        const int work_group_size = ggml_sycl_info().max_work_group_sizes[device];
+        const int work_group_size = std::min(256, ggml_sycl_info().max_work_group_sizes[device]);
         assert(work_group_size % (WARP_SIZE * WARP_SIZE) == 0);
         const sycl::range<3> block_dims(1, 1, work_group_size);
         stream->submit([&](sycl::handler& cgh) {
@@ -860,6 +860,158 @@ void ggml_sycl_op_rms_norm_fused(ggml_backend_sycl_context & ctx, ggml_tensor * 
     rms_norm_mul_f32_sycl(src0_dd, mul_dd, dst_dd, ne00, ne01, ne02, ne03,
         s00, s01, s02, s03, d00, d01, d02, d03,
         mul_s01, mul_s02, mul_s03, mul_nrows, mul_nchannels, mul_nsamples, eps, main_stream, ctx.device);
+}
+
+template <bool is_silu, int block_size>
+static void rms_norm_mul_gate_f32_vec4(
+        const float * __restrict__ x,
+        const float * __restrict__ mul,
+        const float * __restrict__ gate,
+        float * __restrict__ dst,
+        const int ncols,
+        const int nrows,
+        const int nchannels,
+        const int nsamples,
+        const int64_t x_s1, const int64_t x_s2, const int64_t x_s3,
+        const int64_t m_s1, const int64_t m_s2, const int64_t m_s3,
+        const int m_nrows, const int m_nchannels, const int m_nsamples,
+        const int64_t g_s1, const int64_t g_s2, const int64_t g_s3,
+        const float eps,
+        queue_ptr stream) {
+    const int ncols4 = ncols / 4;
+    const sycl::range<3> global_dims(nsamples, nchannels, (size_t) nrows * block_size);
+    const sycl::range<3> block_dims(1, 1, block_size);
+
+    stream->parallel_for(
+        sycl::nd_range<3>(global_dims, block_dims),
+        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+            const int sample  = item_ct1.get_group(0);
+            const int channel = item_ct1.get_group(1);
+            const int row     = item_ct1.get_group(2);
+            const int tid     = item_ct1.get_local_id(2);
+
+            const int64_t row_flat = ((int64_t) sample * nchannels + channel) * nrows + row;
+            const sycl::float4 * xc = reinterpret_cast<const sycl::float4 *>(x + sample * x_s3 + channel * x_s2 + row * x_s1);
+            const sycl::float4 * gc = reinterpret_cast<const sycl::float4 *>(gate + sample * g_s3 + channel * g_s2 + row * g_s1);
+            sycl::float4 *       dc = reinterpret_cast<sycl::float4 *>(dst + row_flat * ncols);
+
+            const int mr = (m_nrows == 1) ? 0 : (row % m_nrows);
+            const int mc = (m_nchannels == 1) ? 0 : (channel % m_nchannels);
+            const int ms = (m_nsamples == 1) ? 0 : (sample % m_nsamples);
+            const sycl::float4 * mul4 = reinterpret_cast<const sycl::float4 *>(mul + ms * m_s3 + mc * m_s2 + mr * m_s1);
+
+            const auto act = [](float v) {
+                const float t = sycl::native::exp(-sycl::fabs(v));
+                const float s = (v >= 0.0f ? 1.0f : t) / (1.0f + t);
+                if constexpr (is_silu) {
+                    return v == -INFINITY ? 0.0f : v * s;
+                } else {
+                    return s;
+                }
+            };
+
+            if constexpr (block_size == WARP_SIZE) {
+                constexpr int max_steps = 2;
+                sycl::float4 xs[max_steps];
+                sycl::float4 ws[max_steps];
+                float tmp = 0.0f;
+#pragma unroll
+                for (int k = 0; k < max_steps; ++k) {
+                    const int idx = tid + k * block_size;
+                    if (idx < ncols4) {
+                        xs[k] = xc[idx];
+                        ws[k] = mul4[idx];
+                        tmp += xs[k].x() * xs[k].x() + xs[k].y() * xs[k].y() +
+                               xs[k].z() * xs[k].z() + xs[k].w() * xs[k].w();
+                    }
+                }
+                tmp = sycl::reduce_over_group(item_ct1.get_sub_group(), tmp, sycl::plus<float>());
+                const float scale = sycl::rsqrt(tmp / (float) ncols + eps);
+#pragma unroll
+                for (int k = 0; k < max_steps; ++k) {
+                    const int idx = tid + k * block_size;
+                    if (idx < ncols4) {
+                        const sycl::float4 g4 = gc[idx];
+                        dc[idx] = sycl::float4(
+                            (scale * xs[k].x() * ws[k].x()) * act(g4.x()),
+                            (scale * xs[k].y() * ws[k].y()) * act(g4.y()),
+                            (scale * xs[k].z() * ws[k].z()) * act(g4.z()),
+                            (scale * xs[k].w() * ws[k].w()) * act(g4.w()));
+                    }
+                }
+            } else {
+                float tmp = 0.0f;
+                for (int idx = tid; idx < ncols4; idx += block_size) {
+                    const sycl::float4 xv = xc[idx];
+                    tmp += xv.x() * xv.x() + xv.y() * xv.y() + xv.z() * xv.z() + xv.w() * xv.w();
+                }
+                tmp = sycl::reduce_over_group(item_ct1.get_group(), tmp, sycl::plus<float>());
+                const float scale = sycl::rsqrt(tmp / (float) ncols + eps);
+
+                for (int idx = tid; idx < ncols4; idx += block_size) {
+                    const sycl::float4 xs = xc[idx];
+                    const sycl::float4 ws = mul4[idx];
+                    const sycl::float4 g4 = gc[idx];
+                    dc[idx] = sycl::float4(
+                        (scale * xs.x() * ws.x()) * act(g4.x()),
+                        (scale * xs.y() * ws.y()) * act(g4.y()),
+                        (scale * xs.z() * ws.z()) * act(g4.z()),
+                        (scale * xs.w() * ws.w()) * act(g4.w()));
+                }
+            }
+        });
+}
+
+void ggml_sycl_op_rms_norm_mul_gate(ggml_backend_sycl_context & ctx, const ggml_tensor * rms_norm,
+                                    const ggml_tensor * norm_w, const ggml_tensor * gate,
+                                    ggml_unary_op gate_op, ggml_tensor * dst) {
+    const ggml_tensor * x = rms_norm->src[0];
+    float eps = 0.0f;
+    memcpy(&eps, rms_norm->op_params, sizeof(float));
+    GGML_ASSERT(eps >= 0.0f);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && norm_w->type == GGML_TYPE_F32 &&
+                gate->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->ne[0] % 4 == 0 && x->ne[0] <= 1024);
+    GGML_ASSERT(gate_op == GGML_UNARY_OP_SILU || gate_op == GGML_UNARY_OP_SIGMOID);
+
+    dpct::queue_ptr main_stream = ctx.stream();
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+
+    const int     ncols     = (int) x->ne[0];
+    const int     nrows     = (int) x->ne[1];
+    const int     nchannels = (int) x->ne[2];
+    const int     nsamples  = (int) x->ne[3];
+    const int64_t x_s1      = x->nb[1] / sizeof(float);
+    const int64_t x_s2      = x->nb[2] / sizeof(float);
+    const int64_t x_s3      = x->nb[3] / sizeof(float);
+    const int64_t m_s1      = norm_w->nb[1] / sizeof(float);
+    const int64_t m_s2      = norm_w->nb[2] / sizeof(float);
+    const int64_t m_s3      = norm_w->nb[3] / sizeof(float);
+    const int64_t g_s1      = gate->nb[1] / sizeof(float);
+    const int64_t g_s2      = gate->nb[2] / sizeof(float);
+    const int64_t g_s3      = gate->nb[3] / sizeof(float);
+
+    const auto launch = [&](auto silu_c) {
+        constexpr bool is_silu = decltype(silu_c)::value;
+        if (ncols / 4 <= 2 * WARP_SIZE) {
+            rms_norm_mul_gate_f32_vec4<is_silu, WARP_SIZE>(
+                (const float *) x->data, (const float *) norm_w->data, (const float *) gate->data, (float *) dst->data,
+                ncols, nrows, nchannels, nsamples, x_s1, x_s2, x_s3,
+                m_s1, m_s2, m_s3, (int) norm_w->ne[1], (int) norm_w->ne[2], (int) norm_w->ne[3],
+                g_s1, g_s2, g_s3, eps, main_stream);
+        } else {
+            rms_norm_mul_gate_f32_vec4<is_silu, 256>(
+                (const float *) x->data, (const float *) norm_w->data, (const float *) gate->data, (float *) dst->data,
+                ncols, nrows, nchannels, nsamples, x_s1, x_s2, x_s3,
+                m_s1, m_s2, m_s3, (int) norm_w->ne[1], (int) norm_w->ne[2], (int) norm_w->ne[3],
+                g_s1, g_s2, g_s3, eps, main_stream);
+        }
+    };
+    if (gate_op == GGML_UNARY_OP_SILU) {
+        launch(std::true_type{});
+    } else {
+        launch(std::false_type{});
+    }
 }
 
 void ggml_sycl_op_rms_norm_fused_add(ggml_backend_sycl_context & ctx, ggml_tensor * dst,

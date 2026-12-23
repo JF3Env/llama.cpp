@@ -2197,7 +2197,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 GGML_ASSERT(n_tokens <= n_batch_tgt && "the target batch exceeds the h_nextn device buffer");
                 for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                     if (i_batch_beg[seq_id] >= 0) {
+                        if (batch_in.tokens[i_batch_beg[seq_id]].pos[0] == 0) {
+                            std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
+                        }
                         llama_set_embeddings_nextn_rows(ctx_tgt, n_batch_tgt + seq_id, 1, pending_h[seq_id].data());
+                    }
+                }
+            } else {
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    if (i_batch_beg[seq_id] >= 0 && batch_in.tokens[i_batch_beg[seq_id]].pos[0] == 0) {
+                        std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
                     }
                 }
             }

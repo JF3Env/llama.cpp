@@ -56,7 +56,6 @@ static void soft_max_f32(const float *         x,
                                : block_size_template;
     const int nthreads = block_size;
     const int nwarps = nthreads / WARP_SIZE;
-    const size_t nreduce = nwarps / WARP_SIZE;
 
     const int tid = item_ct1.get_local_id(2);
 
@@ -85,8 +84,8 @@ static void soft_max_f32(const float *         x,
 
     float * buf_iw = (float *) dpct_local;
 
-    // shared memory buffer to cache values between iterations:
-    float *vals = use_shared ? buf_iw + sycl::max(nwarps, WARP_SIZE) : dst;
+    // shared memory buffer to cache values between iterations (2*max for max+sum without clearing barriers):
+    float *vals = use_shared ? buf_iw + 2 * sycl::max(nwarps, WARP_SIZE) : dst;
     float max_val = sinks ? sinks[i02] : -INFINITY;
 #pragma unroll
     for (int col0 = 0; col0 < ncols; col0 += block_size) {
@@ -130,26 +129,18 @@ static void soft_max_f32(const float *         x,
         tmp += val;
         vals[col] = val;
     }
-    // find the sum of exps in the block
+    // find the sum of exps in the block (stored in upper half of buf_iw so only one barrier is needed)
     tmp = warp_reduce_sum<WARP_SIZE>(tmp);
     if (block_size > WARP_SIZE) {
-        sycl::group_barrier(item_ct1.get_group());
-        if (warp_id == 0) {
-            buf_iw[lane_id] = 0.0f;
-            for (size_t i = 1; i < nreduce; i += 1) {
-                buf_iw[lane_id + i * WARP_SIZE] = 0.f;
-            }
-        }
-        sycl::group_barrier(item_ct1.get_group());
-
+        const int iw_off = sycl::max(nwarps, WARP_SIZE);
         if (lane_id == 0) {
-            buf_iw[warp_id] = tmp;
+            buf_iw[iw_off + warp_id] = tmp;
         }
         sycl::group_barrier(item_ct1.get_group());
 
-        tmp = buf_iw[lane_id];
-        for (size_t i = 1; i < nreduce; i += 1) {
-            tmp += buf_iw[lane_id + i * WARP_SIZE];
+        tmp = 0.0f;
+        for (int i = lane_id; i < nwarps; i += WARP_SIZE) {
+            tmp += buf_iw[iw_off + i];
         }
         tmp = warp_reduce_sum<WARP_SIZE>(tmp);
     }
@@ -269,18 +260,19 @@ static void soft_max_f32_sycl(const float *x, const T *mask,
 
     const dpct::dim3 block_dims(nth, 1, 1);
     const dpct::dim3 block_nums(params.ne01, params.ne02, params.ne03);
+    const size_t nbytes_iw = 2 * std::max<size_t>(nth / WARP_SIZE, WARP_SIZE) * sizeof(float);
     const size_t nbytes_shared =
-        (GGML_PAD(ncols_x, WARP_SIZE) + WARP_SIZE) * sizeof(float);
+        GGML_PAD(ncols_x, WARP_SIZE) * sizeof(float) + nbytes_iw;
 
     const int id       = get_current_device_id();
     const size_t smpbo = ggml_sycl_info().devices[id].smpbo;
 
-    if (nbytes_shared <= smpbo && ncols_x <= max_block_size) {
+    if (nbytes_shared <= smpbo) {
         launch_soft_max_kernels<32, 64, 128, 256, 512, 1024, 2048, 4096>(
             x, mask, sinks, dst, params, stream, block_dims, block_nums,
             nbytes_shared);
     } else {
-        const size_t nbytes_shared_low = WARP_SIZE * sizeof(float);
+        const size_t nbytes_shared_low = nbytes_iw;
 
         stream->submit([&](sycl::handler &cgh) {
             sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(

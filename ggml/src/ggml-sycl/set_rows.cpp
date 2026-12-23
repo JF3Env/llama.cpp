@@ -71,6 +71,77 @@ static void set_rows_sycl_q(const char * __restrict__ src0_d,
                             queue_ptr     stream) {
     const int64_t total_blocks = (ne00 * ne01 * ne02 * ne03) / qk;
     constexpr int block_size   = 256;
+    if constexpr (std::is_same_v<blockType, block_q8_0> && qk == QK8_0 && WARP_SIZE == 16) {
+        if (nb00 == sizeof(TIn) && total_blocks > 0 && ne00 * ne01 * ne02 * ne03 <= INT32_MAX) {
+            const int64_t total_threads = total_blocks * WARP_SIZE;
+            const int64_t sg_grid       = ceil_div(total_threads, block_size);
+            const bool    can_vec2      = std::is_same_v<TIn, float> &&
+                (((uintptr_t) src0_d | nb01 | nb02 | nb03) & 7u) == 0;
+            const uint32_t u_bpr  = (uint32_t) (ne00 / qk);
+            const uint32_t u_ne01 = (uint32_t) ne01;
+            const uint32_t u_ne02 = (uint32_t) ne02;
+            const uint32_t u_ne11 = (uint32_t) ne11;
+            const uint32_t u_ne12 = (uint32_t) ne12;
+            const uint32_t u_tot  = (uint32_t) total_blocks;
+
+            stream->parallel_for(
+                sycl::nd_range<1>(sg_grid * block_size, block_size),
+                [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                    const uint32_t gid = (uint32_t) item_ct1.get_global_linear_id();
+                    const uint32_t i   = gid / WARP_SIZE;
+                    if (i >= u_tot) {
+                        return;
+                    }
+                    const auto     sg         = item_ct1.get_sub_group();
+                    const int      lane       = item_ct1.get_local_id(0) & (WARP_SIZE - 1);
+                    const uint32_t blk_in_row = i % u_bpr;
+                    const uint32_t row_flat   = i / u_bpr;
+                    const uint32_t i01        = row_flat % u_ne01;
+                    const uint32_t chan_flat  = row_flat / u_ne01;
+                    const uint32_t i02        = chan_flat % u_ne02;
+                    const uint32_t i03        = chan_flat / u_ne02;
+                    const uint32_t i12        = i03 % u_ne12;
+                    const uint32_t i11        = i02 % u_ne11;
+                    const uint32_t i10        = i01;
+                    const size_t   src_offset = calculate_offset<3>({ nb01, nb02, nb03 }, { i01, i02, i03 });
+                    const char *   src_block  = src0_d + src_offset + (size_t) blk_in_row * qk * sizeof(TIn);
+                    const size_t   src1_offset = calculate_offset<3>({ nb10, nb11, nb12 }, { i10, i11, i12 });
+                    const int64_t  dst_row    = src1_d[src1_offset / sizeof(TIdx)];
+                    const size_t   dst_offset =
+                        calculate_offset<3>({ nb1, nb2, nb3 }, { dst_row, i02, i03 }) +
+                        (size_t) blk_in_row * sizeof(blockType);
+                    block_q8_0 * blk = reinterpret_cast<block_q8_0 *>(reinterpret_cast<char *>(dst_d) + dst_offset);
+
+                    float v0, v1;
+                    if (can_vec2) {
+                        const sycl::float2 v2 = reinterpret_cast<const sycl::float2 *>(src_block)[lane];
+                        v0 = v2.x();
+                        v1 = v2.y();
+                    } else {
+                        const TIn * src_t = reinterpret_cast<const TIn *>(src_block);
+                        v0 = (float) src_t[lane * 2 + 0];
+                        v1 = (float) src_t[lane * 2 + 1];
+                    }
+                    float amax = sycl::fmax(sycl::fabs(v0), sycl::fabs(v1));
+                    amax       = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
+                    const float d  = div_correctly_rounded(amax, 127.0f);
+                    const float id = amax != 0.0f ? div_correctly_rounded(127.0f, amax) : 0.0f;
+                    if (lane == 0) {
+                        blk->d = d;
+                    }
+                    const int8_t iq0 = static_cast<int8_t>((int) sycl::rint(v0 * id));
+                    const int8_t iq1 = static_cast<int8_t>((int) sycl::rint(v1 * id));
+                    reinterpret_cast<uint16_t *>(blk->qs)[lane] =
+                        static_cast<uint16_t>(static_cast<uint8_t>(iq0)) |
+                        (static_cast<uint16_t>(static_cast<uint8_t>(iq1)) << 8);
+                });
+            GGML_UNUSED(ne10);
+            GGML_UNUSED(ne13);
+            GGML_UNUSED(nb13);
+            return;
+        }
+    }
+
     const int64_t grid_size    = ceil_div(total_blocks, block_size);
 
     stream->parallel_for(sycl::nd_range<1>(grid_size * block_size, block_size), [=](sycl::nd_item<1> item_ct1) {
@@ -592,5 +663,134 @@ void ggml_sycl_op_set_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
         } else {
             set_rows_sycl<float, int32_t>(ctx, src0, src1, dst);
         }
+    }
+}
+
+void ggml_sycl_op_set_rows_concat_fill(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
+                                       float fill_val, int64_t n_fill, const ggml_tensor * idxs,
+                                       ggml_tensor * dst) {
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
+
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && idxs->type == GGML_TYPE_I64);
+    GGML_ASSERT(dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_Q8_0);
+
+    const float *   src0_d = static_cast<const float *>(src0->data);
+    const int64_t * idxs_d = static_cast<const int64_t *>(idxs->data);
+    const int64_t   n_src  = src0->ne[0];
+    const int64_t   n_rows = src0->ne[1];
+    const int64_t   n_tot  = n_src + n_fill;
+    const int64_t   s01    = src0->nb[1] / sizeof(float);
+    const size_t    nb1    = dst->nb[1];
+
+    queue_ptr stream = ctx.stream();
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+
+    constexpr int block_size = 256;
+    if (dst->type == GGML_TYPE_F16) {
+        sycl::half *      dst_d      = static_cast<sycl::half *>(dst->data);
+        const int64_t     s1         = nb1 / sizeof(sycl::half);
+        const int64_t     total      = n_rows * n_tot;
+        const int64_t     num_blocks = ceil_div(total, block_size);
+        const sycl::half  fill_h     = sycl::half(fill_val);
+        stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(num_blocks * block_size), sycl::range<1>(block_size)),
+            [=](sycl::nd_item<1> item_ct1) {
+                const int64_t idx = item_ct1.get_global_linear_id();
+                if (idx >= total) {
+                    return;
+                }
+                const int64_t row     = idx / n_tot;
+                const int64_t col     = idx - row * n_tot;
+                const int64_t dst_row = idxs_d[row];
+                dst_d[dst_row * s1 + col] = (col < n_src) ? sycl::half(src0_d[row * s01 + col]) : fill_h;
+            });
+    } else {
+        GGML_ASSERT(n_src % QK8_0 == 0 && n_fill % QK8_0 == 0 && nb1 % sizeof(block_q8_0) == 0);
+        char *         dst_d      = static_cast<char *>(dst->data);
+        const int64_t  n_b_src    = n_src / QK8_0;
+        const int64_t  n_b_tot    = n_tot / QK8_0;
+        const int64_t  total      = n_rows * n_b_tot;
+        const float    d_fill     = std::fabs(fill_val) / 127.0f;
+        const int8_t   q_fill     = fill_val == 0.0f ? 0 : (fill_val > 0.0f ? 127 : -127);
+        const sycl::half d_fill_h = sycl::half(d_fill);
+
+        if constexpr (WARP_SIZE == 16 && QK8_0 == 32) {
+            if (total > 0 && total <= INT32_MAX / WARP_SIZE) {
+                const uint32_t u_tot      = (uint32_t) total;
+                const uint32_t u_b_tot    = (uint32_t) n_b_tot;
+                const uint32_t u_b_src    = (uint32_t) n_b_src;
+                const int64_t  sg_grid    = ceil_div(total * WARP_SIZE, block_size);
+                const bool     can_vec2   = (((uintptr_t) src0_d | src0->nb[1]) & 7u) == 0;
+                const uint16_t q_fill_u16 = static_cast<uint16_t>(static_cast<uint8_t>(q_fill)) * 0x0101u;
+
+                stream->parallel_for(
+                    sycl::nd_range<1>(sycl::range<1>(sg_grid * block_size), sycl::range<1>(block_size)),
+                    [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                        const uint32_t b_idx = (uint32_t) item_ct1.get_global_linear_id() / WARP_SIZE;
+                        if (b_idx >= u_tot) {
+                            return;
+                        }
+                        const auto     sg      = item_ct1.get_sub_group();
+                        const int      lane    = item_ct1.get_local_id(0) & (WARP_SIZE - 1);
+                        const uint32_t row     = b_idx / u_b_tot;
+                        const uint32_t b       = b_idx - row * u_b_tot;
+                        const int64_t  dst_row = idxs_d[row];
+                        block_q8_0 *   dst_blk = reinterpret_cast<block_q8_0 *>(dst_d + dst_row * nb1) + b;
+                        if (b < u_b_src) {
+                            const float * src_blk = src0_d + (size_t) row * s01 + (size_t) b * QK8_0;
+                            float v0, v1;
+                            if (can_vec2) {
+                                const sycl::float2 v2 = reinterpret_cast<const sycl::float2 *>(src_blk)[lane];
+                                v0 = v2.x();
+                                v1 = v2.y();
+                            } else {
+                                v0 = src_blk[lane * 2 + 0];
+                                v1 = src_blk[lane * 2 + 1];
+                            }
+                            float amax = sycl::fmax(sycl::fabs(v0), sycl::fabs(v1));
+                            amax       = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
+                            const float d  = div_correctly_rounded(amax, 127.0f);
+                            const float id = amax != 0.0f ? div_correctly_rounded(127.0f, amax) : 0.0f;
+                            if (lane == 0) {
+                                dst_blk->d = d;
+                            }
+                            const int8_t iq0 = static_cast<int8_t>((int) sycl::rint(v0 * id));
+                            const int8_t iq1 = static_cast<int8_t>((int) sycl::rint(v1 * id));
+                            reinterpret_cast<uint16_t *>(dst_blk->qs)[lane] =
+                                static_cast<uint16_t>(static_cast<uint8_t>(iq0)) |
+                                (static_cast<uint16_t>(static_cast<uint8_t>(iq1)) << 8);
+                        } else {
+                            if (lane == 0) {
+                                dst_blk->d = d_fill_h;
+                            }
+                            reinterpret_cast<uint16_t *>(dst_blk->qs)[lane] = q_fill_u16;
+                        }
+                    });
+                return;
+            }
+        }
+
+        const int64_t num_blocks = ceil_div(total, block_size);
+        stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(num_blocks * block_size), sycl::range<1>(block_size)),
+            [=](sycl::nd_item<1> item_ct1) {
+                const int64_t b_idx = item_ct1.get_global_linear_id();
+                if (b_idx >= total) {
+                    return;
+                }
+                const int64_t row     = b_idx / n_b_tot;
+                const int64_t b       = b_idx - row * n_b_tot;
+                const int64_t dst_row = idxs_d[row];
+                block_q8_0 *  dst_blk = reinterpret_cast<block_q8_0 *>(dst_d + dst_row * nb1) + b;
+                if (b < n_b_src) {
+                    cpy_blck_f32_q8_0(reinterpret_cast<const char *>(src0_d + row * s01 + b * QK8_0),
+                                      reinterpret_cast<char *>(dst_blk));
+                } else {
+                    dst_blk->d = d_fill_h;
+                    for (int k = 0; k < QK8_0; ++k) {
+                        dst_blk->qs[k] = q_fill;
+                    }
+                }
+            });
     }
 }

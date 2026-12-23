@@ -2988,6 +2988,11 @@ static bool llama_sampler_penalties_backend_init(
         uint32_t                     n_outputs_max_per_seq) {
     auto * sctx = (llama_sampler_penalties *) smpl->ctx;
 
+    if (sctx->is_disabled()) {
+        sctx->init(true);
+        return true;
+    }
+
     if (n_outputs_max_per_seq > 1) {
         sctx->init(false);
         return false;

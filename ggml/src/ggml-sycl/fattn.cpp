@@ -141,6 +141,10 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     const ggml_tensor * sinks = dst->src[4];
     const bool bias_indexed = ggml_flash_attn_ext_bias_is_indexed(dst);
 
+    if (dst->src[5] != nullptr) {
+        return ggml_sycl_flash_attn_ext_dpas_supported(device, dst) ? BEST_FATTN_KERNEL_DPAS : BEST_FATTN_KERNEL_NONE;
+    }
+
     const int gqa_ratio = Q->ne[2] / K->ne[2];
     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
 
@@ -476,6 +480,9 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
     if (!Q || !K || !V) {
+        return extra;
+    }
+    if (dst->src[5] != nullptr) {
         return extra;
     }
 

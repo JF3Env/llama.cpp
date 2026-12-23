@@ -48,7 +48,7 @@ static inline void softmax_warp_inplace(float (&vals)[experts_per_thread], const
         const int  idx    = lane + i * WARP_SIZE;
         const bool active = !use_limit || (idx < limit);
         if (active) {
-            const float val = sycl::exp(vals[i] - max_val);
+            const float val = sycl::native::exp(vals[i] - max_val);
             vals[i]         = val;
             sum += val;
         } else {
@@ -73,7 +73,9 @@ static inline void sigmoid_warp_inplace(float (&vals)[experts_per_thread], const
     for (int i = 0; i < experts_per_thread; i++) {
         const int  idx    = lane + i * WARP_SIZE;
         const bool active = !use_limit || (idx < limit);
-        vals[i]           = active ? 1.f / (1.f + sycl::exp(-vals[i])) : -INFINITY;
+        const float v     = vals[i];
+        const float t     = sycl::native::exp(-sycl::fabs(v));
+        vals[i]           = active ? (v >= 0.0f ? 1.0f : t) / (1.0f + t) : -INFINITY;
     }
 }
 
@@ -137,9 +139,65 @@ static void topk_moe_kernel(const float * __restrict__ logits,
         }
     }
 
-    // each thread now holds either a portion of the softmax distribution or the raw logits. Do the
-    // argmax reduce over n_expert_used, each time marking the selected expert as -inf to exclude it
-    // from the next iteration.
+    const sycl::sub_group sg = item_ct1.get_sub_group();
+
+    if (n_expert_used <= WARP_SIZE) {
+        // Hold selected weights in one register per lane so no array spill occurs at n_experts=256.
+        float wt_sum = 0.f;
+        float out_w  = 0.f;
+
+        for (int k = 0; k < n_expert_used; k++) {
+            float max_val    = wt[0];
+            int   max_expert = lane;
+#pragma unroll
+            for (int i = 1; i < experts_per_thread; i++) {
+                const int expert = lane + i * WARP_SIZE;
+                if ((n_experts % WARP_SIZE == 0 || expert < n_experts) && wt[i] > max_val) {
+                    max_val    = wt[i];
+                    max_expert = expert;
+                }
+            }
+#pragma unroll
+            for (int mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {
+                const float val    = dpct::permute_sub_group_by_xor(sg, max_val, mask);
+                const int   expert = dpct::permute_sub_group_by_xor(sg, max_expert, mask);
+                if (val > max_val || (val == max_val && expert < max_expert)) {
+                    max_val    = val;
+                    max_expert = expert;
+                }
+            }
+
+            const bool match_expert = (max_expert & (WARP_SIZE - 1)) == lane;
+            const int  target_blk   = max_expert / WARP_SIZE;
+#pragma unroll
+            for (int i = 0; i < experts_per_thread; i++) {
+                wt[i] = (match_expert && i == target_blk) ? -INFINITY : wt[i];
+            }
+            if (lane == 0) {
+                ids[k] = max_expert;
+            }
+            if (config.with_norm) {
+                wt_sum += max_val;
+            }
+            if (lane == k) {
+                out_w = max_val;
+            }
+        }
+
+        if (config.with_norm) {
+            wt_sum = sycl::fmax(wt_sum, clamp_val);
+            out_w *= (1.0f / wt_sum);
+        }
+        if (config.delayed_softmax) {
+            float ow[1] = { out_w };
+            softmax_warp_inplace<1, true>(ow, n_expert_used, lane);
+            out_w = ow[0];
+        }
+        if (lane < n_expert_used) {
+            weights[lane] = out_w * scale_val;
+        }
+        return;
+    }
 
     float wt_sum = 0.f;
     float output_weights[experts_per_thread];
@@ -147,8 +205,6 @@ static void topk_moe_kernel(const float * __restrict__ logits,
     for (int i = 0; i < experts_per_thread; i++) {
         output_weights[i] = 0.f;
     }
-
-    const sycl::sub_group sg = item_ct1.get_sub_group();
 
     for (int k = 0; k < n_expert_used; k++) {
         float max_val    = wt[0];
@@ -171,16 +227,28 @@ static void topk_moe_kernel(const float * __restrict__ logits,
             }
         }
 
-        if ((max_expert & (WARP_SIZE - 1)) == lane) {
-            wt[max_expert / WARP_SIZE] = -INFINITY;
+        const bool match_expert = (max_expert & (WARP_SIZE - 1)) == lane;
+        const int  target_blk   = max_expert / WARP_SIZE;
+#pragma unroll
+        for (int i = 0; i < experts_per_thread; i++) {
+            wt[i] = (match_expert && i == target_blk) ? -INFINITY : wt[i];
         }
-        if ((k & (WARP_SIZE - 1)) == lane) {
-            output_weights[k / WARP_SIZE] = max_val;
-        }
-        if ((max_expert & (WARP_SIZE - 1)) == lane) {
+        if (match_expert) {
             ids[k] = max_expert;
             if (config.with_norm) {
                 wt_sum += max_val;
+            }
+        }
+        const bool match_k = (k & (WARP_SIZE - 1)) == lane;
+        if constexpr (experts_per_thread == 1) {
+            if (match_k) {
+                output_weights[0] = max_val;
+            }
+        } else {
+            const int k_blk = k / WARP_SIZE;
+#pragma unroll
+            for (int i = 0; i < experts_per_thread; i++) {
+                output_weights[i] = (match_k && i == k_blk) ? max_val : output_weights[i];
             }
         }
     }
@@ -208,9 +276,139 @@ static void topk_moe_kernel(const float * __restrict__ logits,
     }
 }
 
+template <int n_experts, bool aligned16>
+static void topk_moe_softmax_norm_fast_kernel(const float * __restrict__ logits,
+                                              float * __restrict__       weights,
+                                              int32_t * __restrict__     ids,
+                                              const int                  n_rows,
+                                              const int                  n_expert_used,
+                                              const float                scale_val) {
+    auto      item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<1>();
+    const int row      = item_ct1.get_group(0);
+    if (row >= n_rows) {
+        return;
+    }
+    constexpr int experts_per_thread = n_experts / WARP_SIZE;
+    const int     lane               = item_ct1.get_local_id(0);
+
+    logits  += (size_t) n_experts * row;
+    weights += (size_t) n_expert_used * row;
+    ids     += (size_t) n_experts * row;
+
+    float wt[experts_per_thread];
+    if constexpr (aligned16 && (experts_per_thread % 4 == 0)) {
+        const sycl::float4 * l4 = reinterpret_cast<const sycl::float4 *>(logits);
+#pragma unroll
+        for (int v = 0; v < experts_per_thread / 4; ++v) {
+            const sycl::float4 ld = l4[v * WARP_SIZE + lane];
+            wt[v * 4 + 0] = sycl::isnan(ld.x()) ? -FLT_MAX : ld.x();
+            wt[v * 4 + 1] = sycl::isnan(ld.y()) ? -FLT_MAX : ld.y();
+            wt[v * 4 + 2] = sycl::isnan(ld.z()) ? -FLT_MAX : ld.z();
+            wt[v * 4 + 3] = sycl::isnan(ld.w()) ? -FLT_MAX : ld.w();
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < experts_per_thread; ++i) {
+            const float ld = logits[i * WARP_SIZE + lane];
+            wt[i]          = sycl::isnan(ld) ? -FLT_MAX : ld;
+        }
+    }
+
+    const sycl::sub_group sg = item_ct1.get_sub_group();
+    // Skip full-row softmax when clamp_val <= n_expert_used / n_experts; exp cancels out on top-K winners.
+    float    out_z  = 0.0f;
+    int32_t  out_id = 0;
+    float    max_z  = -INFINITY;
+
+    for (int k = 0; k < n_expert_used; ++k) {
+        float max_val    = -INFINITY;
+        int   max_expert = n_experts;
+#pragma unroll
+        for (int i = 0; i < experts_per_thread; ++i) {
+            const float v = wt[i];
+            const int   e = (aligned16 && (experts_per_thread % 4 == 0))
+                ? ((i >> 2) * WARP_SIZE + lane) * 4 + (i & 3)
+                : (i * WARP_SIZE + lane);
+            if (v > max_val || (v == max_val && e < max_expert)) {
+                max_val    = v;
+                max_expert = e;
+            }
+        }
+#pragma unroll
+        for (int mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {
+            const float val = dpct::permute_sub_group_by_xor(sg, max_val, mask);
+            const int   exp = dpct::permute_sub_group_by_xor(sg, max_expert, mask);
+            if (val > max_val || (val == max_val && exp < max_expert)) {
+                max_val    = val;
+                max_expert = exp;
+            }
+        }
+
+        if (k == 0) {
+            max_z = max_val;
+        }
+        if (lane == k) {
+            out_z  = max_val;
+            out_id = max_expert;
+        }
+        if constexpr (aligned16 && (experts_per_thread % 4 == 0)) {
+            const int max_q = max_expert >> 2;
+            if ((max_q & (WARP_SIZE - 1)) == lane) {
+                const int target_i = (max_q / WARP_SIZE) * 4 + (max_expert & 3);
+#pragma unroll
+                for (int i = 0; i < experts_per_thread; ++i) {
+                    wt[i] = (i == target_i) ? -INFINITY : wt[i];
+                }
+            }
+        } else {
+            const bool match_lane = (max_expert & (WARP_SIZE - 1)) == lane;
+            const int  target_i   = max_expert / WARP_SIZE;
+#pragma unroll
+            for (int i = 0; i < experts_per_thread; ++i) {
+                wt[i] = (match_lane && i == target_i) ? -INFINITY : wt[i];
+            }
+        }
+    }
+
+    const float w_unnorm = (lane < n_expert_used && out_z > -INFINITY && sycl::isfinite(max_z))
+        ? sycl::native::exp(out_z - max_z)
+        : 0.0f;
+    const float w_sum     = sycl::reduce_over_group(sg, w_unnorm, sycl::plus<float>());
+    const float inv_w_sum = (w_sum > 0.0f) ? (1.0f / w_sum) : 0.0f;
+    if (lane < n_expert_used) {
+        ids[lane]     = out_id;
+        weights[lane] = (w_unnorm * inv_w_sum) * scale_val;
+    }
+}
+
 template <int n_experts>
 static void launch_topk_moe(queue_ptr stream, const float * logits, float * weights, int32_t * ids, int n_rows,
                             int n_expert_used, float clamp_val, float scale_val, const topk_moe_config & config) {
+    if constexpr (n_experts >= WARP_SIZE && (n_experts % WARP_SIZE) == 0 && (n_experts / WARP_SIZE) <= 32) {
+        if (!config.use_sigmoid && !config.delayed_softmax && config.with_norm &&
+            n_expert_used >= 1 && n_expert_used <= WARP_SIZE && clamp_val <= (float) n_expert_used / (float) n_experts) {
+            const sycl::range<1> block_dims(WARP_SIZE);
+            const sycl::range<1> block_nums(n_rows);
+            if (((uintptr_t) logits & 15u) == 0) {
+                stream->parallel_for(
+                    sycl::nd_range<1>(block_nums * block_dims, block_dims),
+                    [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                        topk_moe_softmax_norm_fast_kernel<n_experts, true>(
+                            logits, weights, ids, n_rows, n_expert_used, scale_val);
+                        GGML_UNUSED(item_ct1);
+                    });
+            } else {
+                stream->parallel_for(
+                    sycl::nd_range<1>(block_nums * block_dims, block_dims),
+                    [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                        topk_moe_softmax_norm_fast_kernel<n_experts, false>(
+                            logits, weights, ids, n_rows, n_expert_used, scale_val);
+                        GGML_UNUSED(item_ct1);
+                    });
+            }
+            return;
+        }
+    }
     const sycl::range<1> block_dims(WARP_SIZE);
     const sycl::range<1> block_nums(n_rows);
     stream->parallel_for(sycl::nd_range<1>(block_nums * block_dims, block_dims),

@@ -1203,6 +1203,48 @@ void llama_context::synchronize() {
 
     ggml_backend_sched_synchronize(sched.get());
 
+    if (!draft_raw_logits_ranges.empty()) {
+        const size_t n_vocab = (size_t) model.vocab.n_tokens();
+        const size_t v_draft = model.output_draft_map.size();
+        for (const auto & [beg, end] : draft_raw_logits_ranges) {
+            for (int64_t r = beg; r < end; ++r) {
+                float * dst_row = logits.data + (size_t) r * n_vocab;
+                const float * src_row = draft_logits_buf.data() + (size_t) r * v_draft;
+                std::fill(dst_row, dst_row + n_vocab, -INFINITY);
+                for (size_t j = 0; j < v_draft; ++j) {
+                    dst_row[model.output_draft_map[j]] = src_row[j];
+                }
+            }
+        }
+        draft_raw_logits_ranges.clear();
+    }
+
+    if (!draft_remap_ranges.empty()) {
+        const size_t n_vocab = (size_t) model.vocab.n_tokens();
+        const int32_t v_draft = (int32_t) model.output_draft_map.size();
+        for (const auto & [beg, end] : draft_remap_ranges) {
+            for (int64_t r = beg; r < end; ++r) {
+                if (sampling.sampled.has_data() && (size_t) r < sampling.sampled.size) {
+                    const int32_t id = sampling.sampled.data[r];
+                    if (id >= 0 && id < v_draft) {
+                        sampling.sampled.data[r] = model.output_draft_map[id];
+                    }
+                }
+                if (sampling.candidates.has_data() && (size_t) r < sampling.candidates_count.size()) {
+                    const size_t cnt = sampling.candidates_count[r];
+                    llama_token * row_cands = sampling.candidates.data + (size_t) r * n_vocab;
+                    for (size_t c = 0; c < cnt; ++c) {
+                        const int32_t id = row_cands[c];
+                        if (id >= 0 && id < v_draft) {
+                            row_cands[c] = model.output_draft_map[id];
+                        }
+                    }
+                }
+            }
+        }
+        draft_remap_ranges.clear();
+    }
+
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
     // this should only happen when using batch size 1 to evaluate a batch
@@ -2552,6 +2594,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
     const uint32_t n_outputs_all = balloc->get_n_outputs();
 
+    draft_raw_logits_ranges.clear();
+    draft_remap_ranges.clear();
+    if (!model.output_draft_map.empty() && logits.data && n_outputs_all > 0) {
+        draft_logits_buf.resize((size_t) n_outputs_all * model.output_draft_map.size());
+    }
+
     if (output_all) {
         // require that all tokens are output
         if (n_outputs_all != n_tokens_all) {
@@ -2782,7 +2830,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                if (!model.output_draft_map.empty() && t_logits->ne[0] == (int64_t) model.output_draft_map.size() && t_logits->ne[0] != n_vocab) {
+                    const int64_t v_draft = t_logits->ne[0];
+                    ggml_backend_tensor_get_async(backend_res, t_logits, draft_logits_buf.data() + n_outputs_prev * v_draft, 0, n_outputs * v_draft * sizeof(float));
+                    draft_raw_logits_ranges.emplace_back(n_outputs_prev, n_outputs_prev + n_outputs);
+                } else {
+                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                }
             }
         }
 
@@ -2887,6 +2941,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
             copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
             copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+            if (n_outputs > 0 && t_logits && !model.output_draft_map.empty() &&
+                t_logits->ne[0] == (int64_t) model.output_draft_map.size() && t_logits->ne[0] != n_vocab) {
+                draft_remap_ranges.emplace_back(n_outputs_prev, n_outputs_prev + n_outputs);
+            }
         }
 
         n_outputs_prev += n_outputs;
@@ -3177,6 +3235,9 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
 }
 
 void llama_context::output_reorder() {
+    if (!draft_raw_logits_ranges.empty() || !draft_remap_ranges.empty()) {
+        synchronize();
+    }
     const uint64_t n_vocab     = model.vocab.n_tokens();
     const uint64_t n_embd      = model.hparams.n_embd;
     const uint64_t n_embd_out  = model.hparams.n_embd_out();

@@ -217,6 +217,75 @@ static void kernel_ssm_conv_tiled(
     }
 }
 
+// Channel-major fast path for d_conv=4, small n_t: zero 64-bit div/mod, float4 weight load, coalesced stores.
+template <bool FUSED>
+static void kernel_ssm_conv_chmajor4(
+    queue & q,
+    const float * src_data,
+    const float * weights,
+    float * dst_data,
+    int d_inner,
+    int n_t,
+    int n_s,
+    int src_stride_inner,
+    int src_stride_seq,
+    int dst_stride_token,
+    int dst_stride_seq,
+    bool apply_silu,
+    const float * bias) {
+    constexpr int wg_size = 256;
+    const size_t  gx      = ((size_t) d_inner + wg_size - 1) / wg_size * wg_size;
+    const bool    w_vec4  = (((uintptr_t) weights & 15u) == 0);
+
+    if constexpr (FUSED) {
+        q.parallel_for(nd_range<2>({ (size_t) n_s, gx }, { 1, wg_size }), [=](nd_item<2> it) {
+            const int seq     = (int) it.get_group(0);
+            const int channel = (int) it.get_global_id(1);
+            if (channel >= d_inner) {
+                return;
+            }
+            const float * s = src_data + (size_t) seq * src_stride_seq + (size_t) channel * src_stride_inner;
+            const float * c = weights + (size_t) channel * 4;
+            const sycl::float4 w = w_vec4
+                ? *reinterpret_cast<const sycl::float4 *>(c)
+                : sycl::float4(c[0], c[1], c[2], c[3]);
+            const float b = bias != nullptr ? bias[channel] : 0.0f;
+            float s0 = s[0], s1 = s[1], s2 = s[2];
+            float * dst_base = dst_data + (size_t) seq * dst_stride_seq + (size_t) channel;
+            for (int t = 0; t < n_t; ++t) {
+                const float s3 = s[t + 3];
+                float sumf = s0 * w.x() + s1 * w.y() + s2 * w.z() + s3 * w.w() + b;
+                dst_base[(size_t) t * dst_stride_token] = apply_silu ? op_silu(sumf) : sumf;
+                s0 = s1;
+                s1 = s2;
+                s2 = s3;
+            }
+        });
+    } else {
+        q.parallel_for(nd_range<2>({ (size_t) n_s, gx }, { 1, wg_size }), [=](nd_item<2> it) {
+            const int seq     = (int) it.get_group(0);
+            const int channel = (int) it.get_global_id(1);
+            if (channel >= d_inner) {
+                return;
+            }
+            const float * s = src_data + (size_t) seq * src_stride_seq + (size_t) channel * src_stride_inner;
+            const float * c = weights + (size_t) channel * 4;
+            const sycl::float4 w = w_vec4
+                ? *reinterpret_cast<const sycl::float4 *>(c)
+                : sycl::float4(c[0], c[1], c[2], c[3]);
+            float s0 = s[0], s1 = s[1], s2 = s[2];
+            float * dst_base = dst_data + (size_t) seq * dst_stride_seq + (size_t) channel;
+            for (int t = 0; t < n_t; ++t) {
+                const float s3 = s[t + 3];
+                dst_base[(size_t) t * dst_stride_token] = s0 * w.x() + s1 * w.y() + s2 * w.z() + s3 * w.w();
+                s0 = s1;
+                s1 = s2;
+                s2 = s3;
+            }
+        });
+    }
+}
+
 static void kernel_ssm_conv(
     queue &q,
     const float *src_data,
@@ -254,6 +323,18 @@ static void kernel_ssm_conv(
     }
 
     if (d_conv == 4) {
+        if (n_t >= 1 && n_t <= 8) {
+            if (fused) {
+                kernel_ssm_conv_chmajor4<true>(q, src_data, weights, dst_data, d_inner, n_t, n_s,
+                                               src_stride_inner, src_stride_seq, dst_stride_token,
+                                               dst_stride_seq, apply_silu, bias);
+            } else {
+                kernel_ssm_conv_chmajor4<false>(q, src_data, weights, dst_data, d_inner, n_t, n_s,
+                                                src_stride_inner, src_stride_seq, dst_stride_token,
+                                                dst_stride_seq, apply_silu, bias);
+            }
+            return;
+        }
         if (fused) {
             kernel_ssm_conv_impl<4, true>(q, src_data, weights, dst_data, d_conv, d_inner, n_t, n_s,
                                           ncs, src_stride_inner, src_stride_seq, dst_stride_token,
@@ -476,11 +557,20 @@ bool ggml_sycl_match_conv_window(const ggml_cgraph * cgraph, int node_idx, ggml_
         return false;
     }
 
-    // the window reads state and x, the kernel writes the cache: they must not overlap
+    // the window reads state and x, the kernel writes the cache: allow in-place single-slot
+    // state == dst (post-#30139 build_rs view) where each work-item loads state before storing
     const ggml_tensor * state_base = conv_window_base(state);
     const ggml_tensor * x_base     = conv_window_base(xt);
-    if (state_base == cache || x_base == cache) {
+    if (x_base == cache) {
         return false;
+    }
+    if (state_base == cache) {
+        const ggml_tensor * dst0 = r.cpy[0]->src[1];
+        if (r.n_slots != 1 || state->view_offs != dst0->view_offs ||
+            state->nb[0] != sizeof(float) || state->nb[1] != state_cols * sizeof(float) ||
+            (n_seqs > 1 && state->nb[2] != dst0->nb[1])) {
+            return false;
+        }
     }
 
     // Delayed cache copies must not cross a reader or an input write.
@@ -540,6 +630,116 @@ struct conv_window_slots {
     int     s_idx[GGML_SYCL_CONV_WINDOW_MAX_SLOTS];
     int     n;
 };
+
+// Decode fast path (n_t == 1, single cache slot): scalar registers only, 0 private memory.
+template <bool HAS_BIAS>
+static void kernel_ssm_conv_window_decode_1slot(
+        queue & q, const float * state, const float * x, const float * weights, const float * bias,
+        float * dst, float * cache_dst, int d_inner, int n_s, int s_idx,
+        int64_t st_col, int64_t st_ch, int64_t st_seq,
+        int64_t x_ch, int64_t x_seq, int64_t cache_seq) {
+    constexpr int wg = 256;
+    const size_t total = static_cast<size_t>(n_s) * d_inner;
+    const size_t n_wg  = (total + wg - 1) / wg;
+
+    q.parallel_for(nd_range<1>(range<1>(n_wg * wg), range<1>(wg)), [=](nd_item<1> item) {
+        const size_t gid = item.get_global_id(0);
+        if (gid >= total) {
+            return;
+        }
+        const int s = n_s == 1 ? 0 : static_cast<int>(gid / d_inner);
+        const int c = n_s == 1 ? static_cast<int>(gid) : static_cast<int>(gid % d_inner);
+
+        const float * sp = state + s * st_seq + c * st_ch;
+        const float   w0 = sp[0 * st_col];
+        const float   w1 = sp[1 * st_col];
+        const float   w2 = sp[2 * st_col];
+        const float   w3 = x[s * x_seq + c * x_ch];
+
+        const float * cw = weights + static_cast<size_t>(c) * 4;
+        float sumf = w0 * cw[0] + w1 * cw[1] + w2 * cw[2] + w3 * cw[3];
+        if constexpr (HAS_BIAS) {
+            sumf += bias[c];
+        }
+        dst[static_cast<size_t>(s) * d_inner + c] = op_silu(sumf);
+
+        float * cd = cache_dst + s * cache_seq + static_cast<size_t>(c) * 3;
+        if (s_idx == 1) {
+            cd[0] = w1;
+            cd[1] = w2;
+            cd[2] = w3;
+        } else {
+            cd[0] = w0;
+            cd[1] = w1;
+            cd[2] = w2;
+        }
+    });
+}
+
+// Single-slot sliding window (n_t > 1): avoids conv_window_slots array in private memory.
+static void kernel_ssm_conv_window_1slot(
+        queue & q, const float * state, const float * x, const float * weights, const float * bias,
+        float * dst, float * slot_dst, int slot_s_idx, int d_inner, int n_t, int n_s,
+        int64_t st_col, int64_t st_ch, int64_t st_seq,
+        int64_t x_tok, int64_t x_ch, int64_t x_seq, int64_t cache_seq) {
+    constexpr int DC = 4;
+    constexpr int NC = DC - 1;
+    constexpr int TT = 8;
+
+    const int wg    = 256;
+    const int c_pad = (d_inner + wg - 1) / wg * wg;
+    const int n_tb  = (n_t + TT - 1) / TT;
+
+    q.parallel_for(nd_range<3>(range<3>(n_s, n_tb, c_pad), range<3>(1, 1, wg)), [=](nd_item<3> item) {
+        const int c  = static_cast<int>(item.get_global_id(2));
+        const int t0 = static_cast<int>(item.get_global_id(1)) * TT;
+        const int s  = static_cast<int>(item.get_global_id(0));
+        if (c >= d_inner) {
+            return;
+        }
+        const int t1 = sycl::min(t0 + TT, n_t);
+
+        const float * sp = state + s * st_seq + c * st_ch;
+        const float * xp = x + s * x_seq + c * x_ch;
+
+        float win[DC];
+#pragma unroll
+        for (int k = 0; k < NC; ++k) {
+            const int w = t0 + k;
+            win[k + 1] = w < NC ? sp[w * st_col] : xp[(w - NC) * x_tok];
+        }
+
+        const float * cwp = weights + static_cast<size_t>(c) * DC;
+        const float   cw0 = cwp[0], cw1 = cwp[1], cw2 = cwp[2], cw3 = cwp[3];
+        const float   b   = bias != nullptr ? bias[c] : 0.0f;
+        float *       cd  = slot_dst + s * cache_seq + static_cast<size_t>(c) * NC;
+
+        for (int t = t0; t < t1; ++t) {
+            const float w0 = win[1];
+            const float w1 = win[2];
+            const float w2 = win[3];
+            const float w3 = xp[t * x_tok];
+            win[1] = w1;
+            win[2] = w2;
+            win[3] = w3;
+
+            float sumf = w0 * cw0 + w1 * cw1 + w2 * cw2 + w3 * cw3;
+            if (bias != nullptr) {
+                sumf += b;
+            }
+            dst[(static_cast<size_t>(s) * n_t + t) * d_inner + c] = op_silu(sumf);
+
+            const int j0 = t + 0 - slot_s_idx;
+            const int j1 = t + 1 - slot_s_idx;
+            const int j2 = t + 2 - slot_s_idx;
+            const int j3 = t + 3 - slot_s_idx;
+            if (j0 >= 0 && j0 < NC && t == 0) { cd[j0] = w0; }
+            if (j1 >= 0 && j1 < NC && t == 0) { cd[j1] = w1; }
+            if (j2 >= 0 && j2 < NC && t == 0) { cd[j2] = w2; }
+            if (j3 >= 0 && j3 < NC)           { cd[j3] = w3; }
+        }
+    });
+}
 
 // Each work-item slides a four-value window over up to eight tokens.
 // Token max(0, w - 3) writes cache column w, so each cache value has one writer.
@@ -625,6 +825,47 @@ void ggml_sycl_ssm_conv_window(ggml_backend_sycl_context & ctx, const ggml_sycl_
 
     GGML_ASSERT(m.conv->ne[0] == d_inner && m.conv->ne[1] == n_t && m.conv->ne[2] == n_s);
 
+    const float * bias = nullptr;
+    if (m.add != nullptr) {
+        const ggml_tensor * bias_t = (m.add->src[0] == m.conv) ? m.add->src[1] : m.add->src[0];
+        bias = static_cast<const float *>(bias_t->data);
+    }
+
+    constexpr int64_t fs = sizeof(float);
+    if (m.n_slots == 1) {
+        const ggml_tensor * tail = m.cpy[0]->src[0];
+        if (tail->op == GGML_OP_CONT) {
+            tail = tail->src[0];
+        }
+        float *   slot_dst   = static_cast<float *>(m.cpy[0]->src[1]->data);
+        const int slot_s_idx = static_cast<int>(tail->view_offs / sizeof(float));
+
+        if (n_t == 1) {
+            auto launch = [&](auto has_bias) {
+                kernel_ssm_conv_window_decode_1slot<decltype(has_bias)::value>(
+                    *ctx.stream(), static_cast<const float *>(state->data),
+                    static_cast<const float *>(xt->data), static_cast<const float *>(m.conv->src[1]->data),
+                    bias, static_cast<float *>(m.silu->data), slot_dst, d_inner, n_s, slot_s_idx,
+                    state->nb[0] / fs, state->nb[1] / fs, state->nb[2] / fs,
+                    xt->nb[1] / fs, xt->nb[2] / fs, m.cpy[0]->src[1]->nb[1] / fs);
+            };
+            if (bias != nullptr) {
+                launch(std::true_type{});
+            } else {
+                launch(std::false_type{});
+            }
+            return;
+        }
+
+        kernel_ssm_conv_window_1slot(
+            *ctx.stream(), static_cast<const float *>(state->data),
+            static_cast<const float *>(xt->data), static_cast<const float *>(m.conv->src[1]->data),
+            bias, static_cast<float *>(m.silu->data), slot_dst, slot_s_idx, d_inner, n_t, n_s,
+            state->nb[0] / fs, state->nb[1] / fs, state->nb[2] / fs,
+            xt->nb[0] / fs, xt->nb[1] / fs, xt->nb[2] / fs, m.cpy[0]->src[1]->nb[1] / fs);
+        return;
+    }
+
     conv_window_slots slots = {};
     slots.n = m.n_slots;
     for (int p = 0; p < m.n_slots; ++p) {
@@ -636,13 +877,6 @@ void ggml_sycl_ssm_conv_window(ggml_backend_sycl_context & ctx, const ggml_sycl_
         slots.s_idx[p] = static_cast<int>(tail->view_offs / sizeof(float));
     }
 
-    const float * bias = nullptr;
-    if (m.add != nullptr) {
-        const ggml_tensor * bias_t = (m.add->src[0] == m.conv) ? m.add->src[1] : m.add->src[0];
-        bias = static_cast<const float *>(bias_t->data);
-    }
-
-    constexpr int64_t fs = sizeof(float);
     kernel_ssm_conv_window(*ctx.stream(), static_cast<const float *>(state->data),
                            static_cast<const float *>(xt->data), static_cast<const float *>(m.conv->src[1]->data),
                            bias, static_cast<float *>(m.silu->data), slots, d_inner, n_t, n_s, state->nb[0] / fs,

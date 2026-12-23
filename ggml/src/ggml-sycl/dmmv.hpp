@@ -40,4 +40,16 @@ bool ggml_sycl_mul_mat_vec_q_id_reorder_esimd(
     int ncols, int nrows, int n_experts_used, size_t expert_weight_stride, size_t dst_row_stride,
     size_t src1_row_stride, dpct::queue_ptr stream);
 
+bool ggml_sycl_mul_mat_vec_q_id_glu_reorder_esimd(
+    enum ggml_type src0_type, enum ggml_glu_op glu_op,
+    const void * vx_up, const void * vx_gate, const float * y, const int32_t * ids_dev, float * dst_base,
+    int ncols, int nrows, int n_experts_used, size_t expert_weight_stride, size_t dst_row_stride,
+    size_t src1_row_stride, dpct::queue_ptr stream);
+
+// F32 mat-vec via ESIMD for single/narrow-column F32 weights (e.g., MoE routers).
+void ggml_sycl_mul_mat_vec_f32_esimd(
+    const float * vx, const float * y, float * dst,
+    int ncols, int nrows, int ncols_dst,
+    int stride_col_y, int stride_col_dst, dpct::queue_ptr stream);
+
 #endif // GGML_SYCL_DMMV_HPP

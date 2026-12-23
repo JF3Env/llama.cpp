@@ -59,14 +59,10 @@ template <typename T> static __dpct_inline__ T op_exp(T x) {
 }
 
 template <typename T> static __dpct_inline__ T op_silu(T x) {
-    float xf = static_cast<float>(x);
-    if (xf >= 0.0f) {
-        return static_cast<T>(xf / (1.0f + sycl::exp(-xf)));
-    } else {
-        // Alternative form of equivalent expression, avoid overflow of exp function for large negative x
-        float xe = sycl::exp(xf);
-        return static_cast<T>((xf * xe) / (1.0f + xe));
-    }
+    const float xf = static_cast<float>(x);
+    const float t  = sycl::native::exp(-sycl::fabs(xf));
+    const float s  = (xf >= 0.0f ? 1.0f : t) / (1.0f + t);
+    return static_cast<T>(xf <= -128.0f ? 0.0f : xf * s);
 }
 
 void ggml_sycl_sqrt(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
@@ -143,5 +139,9 @@ void ggml_sycl_op_unary_mul_fused(ggml_backend_sycl_context & ctx, ggml_tensor *
 // over dim 0; see ggml_sycl_can_fuse() for the accepted shapes
 void ggml_sycl_op_add_unary_mul_fused(ggml_backend_sycl_context & ctx, ggml_tensor * add_node,
                                       ggml_tensor * unary_node, ggml_tensor * mul_node);
+
+// fused f32 SCALE -> [VIEW ->] SILU
+void ggml_sycl_op_scale_silu_fused(ggml_backend_sycl_context & ctx, ggml_tensor * scale_node,
+                                   ggml_tensor * silu_node, bool write_scale);
 
 #endif // GGML_SYCL_ELEMENTWISE_HPP

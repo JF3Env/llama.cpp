@@ -120,12 +120,10 @@ static void k_get_rows_float(
                     item_ct1.get_local_id(2);
     const int64_t i10 = i10_0 + item_ct1.get_local_range(1) * item_ct1.get_group(1) +
                     item_ct1.get_local_id(1);
-    const int i11 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) +
-                     item_ct1.get_local_id(0)) /
-                    ne12;
-    const int i12 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) +
-                     item_ct1.get_local_id(0)) %
-                    ne12;
+    const int64_t g0  = item_ct1.get_group(0) * item_ct1.get_local_range(0) +
+                    item_ct1.get_local_id(0);
+    const int i11 = (ne12 == 1) ? (int) g0 : (int) (g0 / ne12);
+    const int i12 = (ne12 == 1) ? 0        : (int) (g0 % ne12);
 
     if (i00 >= ne00) {
         return;
@@ -422,6 +420,54 @@ static void get_rows_sycl_float(ggml_backend_sycl_context & ctx, const ggml_tens
         dpct::has_capability_or_fail(stream->get_device(),
                                      {sycl::aspect::fp16});
 
+        if (ne00 == 1 && ne11 == 1 && ne12 == 1 && nb01 == sizeof(src0_t) && s1 == 1) {
+            constexpr int pack_wg = 256;
+            const int64_t nwgs    = (ne10 + pack_wg - 1) / pack_wg;
+            stream->parallel_for(
+                sycl::nd_range<1>(sycl::range<1>((size_t) nwgs * pack_wg), sycl::range<1>(pack_wg)),
+                [=](sycl::nd_item<1> it) {
+                    const int64_t i10 = (int64_t) it.get_global_id(0);
+                    if (i10 < ne10) {
+                        dst_dd[i10] = (dst_t) src0_dd[src1_dd[i10 * s10]];
+                    }
+                });
+            GGML_UNUSED(dst);
+            GGML_UNUSED(ctx);
+            return;
+        }
+
+        if constexpr (sizeof(src0_t) == 4 && sizeof(dst_t) == 4) {
+            if ((ne00 & 3) == 0 && (nb01 & 15u) == 0 && (nb02 & 15u) == 0 && (nb03 & 15u) == 0 &&
+                (s1 & 3u) == 0 && (s2 & 3u) == 0 && (s3 & 3u) == 0 &&
+                (((uintptr_t) src0_dd & 15u) == 0) && (((uintptr_t) dst_dd & 15u) == 0)) {
+                const int64_t ne00_4      = ne00 / 4;
+                const int64_t block_num_4 = (ne00_4 + SYCL_GET_ROWS_BLOCK_SIZE - 1) / SYCL_GET_ROWS_BLOCK_SIZE;
+                get_rows_launch_chunked(ne11 * ne12, ne10, block_num_4, [&](const sycl::range<3> & block_nums, int64_t i10_0) {
+                    stream->parallel_for(
+                        sycl::nd_range<3>(block_nums * block_dims, block_dims),
+                        [=](sycl::nd_item<3> item_ct1) {
+                            const int64_t i04 = (int64_t) item_ct1.get_global_id(2);
+                            if (i04 >= ne00_4) {
+                                return;
+                            }
+                            const int64_t i10 = i10_0 + (int64_t) item_ct1.get_global_id(1);
+                            const int64_t g0  = (int64_t) item_ct1.get_global_id(0);
+                            const int     i11 = (ne12 == 1) ? (int) g0 : (int) (g0 / ne12);
+                            const int     i12 = (ne12 == 1) ? 0        : (int) (g0 % ne12);
+                            const int     i01 = src1_dd[i10 * s10 + i11 * s11 + i12 * s12];
+
+                            const sycl::uint4 * s4 = reinterpret_cast<const sycl::uint4 *>(
+                                (const char *) src0_dd + (size_t) i01 * nb01 + (size_t) i11 * nb02 + (size_t) i12 * nb03);
+                            sycl::uint4 * d4 = reinterpret_cast<sycl::uint4 *>(dst_dd + i10 * s1 + i11 * s2 + i12 * s3);
+                            d4[i04] = s4[i04];
+                        });
+                });
+                GGML_UNUSED(dst);
+                GGML_UNUSED(ctx);
+                return;
+            }
+        }
+
         get_rows_launch_chunked(ne11 * ne12, ne10, block_num_x, [&](const sycl::range<3> & block_nums, int64_t i10_0) {
             stream->parallel_for(
                 sycl::nd_range<3>(block_nums * block_dims, block_dims),
@@ -559,15 +605,15 @@ void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_IQ2_XXS:
-            get_rows_sycl<QK_K, 1, dequantize_iq2_xxs>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            get_rows_sycl_f32<QK_K, 1, dequantize_iq2_xxs_f32>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_IQ2_XS:
-            get_rows_sycl<QK_K, 1, dequantize_iq2_xs>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            get_rows_sycl_f32<QK_K, 1, dequantize_iq2_xs_f32>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_IQ2_S:
-            get_rows_sycl<QK_K, 1, dequantize_iq2_s>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            get_rows_sycl_f32<QK_K, 1, dequantize_iq2_s_f32>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_IQ3_XXS:
@@ -580,15 +626,15 @@ void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
                     });
                 break;
             }
-            get_rows_sycl<QK_K, 1, dequantize_iq3_xxs>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            get_rows_sycl_f32<QK_K, 1, dequantize_iq3_xxs_f32>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_IQ1_S:
-            get_rows_sycl<QK_K, 1, dequantize_iq1_s>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            get_rows_sycl_f32<QK_K, 1, dequantize_iq1_s_f32>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_IQ1_M:
-            get_rows_sycl<QK_K, 1, dequantize_iq1_m>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            get_rows_sycl_f32<QK_K, 1, dequantize_iq1_m_f32>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_IQ3_S:
@@ -601,7 +647,7 @@ void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
                     });
                 break;
             }
-            get_rows_sycl<QK_K, 1, dequantize_iq3_s>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            get_rows_sycl_f32<QK_K, 1, dequantize_iq3_s_f32>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_IQ4_NL:
@@ -610,7 +656,7 @@ void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
                 src1_i32, (float *)dst->data, ctx.stream());
                 break;
             }
-            get_rows_sycl<QK4_NL, 1, dequantize_iq4_nl>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            get_rows_sycl_f32<QK4_NL, 1, dequantize_iq4_nl_f32>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_IQ4_XS:
@@ -623,7 +669,7 @@ void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
                     });
                 break;
             }
-            get_rows_sycl<QK_K, 1, dequantize_iq4_xs>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            get_rows_sycl_f32<QK_K, 1, dequantize_iq4_xs_f32>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_Q2_K:

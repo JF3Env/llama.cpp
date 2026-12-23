@@ -2224,7 +2224,21 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.use_extra_bufts = !params.no_extra_bufts;
     mparams.no_host         = params.no_host;
 
-    if (params.kv_overrides.empty()) {
+    thread_local std::vector<llama_model_kv_override> kv_overrides_with_draft;
+    if (params.speculative.draft.draft_vocab > 0) {
+        kv_overrides_with_draft.clear();
+        if (!params.kv_overrides.empty()) {
+            GGML_ASSERT(params.kv_overrides.back().key[0] == 0 && "KV overrides not terminated with empty key");
+            kv_overrides_with_draft.assign(params.kv_overrides.begin(), params.kv_overrides.end() - 1);
+        }
+        llama_model_kv_override ov = {};
+        std::snprintf(ov.key, sizeof(ov.key), "__spec_draft_vocab");
+        ov.tag     = LLAMA_KV_OVERRIDE_TYPE_INT;
+        ov.val_i64 = params.speculative.draft.draft_vocab;
+        kv_overrides_with_draft.push_back(ov);
+        kv_overrides_with_draft.push_back({});
+        mparams.kv_overrides = kv_overrides_with_draft.data();
+    } else if (params.kv_overrides.empty()) {
         mparams.kv_overrides = NULL;
     } else {
         GGML_ASSERT(params.kv_overrides.back().key[0] == 0 && "KV overrides not terminated with empty key");

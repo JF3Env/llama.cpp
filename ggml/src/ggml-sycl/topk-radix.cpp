@@ -57,8 +57,11 @@ static void top_k_radix_select_f32(
                                           sycl::memory_scope::work_group,
                                           sycl::access::address_space::local_space>;
 
-    const int tid        = item_ct1.get_local_id(0);
-    const int block_size = item_ct1.get_local_range(0);
+    const int  tid        = item_ct1.get_local_id(0);
+    const int  block_size = item_ct1.get_local_range(0);
+    const auto sg         = item_ct1.get_sub_group();
+    const int  sg_lane    = sg.get_local_linear_id();
+    const uint32_t sg_sz  = (uint32_t) sg.get_local_linear_range();
 
     uint32_t * hist     = slm;
     uint32_t * s_digit  = slm + SYCL_TOP_K_RADIX_HIST_SIZE;
@@ -74,6 +77,18 @@ static void top_k_radix_select_f32(
 
     const int copy = tid & (SYCL_TOP_K_RADIX_HIST_COPIES - 1);
 
+    // Cache up to 4 keys/thread in registers to eliminate 5x global memory re-reads on d<=4096.
+    constexpr int MAX_REG_KEYS = 4;
+    const bool use_kreg = ncols <= MAX_REG_KEYS * block_size;
+    uint32_t kreg[MAX_REG_KEYS];
+    if (use_kreg) {
+#pragma unroll
+        for (int idx = 0; idx < MAX_REG_KEYS; ++idx) {
+            const int col = tid + idx * block_size;
+            kreg[idx] = col < ncols ? top_k_radix_key(src[col]) : 0u;
+        }
+    }
+
     uint32_t prefix = 0;   // digits fixed so far, in place
     uint32_t mask   = 0;   // which bits of prefix are fixed
     uint32_t need   = (uint32_t) k;
@@ -84,11 +99,37 @@ static void top_k_radix_select_f32(
         }
         sycl::group_barrier(item_ct1.get_group());
 
-        for (int col = tid; col < ncols; col += block_size) {
-            const uint32_t key = top_k_radix_key(src[col]);
-            if ((key & mask) == prefix) {
-                const uint32_t bucket = (key >> shift) & (SYCL_TOP_K_RADIX_BUCKETS - 1);
-                local_atomic(hist[bucket * SYCL_TOP_K_RADIX_HIST_COPIES + copy]).fetch_add(1u);
+        if (use_kreg) {
+#pragma unroll
+            for (int idx = 0; idx < MAX_REG_KEYS; ++idx) {
+                const int      col = tid + idx * block_size;
+                const uint32_t key = kreg[idx];
+                const bool     act = col < ncols && (key & mask) == prefix;
+                const uint32_t b   = act ? ((key >> shift) & (SYCL_TOP_K_RADIX_BUCKETS - 1)) : 0xFFFFFFFFu;
+                const uint32_t b0  = sycl::group_broadcast(sg, b, 0);
+                if (sycl::all_of_group(sg, act && b == b0)) {
+                    if (sg_lane == 0) {
+                        local_atomic(hist[b0 * SYCL_TOP_K_RADIX_HIST_COPIES + copy]).fetch_add(sg_sz);
+                    }
+                } else if (act) {
+                    local_atomic(hist[b * SYCL_TOP_K_RADIX_HIST_COPIES + copy]).fetch_add(1u);
+                }
+            }
+        } else {
+            const int ncols_pad = ((ncols + block_size - 1) / block_size) * block_size;
+            for (int col = tid; col < ncols_pad; col += block_size) {
+                const bool     in_range = col < ncols;
+                const uint32_t key      = in_range ? top_k_radix_key(src[col]) : 0u;
+                const bool     act      = in_range && ((key & mask) == prefix);
+                const uint32_t b        = act ? ((key >> shift) & (SYCL_TOP_K_RADIX_BUCKETS - 1)) : 0xFFFFFFFFu;
+                const uint32_t b0       = sycl::group_broadcast(sg, b, 0);
+                if (sycl::all_of_group(sg, act && b == b0)) {
+                    if (sg_lane == 0) {
+                        local_atomic(hist[b0 * SYCL_TOP_K_RADIX_HIST_COPIES + copy]).fetch_add(sg_sz);
+                    }
+                } else if (act) {
+                    local_atomic(hist[b * SYCL_TOP_K_RADIX_HIST_COPIES + copy]).fetch_add(1u);
+                }
             }
         }
         sycl::group_barrier(item_ct1.get_group());
@@ -129,19 +170,37 @@ static void top_k_radix_select_f32(
 
     sycl::group_barrier(item_ct1.get_group());
 
-    // Exactly k - need columns have (key & mask) > prefix; the first need of the pivot-equal
-    // columns fill the tail. Both counters live in SLM since the whole row is this group.
     const uint32_t base_eq = (uint32_t) k - need;
 
-    for (int col = tid; col < ncols; col += block_size) {
-        const uint32_t kp = top_k_radix_key(src[col]) & mask;
-        if (kp > prefix) {
-            const uint32_t pos = local_atomic(*s_cnt_gt).fetch_add(1u);
-            dst_idx[pos] = col;
-        } else if (kp == prefix) {
-            const uint32_t pos = local_atomic(*s_cnt_eq).fetch_add(1u);
-            if (pos < need) {
-                dst_idx[base_eq + pos] = col;
+    if (use_kreg) {
+#pragma unroll
+        for (int idx = 0; idx < MAX_REG_KEYS; ++idx) {
+            const int col = tid + idx * block_size;
+            if (col >= ncols) {
+                break;
+            }
+            const uint32_t kp = kreg[idx] & mask;
+            if (kp > prefix) {
+                const uint32_t pos = local_atomic(*s_cnt_gt).fetch_add(1u);
+                dst_idx[pos] = col;
+            } else if (kp == prefix) {
+                const uint32_t pos = local_atomic(*s_cnt_eq).fetch_add(1u);
+                if (pos < need) {
+                    dst_idx[base_eq + pos] = col;
+                }
+            }
+        }
+    } else {
+        for (int col = tid; col < ncols; col += block_size) {
+            const uint32_t kp = top_k_radix_key(src[col]) & mask;
+            if (kp > prefix) {
+                const uint32_t pos = local_atomic(*s_cnt_gt).fetch_add(1u);
+                dst_idx[pos] = col;
+            } else if (kp == prefix) {
+                const uint32_t pos = local_atomic(*s_cnt_eq).fetch_add(1u);
+                if (pos < need) {
+                    dst_idx[base_eq + pos] = col;
+                }
             }
         }
     }
@@ -158,10 +217,8 @@ static void top_k_radix_f32_sycl(
 ) {
     GGML_ASSERT(ncols <= INT32_MAX);
 
-    // One group per row; every pass is a strided sweep of the row, so lanes in flight is the
-    // only lever, and the device's own limit is the answer -- there is nothing here that
-    // wants a smaller group. Must still cover the 256 buckets for the scan step.
-    const int block_size = ggml_sycl_info().max_work_group_sizes[ctx.device];
+    const int max_wg = ggml_sycl_info().max_work_group_sizes[ctx.device];
+    const int block_size = (ncols <= 4096) ? std::min(256, max_wg) : max_wg;
     GGML_ASSERT(block_size >= SYCL_TOP_K_RADIX_BUCKETS);
 
     const sycl::range<1> block_dims(block_size);
@@ -221,15 +278,15 @@ static constexpr int SYCL_TOP_K_RADIX_ROW_WORDS  = SYCL_TOP_K_RADIX_BUCKETS + 6;
 // on Xe2 and lands in the flat region on Xe-HPG. It is the one number here that a correct
 // core count would remove; it was tuned on Xe2 and has not been measured on Xe-HPG.
 static constexpr int SYCL_TOP_K_RADIX_GROUPS_PER_NSM = 2;
-// Splitting trades one kernel for five. Below the width at which the single-group kernel
-// runs longer than those four extra launches, it wins on its own; measured break-even on
-// this device sits just under 64K columns.
-static constexpr int SYCL_TOP_K_RADIX_MIN_SPLIT_COLS = 65536;
+// Splitting trades one kernel for five; 16384 covers 182k-ctx pooled keys on 32-core B70.
+static constexpr int SYCL_TOP_K_RADIX_MIN_SPLIT_COLS = 16384;
 // A partition thinner than this cannot keep a group's sweep busy.
 static constexpr int SYCL_TOP_K_RADIX_MIN_PART_COLS  = 4096;
 
 static int top_k_radix_split_groups(const int device, const int64_t ncols, const int64_t nrows) {
-    const int64_t target = (int64_t) SYCL_TOP_K_RADIX_GROUPS_PER_NSM * ggml_sycl_info().devices[device].nsm;
+    const int nsm = ggml_sycl_info().devices[device].nsm;
+    const int groups_per_nsm = nsm >= 32 ? 1 : SYCL_TOP_K_RADIX_GROUPS_PER_NSM;
+    const int64_t target = (int64_t) groups_per_nsm * nsm;
 
     // One group per row already, so a graph with rows enough to cover the device gains
     // nothing from splitting and would only pay the extra launches.
@@ -463,7 +520,20 @@ static void top_k_radix_split_f32_sycl(
     // Zero histogram, done counter and both emit counters. prefix/mask/need are seeded by
     // the first pass, which ignores the stored values.
     // The queue is in-order, so the passes below are already ordered after this fill.
-    SYCL_CHECK(CHECK_TRY_ERROR(main_stream->memset(state, 0, state_words * sizeof(uint32_t))));
+    if (g_ggml_sycl_enable_graph) {
+        constexpr size_t wg   = 256;
+        const size_t     grid = ((state_words + wg - 1) / wg) * wg;
+        main_stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(grid), sycl::range<1>(wg)),
+            [=](sycl::nd_item<1> item_ct1) {
+                const size_t idx = item_ct1.get_global_id(0);
+                if (idx < state_words) {
+                    state[idx] = 0;
+                }
+            });
+    } else {
+        SYCL_CHECK(CHECK_TRY_ERROR(main_stream->memset(state, 0, state_words * sizeof(uint32_t))));
+    }
 
     const sycl::range<1> block_dims(block_size);
     const sycl::range<1> grid_dims(nrows * nparts);
@@ -522,6 +592,23 @@ void ggml_sycl_top_k_radix(
     const int       k,
     dpct::queue_ptr main_stream
 ) {
+    if (nrows <= 0 || k <= 0) {
+        return;
+    }
+    if (k >= ncols) {
+        constexpr int wg = 256;
+        const size_t  nx = (size_t) ((ncols + wg - 1) / wg) * wg;
+        main_stream->parallel_for(
+            sycl::nd_range<2>(sycl::range<2>((size_t) nrows, nx), sycl::range<2>(1, wg)),
+            [=](sycl::nd_item<2> item) {
+                const int64_t r = (int64_t) item.get_group(0);
+                const int64_t c = (int64_t) item.get_global_id(1);
+                if (c < ncols) {
+                    dst_indices[r * k + c] = (int32_t) c;
+                }
+            });
+        return;
+    }
     const int nparts = top_k_radix_split_groups(ctx.device, ncols, nrows);
     if (nparts > 1) {
         top_k_radix_split_f32_sycl(ctx, src, dst_indices, ncols, nrows, k, nparts, main_stream);

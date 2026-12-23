@@ -976,8 +976,8 @@ void launch_fattn(
 
     ggml_sycl_pool & pool = ctx.pool();
     dpct::queue_ptr  main_stream = ctx.stream();
-    const int id  = ggml_sycl_get_device();
-    const int nsm = ggml_sycl_info().devices[id].nsm;
+    const int id   = ggml_sycl_get_device();
+    const int nsm  = ggml_sycl_info().devices[id].nsm;
 
     const ggml_sycl_fattn_extra  extra = ggml_sycl_fattn_get_extra(dst);
     ggml_sycl_pool_alloc<int>    KV_max(pool);

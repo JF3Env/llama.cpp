@@ -358,6 +358,8 @@ struct common_params_speculative_draft {
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
+    int32_t draft_vocab = 0; // FR-Spec draft vocabulary size for standalone MTP head (0 = full vocab)
+
     common_params_model mparams;
 
     llama_context * ctx_tgt = nullptr;

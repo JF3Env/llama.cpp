@@ -36,6 +36,13 @@ void ggml_sycl_repeat(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 
 void ggml_sycl_op_add_add_fused(ggml_backend_sycl_context & ctx, ggml_tensor * add0, ggml_tensor * add1);
 
+void ggml_sycl_op_moe_weighted_reduction(ggml_backend_sycl_context & ctx,
+                                         const ggml_tensor *         experts,
+                                         const ggml_tensor *         experts_add,
+                                         const ggml_tensor *         expert_scale,
+                                         const ggml_tensor *         weights,
+                                         ggml_tensor *               dst);
+
 // Type combinations the standalone SYCL add() kernel can run. Fused ADD+ADD
 // uses the same set; anything else falls back to two add() launches.
 inline bool ggml_sycl_add_kernel_supports(enum ggml_type src0, enum ggml_type src1, enum ggml_type dst) {

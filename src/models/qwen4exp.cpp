@@ -728,7 +728,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    cur = build_lora_mm(model.output_draft ? model.output_draft : model.output, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
@@ -887,6 +887,9 @@ public:
     static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch) {
         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
             return 0;
+        }
+        if (ubatch.n_seqs_unq == 1 && ubatch.n_tokens >= 2 && ubatch.n_tokens <= 8) {
+            return ubatch.n_tokens;
         }
         return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
     }

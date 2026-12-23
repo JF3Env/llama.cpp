@@ -14,4 +14,65 @@
 bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializer_list<enum ggml_op> ops,
                         std::initializer_list<enum ggml_unary_op> unary_ops);
 
+struct ggml_sycl_moe_weighted_reduction_match {
+    const ggml_tensor * experts      = nullptr;
+    const ggml_tensor * experts_add  = nullptr;
+    const ggml_tensor * expert_scale = nullptr;
+    const ggml_tensor * weights      = nullptr;
+    ggml_tensor *       dst          = nullptr;
+    int                 node_count   = 0;
+};
+
+bool ggml_sycl_match_moe_weighted_reduction(const ggml_cgraph * cgraph, int node_idx,
+                                            ggml_sycl_moe_weighted_reduction_match & match);
+
+int  ggml_sycl_match_shexp_gate_add(const ggml_cgraph * cgraph, int i);
+int  ggml_sycl_try_fuse_shexp_gate_add(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i);
+
+struct ggml_sycl_hc_post_rms_mul_args;
+bool ggml_sycl_match_hc_post_rms_mul(const ggml_cgraph * cgraph, int sig, ggml_sycl_hc_post_rms_mul_args & args);
+int  ggml_sycl_match_shexp_hc_post(const ggml_cgraph * cgraph, int i, ggml_sycl_hc_post_rms_mul_args & args);
+int  ggml_sycl_match_moe_hc_post(const ggml_cgraph * cgraph, int i, ggml_sycl_hc_post_rms_mul_args & args);
+int  ggml_sycl_try_fuse_hc_post_rms_mul(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i);
+int  ggml_sycl_try_fuse_shexp_hc_post(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i);
+int  ggml_sycl_try_fuse_moe_hc_post(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i);
+
+struct ggml_backend_graph_optimize_params;
+void ggml_sycl_gather_moe_hc_post(ggml_cgraph * cgraph, int post_idx, ggml_backend_graph_optimize_params * params);
+struct ggml_sycl_gated_delta_net_fused_cache;
+int  ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_idx,
+                                    ggml_sycl_gated_delta_net_fused_cache & fused_state_cpy);
+int  ggml_sycl_try_fuse_gdn_prologue(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i);
+void ggml_sycl_gather_gdn_prologue(ggml_cgraph * cgraph, int gdn_idx, ggml_backend_graph_optimize_params * params);
+
+int  ggml_sycl_match_scale_silu(const ggml_cgraph * cgraph, int i);
+int  ggml_sycl_try_fuse_scale_silu(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i);
+
+int  ggml_sycl_match_rms_norm_mul_gate(const ggml_cgraph * cgraph, int i);
+int  ggml_sycl_try_fuse_rms_norm_mul_gate(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i);
+void ggml_sycl_gather_rms_norm_mul_gate(ggml_cgraph * cgraph, int mul_idx, ggml_backend_graph_optimize_params * params);
+
+int  ggml_sycl_match_concat_fill_set_rows(const ggml_cgraph * cgraph, int i);
+int  ggml_sycl_try_fuse_concat_fill_set_rows(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i);
+
+int  ggml_sycl_match_kpool_rope_set_rows(const ggml_cgraph * cgraph, int i);
+int  ggml_sycl_try_fuse_kpool_rope_set_rows(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i);
+
+int  ggml_sycl_match_rms_norm_mul_rope(const ggml_cgraph * cgraph, int i, int & idx_sr_out);
+int  ggml_sycl_try_fuse_rms_norm_mul_rope(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i);
+int  ggml_sycl_match_rope_set_rows(const ggml_cgraph * cgraph, int i);
+int  ggml_sycl_try_fuse_rope_set_rows(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i);
+void ggml_sycl_gather_rope_set_rows(ggml_cgraph * cgraph, int sr_idx, ggml_backend_graph_optimize_params * params);
+
+int  ggml_sycl_match_fwht_set_rows(const ggml_cgraph * cgraph, int i);
+int  ggml_sycl_try_fuse_fwht_set_rows(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i);
+void ggml_sycl_gather_fwht_set_rows(ggml_cgraph * cgraph, int sr_idx, ggml_backend_graph_optimize_params * params);
+
+int  ggml_sycl_match_scale_silu_hc_pre(const ggml_cgraph * cgraph, int i);
+int  ggml_sycl_match_hc_pre_gate_mm(const ggml_cgraph * cgraph, int i);
+int  ggml_sycl_try_fuse_hc_pre_gate_mm(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i);
+void ggml_sycl_opt_for_reorder_dmmv(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
+                                    const ggml_tensor * src1, ggml_tensor * dst);
+int  ggml_sycl_try_fuse_top_k_rows_pair(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i);
+
 #endif  // GGML_SYCL_FUSION_HPP

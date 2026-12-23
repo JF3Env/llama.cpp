@@ -206,6 +206,37 @@ struct bin_bcast_sycl {
             GGML_ASSERT(nb12 % sizeof(src1_t) == 0);
             GGML_ASSERT(nb13 % sizeof(src1_t) == 0);
 
+            if constexpr (std::is_same_v<src0_t, float> && std::is_same_v<src1_t, float> &&
+                          std::is_same_v<dst_t, float>) {
+                if (src0_dd != nullptr && src0_is_contiguous && src1_is_contiguous &&
+                        !src0_is_permuted && !src1_is_permuted &&
+                        ne1 == 1 && ne2 == 1 && ne3 == 1 &&
+                        ne11 == 1 && ne12 == 1 && ne13 == 1 && cne1[0] == ne0 &&
+                        s00 == 1 && s10 == 1 && nb0 == sizeof(float) &&
+                        (ne0 % 4) == 0 && ne0 > 0 &&
+                        (((uintptr_t) src0_dd | (uintptr_t) src1_dd | (uintptr_t) dst_dd) & 15u) == 0) {
+                    const size_t        n4   = (size_t) (ne0 >> 2);
+                    constexpr size_t    wg   = 256;
+                    const size_t        grid = ((n4 + wg - 1) / wg) * wg;
+                    const sycl::float4 * a4  = reinterpret_cast<const sycl::float4 *>(src0_dd);
+                    const sycl::float4 * b4  = reinterpret_cast<const sycl::float4 *>(src1_dd);
+                    sycl::float4 *       d4  = reinterpret_cast<sycl::float4 *>(dst_dd);
+                    stream->parallel_for(
+                        sycl::nd_range<1>(sycl::range<1>(grid), sycl::range<1>(wg)),
+                        [=](sycl::nd_item<1> item_ct1) {
+                            const size_t idx = item_ct1.get_global_id(0);
+                            if (idx < n4) {
+                                const sycl::float4 a = a4[idx];
+                                const sycl::float4 b = b4[idx];
+                                d4[idx] = sycl::float4(
+                                    bin_op(a.x(), b.x()), bin_op(a.y(), b.y()),
+                                    bin_op(a.z(), b.z()), bin_op(a.w(), b.w()));
+                            }
+                        });
+                    return;
+                }
+            }
+
             const int block_size = 128;
 
             int64_t hne0 = std::max(ne0/2LL, 1LL);
@@ -670,4 +701,172 @@ void ggml_sycl_op_add_add_fused(ggml_backend_sycl_context & ctx, ggml_tensor * a
                 ggml_type_name(src2->type));
         GGML_ABORT("fatal error");
     }
+}
+
+template <int n_expert_fixed, bool has_scale, bool has_add>
+static void moe_weighted_reduction_f32_vec4(const sycl::float4 * experts,
+                                            const sycl::float4 * experts_add,
+                                            const float *        expert_scale,
+                                            const float *        weights,
+                                            sycl::float4 *       dst,
+                                            const int64_t        n_embd4,
+                                            const int64_t        n_tokens,
+                                            const int            n_expert_used,
+                                            queue_ptr            stream) {
+    const int    threads  = n_tokens < 8 ? 64 : 128;
+    const size_t n_blocks = (size_t) ((n_embd4 + threads - 1) / threads);
+    const size_t y_blocks = (size_t) std::min<int64_t>(n_tokens, 65535);
+
+    stream->parallel_for(
+        sycl::nd_range<2>(sycl::range<2>(y_blocks, n_blocks * threads), sycl::range<2>(1, threads)),
+        [=](sycl::nd_item<2> item) {
+            const int64_t col4 = (int64_t) item.get_global_id(1);
+            if (col4 >= n_embd4) {
+                return;
+            }
+            const int n_expert = n_expert_fixed > 0 ? n_expert_fixed : n_expert_used;
+            for (int64_t token = (int64_t) item.get_global_id(0); token < n_tokens;
+                 token += (int64_t) item.get_global_range(0)) {
+                const size_t first_row = (size_t) token * (size_t) n_expert;
+
+                auto load = [&](const size_t row) {
+                    sycl::float4 x = experts[row * n_embd4 + col4];
+                    if constexpr (has_add) {
+                        x += experts_add[row * n_embd4 + col4];
+                    }
+                    if constexpr (has_scale) {
+                        x *= expert_scale[row];
+                    }
+                    return x;
+                };
+
+                sycl::float4 sum = load(first_row) * weights[first_row];
+                if constexpr (n_expert_fixed > 0) {
+#pragma unroll
+                    for (int expert = 1; expert < n_expert_fixed; ++expert) {
+                        sum += load(first_row + expert) * weights[first_row + expert];
+                    }
+                } else {
+                    for (int expert = 1; expert < n_expert; ++expert) {
+                        sum += load(first_row + expert) * weights[first_row + expert];
+                    }
+                }
+                dst[token * n_embd4 + col4] = sum;
+            }
+        });
+}
+
+template <typename T>
+static void moe_weighted_reduction_generic(const T *     experts,
+                                           const T *     experts_add,
+                                           const float * expert_scale,
+                                           const float * weights,
+                                           T *           dst,
+                                           const int64_t n_embd,
+                                           const int64_t n_tokens,
+                                           const int     n_expert_used,
+                                           queue_ptr     stream) {
+    constexpr int threads = 256;
+    const size_t n_blocks = (size_t) ((n_embd + threads - 1) / threads);
+    const size_t y_blocks = (size_t) std::min<int64_t>(n_tokens, 65535);
+
+    stream->parallel_for(
+        sycl::nd_range<2>(sycl::range<2>(y_blocks, n_blocks * threads), sycl::range<2>(1, threads)),
+        [=](sycl::nd_item<2> item) {
+            const int64_t col = (int64_t) item.get_global_id(1);
+            if (col >= n_embd) {
+                return;
+            }
+            for (int64_t token = (int64_t) item.get_global_id(0); token < n_tokens;
+                 token += (int64_t) item.get_global_range(0)) {
+                const size_t first_row   = (size_t) token * (size_t) n_expert_used;
+                const float  first_scale = expert_scale != nullptr ? expert_scale[first_row] : 1.0f;
+                const float  first_val   = ggml_sycl_cast<float>(experts[first_row * n_embd + col]) +
+                                           (experts_add != nullptr ? ggml_sycl_cast<float>(experts_add[first_row * n_embd + col]) : 0.0f);
+                float sum = (first_val * first_scale) * weights[first_row];
+
+                for (int expert = 1; expert < n_expert_used; ++expert) {
+                    const size_t row   = first_row + expert;
+                    const float  scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
+                    const float  val   = ggml_sycl_cast<float>(experts[row * n_embd + col]) +
+                                         (experts_add != nullptr ? ggml_sycl_cast<float>(experts_add[row * n_embd + col]) : 0.0f);
+                    sum += (val * scale) * weights[row];
+                }
+                dst[token * n_embd + col] = ggml_sycl_cast<T>(sum);
+            }
+        });
+}
+
+void ggml_sycl_op_moe_weighted_reduction(ggml_backend_sycl_context & ctx,
+                                         const ggml_tensor *         experts,
+                                         const ggml_tensor *         experts_add,
+                                         const ggml_tensor *         expert_scale,
+                                         const ggml_tensor *         weights,
+                                         ggml_tensor *               dst) {
+    GGML_ASSERT(experts->type == GGML_TYPE_F32 || experts->type == GGML_TYPE_BF16);
+    GGML_ASSERT(experts_add == nullptr || (experts->type == GGML_TYPE_F32 && experts_add->type == GGML_TYPE_F32 &&
+                                           ggml_is_contiguous(experts_add) && ggml_are_same_shape(experts, experts_add)));
+    GGML_ASSERT(weights->type == GGML_TYPE_F32);
+    GGML_ASSERT(expert_scale == nullptr || expert_scale->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == experts->type);
+    GGML_ASSERT(ggml_is_contiguous(experts));
+    GGML_ASSERT(ggml_is_contiguous(weights));
+    GGML_ASSERT(expert_scale == nullptr || ggml_is_contiguous(expert_scale));
+    GGML_ASSERT(ggml_is_contiguous(dst));
+
+    const int64_t n_embd        = experts->ne[0];
+    const int64_t n_expert_used = experts->ne[1];
+    const int64_t n_tokens      = experts->ne[2] * experts->ne[3];
+    queue_ptr     stream        = ctx.stream();
+    const float * expert_scale_d = expert_scale ? (const float *) expert_scale->data : nullptr;
+
+#ifdef GGML_SYCL_HAS_BF16
+    if (experts->type == GGML_TYPE_BF16) {
+        moe_weighted_reduction_generic<sycl::ext::oneapi::bfloat16>(
+            (const sycl::ext::oneapi::bfloat16 *) experts->data, nullptr, expert_scale_d,
+            (const float *) weights->data, (sycl::ext::oneapi::bfloat16 *) dst->data,
+            n_embd, n_tokens, (int) n_expert_used, stream);
+        return;
+    }
+#endif
+
+    const float * experts_d     = (const float *) experts->data;
+    const float * experts_add_d = experts_add ? (const float *) experts_add->data : nullptr;
+    float *       dst_d         = (float *) dst->data;
+
+    if (n_embd % 4 == 0 && (((uintptr_t) experts_d | (uintptr_t) experts_add_d | (uintptr_t) dst_d) & 15) == 0) {
+        const auto dispatch_n = [&](auto has_scale, auto has_add) {
+            auto launch = [&](auto n_exp) {
+                moe_weighted_reduction_f32_vec4<decltype(n_exp)::value, decltype(has_scale)::value, decltype(has_add)::value>(
+                    (const sycl::float4 *) experts_d, (const sycl::float4 *) experts_add_d, expert_scale_d,
+                    (const float *) weights->data, (sycl::float4 *) dst_d,
+                    n_embd / 4, n_tokens, (int) n_expert_used, stream);
+            };
+            switch (n_expert_used) {
+                case 2:  launch(std::integral_constant<int, 2>{}); break;
+                case 4:  launch(std::integral_constant<int, 4>{}); break;
+                case 6:  launch(std::integral_constant<int, 6>{}); break;
+                case 8:  launch(std::integral_constant<int, 8>{}); break;
+                default: launch(std::integral_constant<int, 0>{}); break;
+            }
+        };
+        if (expert_scale_d != nullptr) {
+            if (experts_add_d != nullptr) {
+                dispatch_n(std::true_type{}, std::true_type{});
+            } else {
+                dispatch_n(std::true_type{}, std::false_type{});
+            }
+        } else {
+            if (experts_add_d != nullptr) {
+                dispatch_n(std::false_type{}, std::true_type{});
+            } else {
+                dispatch_n(std::false_type{}, std::false_type{});
+            }
+        }
+        return;
+    }
+
+    moe_weighted_reduction_generic<float>(
+        experts_d, experts_add_d, expert_scale_d, (const float *) weights->data, dst_d,
+        n_embd, n_tokens, (int) n_expert_used, stream);
 }

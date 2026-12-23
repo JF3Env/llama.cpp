@@ -70,8 +70,8 @@ void ggml_sycl_op_pad_reflect_1d(ggml_backend_sycl_context &ctx,
     GGML_ASSERT(ne0 == ne00 + p0 + p1);
 
     constexpr int64_t bx = SYCL_PAD_REFLECT_1D_BLOCK_SIZE;
-    // a grid dimension holds at most 2^32 work-items
-    constexpr int64_t max_blocks = UINT32_MAX / bx;
+    // -fsycl-id-queries-range=int limits each launch's global work-items to INT32_MAX.
+    constexpr int64_t max_blocks = INT32_MAX / bx;
     const int64_t tiles0 = (ne0 + bx - 1) / bx;
     const int64_t nblocks = ne01 * tiles0;
     GGML_ASSERT(nblocks <= UINT32_MAX);
