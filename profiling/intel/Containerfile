@@ -1,0 +1,44 @@
+# Development and profiling image for the llama.cpp SYCL backend on Intel GPUs (Xe-LP iGPU, Arc B-series).
+# Base and oneDNN match .devops/intel.Dockerfile; the GPU runtime comes from the kobuk-team PPA, so the host can use the same packages.
+
+ARG ONEAPI_VERSION=2026.2.0-devel-ubuntu24.04
+FROM docker.io/intel/deep-learning-essentials:${ONEAPI_VERSION}
+
+ARG DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends software-properties-common gpg-agent ca-certificates wget git \
+        ninja-build ccache python3 python3-pip libssl-dev pkg-config gdb strace && \
+    add-apt-repository -y ppa:kobuk-team/intel-graphics && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends \
+        libze1 libze-dev libze-intel-gpu1 intel-opencl-icd intel-ocloc libigc-tools \
+        intel-metrics-discovery intel-metrics-library intel-metrics-discovery-dev intel-metrics-library-dev \
+        clinfo xpu-smi && \
+    rm -rf /var/lib/apt/lists/*
+
+# oneDNN left the Deep Learning Essentials package in 2026.0
+RUN wget -q https://registrationcenter-download.intel.com/akdlm/IRC_NAS/46452a4a-7b7f-49f2-be4c-602a900180bb/intel-onednn-2026.1.0.625_offline.sh -O /tmp/onednn.sh && \
+    bash /tmp/onednn.sh -s -a --silent --eula accept && \
+    rm -f /tmp/onednn.sh
+
+# unitrace: kernel timeline, hardware metrics and EU stall sampling over Level Zero
+ARG PTI_GPU_REF=f063d6ce281e70f3922ac94461c678f61b13025f
+RUN git clone https://github.com/intel/pti-gpu.git /tmp/pti-gpu && \
+    git -C /tmp/pti-gpu checkout ${PTI_GPU_REF} && \
+    cmake -S /tmp/pti-gpu/tools/unitrace -B /tmp/pti-gpu/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DBUILD_WITH_MPI=0 -DCMAKE_INSTALL_PREFIX=/opt/unitrace && \
+    cmake --build /tmp/pti-gpu/build && \
+    cmake --install /tmp/pti-gpu/build && \
+    rm -rf /tmp/pti-gpu
+
+ENV PATH="/opt/unitrace/bin:${PATH}"
+
+# build dependencies of a local SYCL runtime / Unified Runtime build (intel/llvm)
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends autoconf automake libtool pkg-config libzstd-dev libhwloc-dev opencl-headers ocl-icd-opencl-dev && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+CMD ["bash"]

@@ -1,0 +1,75 @@
+Debug switches for the SYCL backend (not for commit). Apply: git apply profiling/intel/patches/sycl-debug.patch
+  GGML_SYCL_POOL_POISON=1   fill each new pool allocation with 0xFF (NaN), to catch reads of unwritten memory
+  GGML_SYCL_DBG_SYNC=<OP|ALL>  wait for the device after each node of that op
+  GGML_SYCL_DBG_HASH=1      print an FNV hash of each node output (diff two runs to find the first nondeterministic op)
+  DBG_RT=1 (test-llama-archs)  report the size of the roundtrip difference and rerun on the same context
+
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index c70a64c6c..b78b5d925 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -2401,7 +2401,18 @@ std::unique_ptr<ggml_sycl_pool> ggml_backend_sycl_context::new_pool_for_host(que
+     return std::unique_ptr<ggml_sycl_pool>(new ggml_sycl_pool_host(qptr, device));
+ }
+ 
+-std::unique_ptr<ggml_sycl_pool> ggml_backend_sycl_context::new_pool_for_device(queue_ptr qptr, int device) {
++struct ggml_sycl_pool_poison_dbg : public ggml_sycl_pool {
++    std::unique_ptr<ggml_sycl_pool> inner; queue_ptr q;
++    ggml_sycl_pool_poison_dbg(std::unique_ptr<ggml_sycl_pool> p, queue_ptr q_) : inner(std::move(p)), q(q_) {}
++    void * alloc(size_t size, size_t * actual_size) override {
++        void * ptr = inner->alloc(size, actual_size);
++        if (ptr) { q->memset(ptr, 0xFF, *actual_size).wait(); }
++        return ptr;
++    }
++    void free(void * ptr, size_t size) override { inner->free(ptr, size); }
++};
++
++static std::unique_ptr<ggml_sycl_pool> new_pool_for_device_impl(queue_ptr qptr, int device) {
+ #if defined(GGML_SYCL_SUPPORT_VMM)
+     if (g_ggml_sycl_enable_vmm && ggml_sycl_info().devices[device].vmm) {
+         return std::unique_ptr<ggml_sycl_pool>(new ggml_sycl_pool_vmm(qptr, device));
+@@ -2410,6 +2421,12 @@ std::unique_ptr<ggml_sycl_pool> ggml_backend_sycl_context::new_pool_for_device(q
+     return std::unique_ptr<ggml_sycl_pool>(new ggml_sycl_pool_leg(qptr, device));
+ }
+ 
++std::unique_ptr<ggml_sycl_pool> ggml_backend_sycl_context::new_pool_for_device(queue_ptr qptr, int device) {
++    auto p = new_pool_for_device_impl(qptr, device);
++    if (getenv("GGML_SYCL_POOL_POISON")) { return std::unique_ptr<ggml_sycl_pool>(new ggml_sycl_pool_poison_dbg(std::move(p), qptr)); }
++    return p;
++}
++
+ /// kernels
+ typedef void (*ggml_sycl_op_mul_mat_t)(
+     ggml_backend_sycl_context & ctx,
+@@ -7257,6 +7274,11 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
+             GGML_LOG_ERROR("%s: error: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+         }
+         GGML_ASSERT(ok);
++        { static const char * dbg_sync = getenv("GGML_SYCL_DBG_SYNC"); if (dbg_sync && (!strcmp(dbg_sync, "ALL") || !strcmp(dbg_sync, ggml_op_name(node->op)))) { dpct::dev_mgr::instance().get_device(sycl_ctx->device).queues_wait_and_throw(); } }
++        { static const bool dbg_hash = getenv("GGML_SYCL_DBG_HASH") != nullptr; if (dbg_hash && node->op != GGML_OP_VIEW && node->op != GGML_OP_RESHAPE && node->op != GGML_OP_PERMUTE && node->op != GGML_OP_TRANSPOSE && node->op != GGML_OP_NONE) {
++            std::vector<uint8_t> h(ggml_nbytes(node)); sycl_ctx->stream()->memcpy(h.data(), node->data, h.size()).wait();
++            uint64_t x = 1469598103934665603ull; for (uint8_t c : h) { x = (x ^ c) * 1099511628211ull; }
++            fprintf(stderr, "DBGH %d %s %s %016llx\n", i, ggml_op_name(node->op), node->name, (unsigned long long) x); } }
+     }
+ }
+ 
+diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
+index 64a0a32a5..315962350 100644
+--- a/tests/test-llama-archs.cpp
++++ b/tests/test-llama-archs.cpp
+@@ -1726,6 +1726,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
+                         test_executed = true;
+                         model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share);
+                         logits_dev = get_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, encode);
++                        if (getenv("DBG_RT")) { llama_memory_clear(llama_get_memory(model_and_ctx_dev.second.get()), true); const std::vector<float> again = get_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, encode); size_t nd2=0, first=SIZE_MAX; for (size_t i = 0; i < again.size(); i++) if (again[i] != logits_dev[i]) { nd2++; if (first==SIZE_MAX) first=i; } fprintf(stderr, "DBG_RT same ctx ndiff=%zu first=%zu\n", nd2, first); }
+                         const double nmse_val = nmse(logits_cpu, logits_dev);
+                         snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_val);
+                         status_nmse = "\033[1;32mOK\033[0m";
+@@ -1819,6 +1820,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
+                                 model_and_ctx_roundtrip.first.get(), model_and_ctx_roundtrip.second.get(), tokens, encode);
+                             status_roundtrip = "\033[1;32mOK\033[0m";
+                             GGML_ASSERT(logits_roundtrip.size() == logits_dev.size());
++                            if (getenv("DBG_RT")) { size_t nd=0, first=SIZE_MAX; double md=0; for (size_t i = 0; i < logits_roundtrip.size(); i++) { double dd=fabs((double)logits_roundtrip[i]-logits_dev[i]); if (dd>0){nd++; if(first==SIZE_MAX)first=i; md=std::max(md,dd);} } fprintf(stderr,"DBG_RT n=%zu ndiff=%zu first=%zu maxdiff=%g n_vocab=%d\n", logits_roundtrip.size(), nd, first, md, (int) llama_vocab_n_tokens(llama_model_get_vocab(model_and_ctx_dev.first.get()))); }
+                             for (size_t i = 0; i < logits_roundtrip.size(); i++) {
+                                 if (logits_roundtrip[i] != logits_dev[i]) {
+                                     test_ok = false;
