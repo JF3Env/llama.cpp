@@ -116,7 +116,7 @@ static __dpct_inline__ T op_relu(T x) {
 template<typename T>
 static __dpct_inline__ T op_sigmoid(T x) {
     const float xf = static_cast<float>(x);
-    const float t  = sycl::native::exp(-sycl::fabs(xf));
+    const float t  = sycl::native::exp2(-sycl::fabs(xf) * 1.4426950408889634f);
     return static_cast<T>((xf >= 0.0f ? 1.0f : t) / (1.0f + t));
 }
 
@@ -174,7 +174,8 @@ static __dpct_inline__ T op_softplus(T x) {
     const float xf = (float) x;
     const float ax = op_abs(xf);
     const float m  = sycl::fmax(xf, 0.0f);
-    const float y  = m + sycl::log1p(sycl::exp(-ax));
+    const float e  = sycl::native::exp2(-ax * 1.4426950408889634f);
+    const float y  = m + (e < 1e-4f ? (e - 0.5f * e * e) : (0.6931471805599453f * sycl::native::log2(1.0f + e)));
     return (T) y;
 }
 
@@ -628,17 +629,38 @@ static inline void ggml_sycl_op_unary(
 
     ggml_sycl_detail::dispatch_ggml_sycl_op_unary(ctx, dst,
         [=](const auto* src, auto* dst_ptr, int k_elements, queue_ptr stream) {
-
-            const int num_blocks = ceil_div(k_elements, 256);
-
+            using elem_t = std::remove_const_t<std::remove_pointer_t<decltype(src)>>;
             if (contiguous) {
+                if constexpr (std::is_same_v<elem_t, float>) {
+                    if ((k_elements % 4) == 0 && k_elements > 64 &&
+                        (((uintptr_t) src | (uintptr_t) dst_ptr) & 15u) == 0) {
+                        const int            n4         = k_elements >> 2;
+                        const int            num_blocks = ceil_div(n4, 256);
+                        const sycl::float4 * s4         = reinterpret_cast<const sycl::float4 *>(src);
+                        sycl::float4 *       d4         = reinterpret_cast<sycl::float4 *>(dst_ptr);
+                        stream->parallel_for(
+                            sycl::nd_range<1>(sycl::range<1>(num_blocks) * sycl::range<1>(256),
+                                              sycl::range<1>(256)),
+                            [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                                const int idx = item_ct1.get_global_id(0);
+                                if (idx < n4) {
+                                    const sycl::float4 v = s4[idx];
+                                    d4[idx] = sycl::float4(func(v.x()), func(v.y()), func(v.z()), func(v.w()));
+                                }
+                            });
+                        return;
+                    }
+                }
+                const int wg         = (k_elements <= 64) ? WARP_SIZE : 256;
+                const int num_blocks = ceil_div(k_elements, wg);
                 stream->parallel_for(
-                    sycl::nd_range<1>(sycl::range<1>(num_blocks) * sycl::range<1>(256),
-                                      sycl::range<1>(256)),
+                    sycl::nd_range<1>(sycl::range<1>(num_blocks) * sycl::range<1>(wg),
+                                      sycl::range<1>(wg)),
                     [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                         unary_op_flat_kernel(src, dst_ptr, k_elements, item_ct1, func);
                     });
             } else {
+                const int num_blocks = ceil_div(k_elements, 256);
                 // Launch-invariant divisors: compute the magic numbers once on the host so the
                 // kernel never issues an integer divide. Only the strided path needs them.
                 const sycl::uint3 ne0_fd = init_fastdiv_values((uint32_t) ne0);
@@ -675,6 +697,30 @@ static inline void ggml_sycl_op_unary_gated(
             // o0 == n and o1 == n make the index math the identity, so index flat
             // note: not ggml_is_contiguous - a fused [gate|up] src0 is contiguous with o0 == 2n
             if (o0 == n && o1 == n) {
+                using elem_t = std::remove_const_t<std::remove_pointer_t<decltype(x_ptr)>>;
+                if constexpr (std::is_same_v<elem_t, float>) {
+                    if ((k % 4) == 0 && k > 0 &&
+                        (((uintptr_t) x_ptr | (uintptr_t) g_ptr | (uintptr_t) dst_ptr) & 15u) == 0) {
+                        const uint64_t       n4   = k >> 2;
+                        const uint32_t       nb4  = (uint32_t) ceil_div(n4, (uint64_t) SYCL_GLU_BLOCK_SIZE);
+                        const sycl::float4 * x4   = reinterpret_cast<const sycl::float4 *>(x_ptr);
+                        const sycl::float4 * g4   = reinterpret_cast<const sycl::float4 *>(g_ptr);
+                        sycl::float4 *       d4   = reinterpret_cast<sycl::float4 *>(dst_ptr);
+                        main_stream->parallel_for(
+                            sycl::nd_range<1>(sycl::range<1>(nb4) * sycl::range<1>(SYCL_GLU_BLOCK_SIZE),
+                                              sycl::range<1>(SYCL_GLU_BLOCK_SIZE)),
+                            [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                                const uint64_t idx = item_ct1.get_global_id(0);
+                                if (idx < n4) {
+                                    const sycl::float4 xv = x4[idx];
+                                    const sycl::float4 gv = g4[idx];
+                                    d4[idx] = sycl::float4(func(xv.x()) * gv.x(), func(xv.y()) * gv.y(),
+                                                           func(xv.z()) * gv.z(), func(xv.w()) * gv.w());
+                                }
+                            });
+                        return;
+                    }
+                }
                 main_stream->parallel_for(launch_range,
                     [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                         unary_gated_op_flat_kernel(x_ptr, g_ptr, dst_ptr, k, item_ct1, func);

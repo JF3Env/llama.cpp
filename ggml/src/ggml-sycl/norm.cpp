@@ -131,7 +131,7 @@ static void group_norm_f32(const float* x, float* dst, const int64_t group_size,
     }
 }
 
-template <bool do_multiply = false, bool do_add = false>
+template <bool do_multiply = false, bool do_add = false, bool cache_x = false>
 static void rms_norm_f32(const float* x, float* dst, const int ncols,
     const int64_t src_stride_col, const int64_t src_stride_row, const int64_t src_stride_channel, const int64_t src_stride_sample,
     const int64_t dst_stride_col, const int64_t dst_stride_row, const int64_t dst_stride_channel, const int64_t dst_stride_sample,
@@ -185,8 +185,20 @@ static void rms_norm_f32(const float* x, float* dst, const int ncols,
         contig = contig && (uintptr_t) add % 16 == 0;
     }
     const int n4 = ncols / 4;
+    sycl::float4 xv[cache_x ? 2 : 1];
+    const bool   use_cached = cache_x && contig && (n4 <= 2 * block_size);
 
-    if (contig) {
+    if (use_cached) {
+        const sycl::float4 * x4 = reinterpret_cast<const sycl::float4 *>(x);
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int i = tid + k * block_size;
+            if (i < n4) {
+                xv[k] = x4[i];
+                tmp += sycl::dot(xv[k], xv[k]);
+            }
+        }
+    } else if (contig) {
         const sycl::float4 * x4 = reinterpret_cast<const sycl::float4 *>(x);
         for (int i = tid; i < n4; i += block_size) {
             const sycl::float4 v = x4[i];
@@ -222,7 +234,28 @@ static void rms_norm_f32(const float* x, float* dst, const int ncols,
     const float mean = tmp / ncols;
     const float scale = sycl::rsqrt(mean + eps);
 
-    if (contig) {
+    if (use_cached) {
+        sycl::float4 *       d4 = reinterpret_cast<sycl::float4 *>(dst);
+        const sycl::float4 * m4 = reinterpret_cast<const sycl::float4 *>(mul);
+        const sycl::float4 * a4 = reinterpret_cast<const sycl::float4 *>(add);
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int i = tid + k * block_size;
+            if (i < n4) {
+                const sycl::float4 v = xv[k];
+                if constexpr (do_multiply && do_add) {
+                    const sycl::float4 m = m4[i];
+                    const sycl::float4 a = a4[i];
+                    d4[i]                = scale * v * m + a;
+                } else if constexpr (do_multiply) {
+                    const sycl::float4 m = m4[i];
+                    d4[i]                = scale * v * m;
+                } else {
+                    d4[i] = scale * v * scale_mul;
+                }
+            }
+        }
+    } else if (contig) {
         const sycl::float4 * x4 = reinterpret_cast<const sycl::float4 *>(x);
         sycl::float4 *       d4 = reinterpret_cast<sycl::float4 *>(dst);
         const sycl::float4 * m4 = reinterpret_cast<const sycl::float4 *>(mul);
@@ -308,7 +341,7 @@ static void norm_f32_sycl(const float * x, float * dst, const int ncols, const i
             });
     }
     else {
-        const int work_group_size = ggml_sycl_info().max_work_group_sizes[device];
+        const int work_group_size = std::min(256, ggml_sycl_info().max_work_group_sizes[device]);
         assert(work_group_size % (WARP_SIZE * WARP_SIZE) == 0);
         const sycl::range<3> block_dims(1, 1, work_group_size);
         /*
@@ -351,7 +384,7 @@ static void group_norm_f32_sycl(const float* x, float* dst,
             });
     }
     else {
-        const int max_work_group_size = ggml_sycl_info().max_work_group_sizes[device];
+        const int max_work_group_size = std::min(256, ggml_sycl_info().max_work_group_sizes[device]);
         const int work_group_size = max_work_group_size / WARP_SIZE * WARP_SIZE;
         const sycl::range<3> block_dims(1, 1, work_group_size);
         /*
@@ -494,21 +527,34 @@ static void rms_norm_mul_f32_sycl(const float* x, const float* mul, float* dst, 
             });
     }
     else {
-        const int work_group_size = ggml_sycl_info().max_work_group_sizes[device];
+        const int work_group_size = std::min(256, ggml_sycl_info().max_work_group_sizes[device]);
         assert(work_group_size % (WARP_SIZE * WARP_SIZE) == 0);
         const sycl::range<3> block_dims(1, 1, work_group_size);
         stream->submit([&](sycl::handler& cgh) {
             sycl::local_accessor<float, 1> s_sum_acc_ct1(sycl::range<1>(work_group_size / WARP_SIZE), cgh);
-            cgh.parallel_for(
-                sycl::nd_range<3>(global_dims * block_dims, block_dims),
-                [=](sycl::nd_item<3> item_ct1)
-                [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                    rms_norm_f32<true>(x, dst, ncols,
-                        src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
-                        dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
-                        eps, item_ct1, get_pointer(s_sum_acc_ct1), work_group_size,
-                        mul, mul_stride_row, mul_stride_channel, mul_stride_sample, mul_nrows, mul_nchannels, mul_nsamples);
-                });
+            if (ncols <= 2 * work_group_size * 4) {
+                cgh.parallel_for(
+                    sycl::nd_range<3>(global_dims * block_dims, block_dims),
+                    [=](sycl::nd_item<3> item_ct1)
+                    [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                        rms_norm_f32<true, false, true>(x, dst, ncols,
+                            src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
+                            dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
+                            eps, item_ct1, get_pointer(s_sum_acc_ct1), work_group_size,
+                            mul, mul_stride_row, mul_stride_channel, mul_stride_sample, mul_nrows, mul_nchannels, mul_nsamples);
+                    });
+            } else {
+                cgh.parallel_for(
+                    sycl::nd_range<3>(global_dims * block_dims, block_dims),
+                    [=](sycl::nd_item<3> item_ct1)
+                    [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                        rms_norm_f32<true>(x, dst, ncols,
+                            src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
+                            dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
+                            eps, item_ct1, get_pointer(s_sum_acc_ct1), work_group_size,
+                            mul, mul_stride_row, mul_stride_channel, mul_stride_sample, mul_nrows, mul_nchannels, mul_nsamples);
+                    });
+            }
             });
     }
 }
@@ -540,7 +586,7 @@ static void rms_norm_mul_add_f32_sycl(const float* x, const float* mul, const fl
             });
     }
     else {
-        const int work_group_size = ggml_sycl_info().max_work_group_sizes[device];
+        const int work_group_size = std::min(256, ggml_sycl_info().max_work_group_sizes[device]);
         assert(work_group_size % (WARP_SIZE * WARP_SIZE) == 0);
         const sycl::range<3> block_dims(1, 1, work_group_size);
         stream->submit([&](sycl::handler& cgh) {
@@ -597,10 +643,10 @@ static void l2_norm_f32_sycl(const float *   x,
             });
     }
     else {
-        const int work_group_size = ggml_sycl_info().max_work_group_sizes[device];
+        const int work_group_size = std::min(256, ggml_sycl_info().max_work_group_sizes[device]);
         assert(work_group_size % (warp_size * warp_size) == 0);
         const sycl::range<3> block_dims(1, 1, work_group_size);
-        int lsm_size =  block_dims[2] > warp_size ? work_group_size / warp_size * sizeof(float): 0;
+        const int lsm_size = work_group_size / warp_size;
         stream->submit([&](sycl::handler& cgh) {
             sycl::local_accessor<float, 1> s_sum_acc_ct1(sycl::range<1>(lsm_size),
                 cgh);
@@ -1176,7 +1222,8 @@ static void add_rms_norm_mul_f32_sycl(const float * a,
                                       const float   eps,
                                       queue_ptr     stream,
                                       int           device) {
-    const int work_group_size = ggml_sycl_info().max_work_group_sizes[device];
+    const int max_wg          = ggml_sycl_info().max_work_group_sizes[device];
+    const int work_group_size = (ncols <= 2048) ? std::min(256, max_wg) : max_wg;
     GGML_ASSERT(work_group_size % (WARP_SIZE * WARP_SIZE) == 0);
     const sycl::range<3> global_dims(1, 1, nrows);
     const sycl::range<3> block_dims(1, 1, work_group_size);

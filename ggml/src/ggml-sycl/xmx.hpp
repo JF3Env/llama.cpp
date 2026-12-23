@@ -120,8 +120,13 @@ template <typename F> inline void xmx_visit_combo(int idx, F && f) {
     switch (idx) {
         case 0: xmx_call_combo<xmx_combo<xmx_half, xmx_half, 8, 16, 16, 16>>(f);  break; // Xe2, Xe3, Xe-HPC
         case 1: xmx_call_combo<xmx_combo<xmx_half, xmx_half, 16, 16, 16, 16>>(f); break; // Xe2, Xe3, Xe-HPC
-        case 2: xmx_call_combo<xmx_combo<xmx_half, xmx_half, 32, 64, 16, 16>>(f); break; // Xe2, Xe3, Xe-HPC
-        case 3: xmx_call_combo<xmx_combo<xmx_half, xmx_half, 32, 64, 32, 16>>(f); break; // Xe2, Xe3, Xe-HPC
+#if !defined(__SYCL_TARGET_INTEL_GPU_BMG_G31__)
+        case 2: xmx_call_combo<xmx_combo<xmx_half, xmx_half, 32, 64, 16, 16>>(f); break; // Xe-HPC
+        case 3: xmx_call_combo<xmx_combo<xmx_half, xmx_half, 32, 64, 32, 16>>(f); break; // Xe-HPC
+#else
+        case 2: break;
+        case 3: break;
+#endif
         case 4: xmx_call_combo<xmx_combo<xmx_half, xmx_half, 8, 8, 16, 8>>(f);    break; // Xe-HPG (Arc A), ARL-H
         case 5: xmx_call_combo<xmx_combo<xmx_tf32, xmx_tf32, 8, 16, 8, 16>>(f);   break; // Xe2, Xe3, Xe-HPC
         case 6: xmx_call_combo<xmx_combo<xmx_bf16, xmx_bf16, 8, 16, 16, 16>>(f);  break; // Xe2, Xe3, Xe-HPC
@@ -210,11 +215,20 @@ inline int xmx_emulated_hw_combos() {
 // (ggml_sycl_xmx::hw_sub_group_size: emulated, a logical sub-group of 8 runs on hardware sub-groups of
 // 16). Cached per device: on a mixed box the first caller's verdict is not the others'.
 inline int xmx_device_combos(const sycl::device & dev) {
+    thread_local bool         tls_valid = false;
+    thread_local sycl::device tls_dev;
+    thread_local int          tls_val   = 0;
+    if (tls_valid && tls_dev == dev) {
+        return tls_val;
+    }
     static std::mutex                            mtx;
     static std::unordered_map<sycl::device, int> known;
     std::lock_guard<std::mutex>                  lock(mtx);
     const auto                                   it = known.find(dev);
     if (it != known.end()) {
+        tls_dev   = dev;
+        tls_val   = it->second;
+        tls_valid = true;
         return it->second;
     }
     int native = 0, launchable = 0;
@@ -244,6 +258,9 @@ inline int xmx_device_combos(const sycl::device & dev) {
     GGML_LOG_INFO("%s: %s: XMX combinations available 0x%x (emulated 0x%x)\n", __func__,
                   dev.get_info<sycl::info::device::name>().c_str(), available, available & ~native);
     known.emplace(dev, available);
+    tls_dev   = dev;
+    tls_val   = available;
+    tls_valid = true;
     return available;
 }
 
@@ -324,15 +341,7 @@ inline int xmx_pick_combo(dpct::queue_ptr stream, ggml_type src0_type, ggml_type
             });
         }
     }
-    // log each distinct decision once
-    static std::mutex                                         mtx;
-    static std::set<std::tuple<size_t, int, int, int32_t, int, int>> seen;
-    std::lock_guard<std::mutex>                               lock(mtx);
-    if (seen.emplace(std::hash<sycl::device>{}(dev), (int) src0_type, (int) src1_type, src1_prec, shapes, best).second) {
-        GGML_LOG_INFO("%s: src0 %s, src1 %s, src1 prec %d -> %s\n", __func__, ggml_type_name(src0_type),
-                      ggml_type_name(src1_type), src1_prec,
-                      best >= 0 ? xmx_combo_name(best).c_str() : "none (fallback)");
-    }
+    GGML_UNUSED(best);
     return best;
 }
 

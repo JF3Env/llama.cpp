@@ -512,7 +512,9 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                     }
                     sycl::group_barrier(it.get_group());
 
-                    prefetch_rows(Kh, p.nb11, t0 + TK);
+                    if (t0 + TK < k_end) {
+                        prefetch_rows(Kh, p.nb11, t0 + TK);
+                    }
 
                     // O^T = diag(alpha) O^T + V^T P^T. A = V^T (8 dims x 16 keys, lane = key), B = P^T (16 keys x 16 rows)
 #pragma unroll
@@ -554,7 +556,8 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                                 qw[NDW] = odd_b ? 0u : vr[wd_q + NDW];
                             }
                             const uint32_t sc = odd_b ? (sc_w >> 16) : (sc_w & 0xFFFFu);
-                            const float    dv = jv ? static_cast<float>(sycl::bit_cast<sycl::half>((uint16_t) sc)) : 0.0f;
+                            const bool     v_ok = jv && (!kr_seq || kr_seq[j] >= 0);
+                            const float    dv   = v_ok ? static_cast<float>(sycl::bit_cast<sycl::half>((uint16_t) sc)) : 0.0f;
 #pragma unroll
                             for (int x = 0; x < XT; ++x) {
 #pragma unroll
@@ -573,7 +576,8 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                             uint32_t q[NQ];
                             load_block(vr, vp, kg * 16 + lane, vb, wv);
                             fa_dpas_split_block<NQ>(wv, (vb + vp) % 2 != 0, sc, q);
-                            const float dv = jv ? static_cast<float>(sycl::bit_cast<sycl::half>((uint16_t) sc)) : 0.0f;
+                            const bool  v_ok = jv && (!kr_seq || kr_seq[j] >= 0);
+                            const float dv   = v_ok ? static_cast<float>(sycl::bit_cast<sycl::half>((uint16_t) sc)) : 0.0f;
 #pragma unroll
                             for (int x = 0; x < XT; ++x) {
 #pragma unroll
@@ -696,8 +700,8 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
     p.nb33       = mask ? mask->nb[3] : 0;
 
     // split the keys so that all work-groups run in one wave
-    // SLM fits about 4 work-groups per Xe2 core with 16 rows, 2 with 32. Xe2 core = 8 EUs, nsm = EUs / 16.
-    const int xe_cores = std::max(1, ggml_sycl_info().devices[ctx.device].nsm * 2);
+    // SLM fits about 4 work-groups per Xe2 core with 16 rows, 2 with 32.
+    const int xe_cores = std::max(1, ggml_sycl_info().devices[ctx.device].nsm);
     const int wave     = xe_cores * (NR16 == 1 ? 4 : 2);
     const int ntiles   = (ne11 + TK - 1) / TK;
     int nsplit = std::max(1, std::min(wave / (nkvh * ne03 * p.nqc), ntiles));
@@ -753,13 +757,19 @@ template <bool Q8> static void fattn_dpas_dispatch(ggml_backend_sycl_context & c
                     (uintptr_t) t->data % 16 == 0;
     }
 
-    // small batch decode: staged K/V tiles are faster at long context
-    if (D == 256 && ne01 <= 4 && ne01 * G <= 32 && aligned16) {
+    // small batch decode and SVIP verify: staged K/V tiles with NR16=2 avoid 2x K/V double-read
+    if (D == 256 && ne01 >= 2 && ne01 <= 8 && aligned16) {
         if (ne01 * G <= 16) {
             fattn_dpas_case<256, 1, 8, 1, 1, Q8>(ctx, dst);
+        } else if (dst->src[5] != nullptr && dst->src[5]->ne[0] <= 4096) {
+            fattn_dpas_case<256, 2, 4, 2, 1, Q8>(ctx, dst);
         } else {
             fattn_dpas_case<256, 2, 8, 2, 1, Q8>(ctx, dst);
         }
+        return;
+    }
+    if (D == 256 && ne01 == 1 && Q->ne[3] == 1 && K->ne[2] <= 2 && Q8 && dst->src[5] != nullptr && dst->src[5]->ne[0] <= 4096 && ne01 * G <= 16) {
+        fattn_dpas_case<256, 1, 4, 1, 0, Q8>(ctx, dst);
         return;
     }
     const bool rows16 = ne01 * G <= 16;

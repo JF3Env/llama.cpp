@@ -6,6 +6,7 @@
 #include "llama-model.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -895,7 +896,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     };
 
     // Sequences present in this ubatch, only their pools are scored.
-    std::vector<uint8_t> seq_in_ub(LLAMA_MAX_SEQ, 0);
+    std::array<uint8_t, LLAMA_MAX_SEQ> seq_in_ub{};
     for (uint32_t i = 0; i < n_tokens; ++i) {
         for (int32_t k = 0; k < ubatch->n_seq_id[i]; ++k) {
             seq_in_ub[ubatch->seq_id[i][k]] = 1;
@@ -913,12 +914,17 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     }
 
     // in order mode a token sees the pools and the tail up to its own rank in the sequence, which its cell pins down
-    std::vector<int64_t> rank;
+    std::array<int64_t, 16> rank_buf;
+    std::vector<int64_t>    rank_heap;
+    int64_t * rank = rank_buf.data();
     if (by_order) {
         const auto &   sinfo = sinfos_kpool[i_cur];
         const uint32_t n_tps = (uint32_t) sinfo.size();
 
-        rank.resize(n_tokens);
+        if (n_tokens > rank_buf.size()) {
+            rank_heap.resize(n_tokens);
+            rank = rank_heap.data();
+        }
         for (uint32_t i = 0; i < n_tokens; ++i) {
             rank[i] = kpool_rank(lay.seqs[ubatch->seq_id[i][0]].cells, ubatch->pos[i], sinfo.idxs[i / n_tps][i % n_tps]);
             GGML_ASSERT(rank[i] >= 0);
@@ -943,7 +949,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     }
 
     // pools are laid out per sequence
-    std::vector<uint32_t>  seq_pool_start(LLAMA_MAX_SEQ, 0);
+    std::array<uint32_t, LLAMA_MAX_SEQ> seq_pool_start{};
     std::vector<llama_pos> pool_end;
     if (!by_order) {
         pool_end.reserve(n_pool);
@@ -961,10 +967,11 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     // the reps of all pools, the padded new entries must not write them
     const int64_t n_cells = (int64_t) kv_size*n_stream_kv;
-    // one padded entry can take cell 0 when one sequence holds all pools from cell 0: it is the first member of a pool, never a rep
+    // Padded entries take the known non-rep cells of existing contiguous pools (first kpool - 1 cells of each pool).
     const auto & first_seq = lay.seqs[ubatch->seq_id[0][0]];
-    const bool pad_zero = n_new_g - n_new == 1 && by_order && kpool > 1 && first_seq.pools.size() == st.n_pool_real &&
-                          first_seq.strm == 0 && first_seq.cells.front().second == 0;
+    const bool pad_zero = n_new_g > n_new && by_order && kpool > 1 && first_seq.pools.size() == st.n_pool_real &&
+                          first_seq.strm == 0 && first_seq.cells.front().second == 0 &&
+                          (uint64_t) (n_new_g - n_new) <= (uint64_t) st.n_pool_real * (kpool - 1);
     std::vector<uint8_t> is_rep(n_new_g > n_new && !pad_zero ? n_cells : 0, 0);
 
     uint32_t i_new  = 0;
@@ -1040,14 +1047,21 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     if (n_new_g > n_new) {
         int64_t pad_cell = 0;
         for (uint32_t i = n_new; i < n_new_g; ++i, ++pad_cell) {
-            while (!pad_zero && pad_cell < n_cells && is_rep[pad_cell]) {
-                ++pad_cell;
+            int64_t chosen = pad_cell;
+            if (pad_zero) {
+                const uint32_t j_pad = i - n_new;
+                chosen = (int64_t) (j_pad / (kpool - 1)) * (int64_t) kpool + (int64_t) (j_pad % (kpool - 1));
+            } else {
+                while (pad_cell < n_cells && is_rep[pad_cell]) {
+                    ++pad_cell;
+                }
+                chosen = pad_cell;
             }
-            GGML_ASSERT(pad_cell < n_cells);
+            GGML_ASSERT(chosen < n_cells);
             for (uint32_t k = 0; k < kpool; ++k) {
-                nidx[(size_t) i*kpool + k] = (int32_t) pad_cell;
+                nidx[(size_t) i*kpool + k] = (int32_t) chosen;
             }
-            nrep[i] = pad_cell;
+            nrep[i] = chosen;
         }
     }
 

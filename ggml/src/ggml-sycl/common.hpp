@@ -573,6 +573,13 @@ struct ggml_backend_sycl_context {
             }
             moe_dedup_buf = nullptr;
         }
+        if (router_done_cnt_buf != nullptr && router_done_cnt_q != nullptr) {
+            try {
+                sycl::free(router_done_cnt_buf, *router_done_cnt_q);
+            } catch (...) {
+            }
+            router_done_cnt_buf = nullptr;
+        }
         if (q8_1_cache_pool != nullptr && q8_1_cache_q != nullptr) {
             try {
                 sycl::free(q8_1_cache_pool, *q8_1_cache_q);
@@ -667,10 +674,19 @@ struct ggml_backend_sycl_context {
 
     void * get_moe_dedup_buf(sycl::queue * q) {
         if (moe_dedup_buf == nullptr) {
-            moe_dedup_buf = sycl::malloc_device(512, *q);
+            moe_dedup_buf = sycl::malloc_device(1024, *q);
             moe_dedup_q   = q;
         }
         return moe_dedup_buf;
+    }
+
+    uint32_t * get_router_done_cnt_buf(sycl::queue * q) {
+        if (router_done_cnt_buf == nullptr) {
+            router_done_cnt_buf = sycl::malloc_device<uint32_t>(16, *q);
+            q->memset(router_done_cnt_buf, 0, 16 * sizeof(uint32_t)).wait();
+            router_done_cnt_q = q;
+        }
+        return router_done_cnt_buf;
     }
 
     void moe_dedup_invalidate(const void * dst_ptr, size_t dst_bytes) {
@@ -690,6 +706,8 @@ struct ggml_backend_sycl_context {
 
     void *                     moe_dedup_buf          = nullptr;
     sycl::queue *              moe_dedup_q            = nullptr;
+    uint32_t *                 router_done_cnt_buf    = nullptr;
+    sycl::queue *              router_done_cnt_q      = nullptr;
     const void *               last_dedup_ids         = nullptr;
     const void *               last_dedup_tensor      = nullptr;
     size_t                     last_dedup_bytes       = 0;
@@ -697,13 +715,24 @@ struct ggml_backend_sycl_context {
     int                        last_dedup_n_tokens    = 0;
     size_t                     last_dedup_stride      = 0;
 
-    static constexpr size_t set_async_ring_slots = 16;
-    static constexpr size_t set_async_slot_size  = 256 * 1024;
+    static constexpr size_t set_async_ring_slots = 4;
+    static constexpr size_t set_async_slot_size  = 2 * 1024 * 1024;
+    static constexpr size_t set_async_max_ops    = 32;
+    struct set_async_op {
+        char *   dst;
+        uint32_t src_off;
+        uint32_t nbytes;
+    };
     char *                  set_async_ring       = nullptr;
     sycl::queue *           set_async_ring_q     = nullptr;
     size_t                  set_async_slot       = 0;
+    size_t                  set_async_used       = 0;
+    uint32_t                set_async_n_ops      = 0;
+    set_async_op            set_async_ops[set_async_max_ops];
     sycl::event             set_async_events[set_async_ring_slots];
     bool                    set_async_pending[set_async_ring_slots] = { false };
+    uint64_t                last_graph_uid       = 0;
+    ggml_sycl_graph *       last_graph           = nullptr;
 
     queue_ptr stream(int device, int stream) {
         if (qptrs[device][stream] == nullptr) {
@@ -797,6 +826,9 @@ struct ggml_backend_sycl_context {
 
     ggml_sycl_graph * sycl_graph(const void * first_node_ptr) {
         const int64_t time_now = ggml_time_us();
+        if (last_graph) {
+            last_graph->last_used_time = time_now;
+        }
         const int64_t eviction_timeout_us = g_ggml_sycl_graph_eviction_timeout * 1'000'000LL;
 
         // sweep every half the eviction timeout, evicting graphs unused for >= the eviction timeout
@@ -804,6 +836,10 @@ struct ggml_backend_sycl_context {
             last_graph_eviction_sweep = time_now;
             for (auto it = sycl_graphs.begin(); it != sycl_graphs.end(); ) {
                 if (time_now - it->second->last_used_time >= eviction_timeout_us) {
+                    if (last_graph == it->second.get()) {
+                        last_graph     = nullptr;
+                        last_graph_uid = 0;
+                    }
                     it = sycl_graphs.erase(it);
                 } else {
                     ++it;
@@ -820,6 +856,10 @@ struct ggml_backend_sycl_context {
                     if (cur->second->last_used_time < oldest->second->last_used_time) {
                         oldest = cur;
                     }
+                }
+                if (last_graph == oldest->second.get()) {
+                    last_graph     = nullptr;
+                    last_graph_uid = 0;
                 }
                 sycl_graphs.erase(oldest);
             }

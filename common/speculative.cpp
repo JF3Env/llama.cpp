@@ -470,6 +470,9 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
+                if (dp.result_q) {
+                    dp.result_q->clear();
+                }
             }
         }
     }
@@ -916,6 +919,9 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
+                if (dp.result_q) {
+                    dp.result_q->clear();
+                }
             }
         }
     }
@@ -2315,7 +2321,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         // keep track of which sequences are still drafting
         int n_drafting = 0;
-        std::vector<bool> drafting(n_seq);
+        std::vector<uint8_t> drafting(n_seq, 0);
+        std::vector<float>   cum_p(n_seq, 1.0f);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -2325,7 +2332,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             n_drafting++;
-            drafting[seq_id] = true;
+            drafting[seq_id] = 1;
             // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
             if (!params.probabilistic) {
                 dp.result_q = nullptr;
@@ -2389,7 +2396,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 auto * smpl = smpls[seq_id].get();
 
                 const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
-                const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
 
                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
 
@@ -2399,12 +2405,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                             common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
                 }
 
-                // add drafted token for each sequence
-                const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
+                auto & dp = dparams.at(seq_id);
+                const llama_token id = dp.result_q ? id_sampled : cur_p->data[0].id;
+                float p_tok = cur_p->data[0].p;
+                if (dp.result_q && id != cur_p->data[0].id) {
+                    p_tok = 0.0f;
+                    for (size_t k = 0; k < cur_p->size; ++k) {
+                        if (cur_p->data[k].id == id) {
+                            p_tok = cur_p->data[k].p;
+                            break;
+                        }
+                    }
+                }
 
-                // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
-                    drafting[seq_id] = false;
+                // SVIP Bellman cumulative-probability stopping when n_max > 4; preserve flat p_min for n_max <= 4
+                const int n_max_eff = std::min(params.n_max, dp.n_max);
+                if (p_tok < params.p_min && !(n_max_eff > 4 && i == 0 && p_tok >= 0.25f)) {
+                    drafting[seq_id] = 0;
                     n_drafting--;
 
                     continue;
@@ -2412,7 +2429,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 common_sampler_accept(smpl, id, true);
 
-                auto & dp = dparams.at(seq_id);
                 auto & result = *dp.result;
 
                 result.push_back(id);
@@ -2421,12 +2437,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if (params.n_max <= (int) result.size()) {
-                    drafting[seq_id] = false;
+                if (n_max_eff <= (int) result.size()) {
+                    drafting[seq_id] = 0;
                     n_drafting--;
                     continue;
                 }
 
+                cum_p[seq_id] *= p_tok;
+                if (n_max_eff > 4) {
+                    static constexpr float kTauStep[8] = { 0.22f, 0.26f, 0.32f, 0.38f, 0.45f, 0.55f, 0.65f, 0.75f };
+                    const float tau = kTauStep[std::min(i, 7)];
+                    if (cum_p[seq_id] < tau) {
+                        drafting[seq_id] = 0;
+                        n_drafting--;
+                        continue;
+                    }
+                }
+
+                const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
                 if (chain_heads) {
                     // ref: https://github.com/ggml-org/llama.cpp/pull/24340#discussion_r3448031546
                     chain_h[seq_id].insert(chain_h[seq_id].end(), h_row, h_row + n_embd);
@@ -2470,6 +2498,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
+                if (dp.result_q) {
+                    dp.result_q->clear();
+                }
             }
         }
     }

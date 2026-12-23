@@ -304,6 +304,70 @@ template <> struct esimd_reorder_q_traits<GGML_TYPE_Q4_K> {
         return { qs, scales, dm };
     }
 
+    static ESIMD_INLINE void mac_pair_bpr2(
+            const ptrs & pa, size_t bia0,
+            const ptrs & pb, size_t bib0, bool has_b,
+            const float * y,
+            sycl::ext::intel::esimd::simd<float, 32> & acc_a,
+            sycl::ext::intel::esimd::simd<float, 32> & acc_b) {
+        using namespace sycl::ext::intel::esimd;
+        const properties weight_props{ cache_hint_L1<cache_hint::uncached>, cache_hint_L2<cache_hint::cached> };
+
+        simd<uint8_t, 256> qs_a_both     = block_load<uint8_t, 256>(pa.qs + bia0 * (QK_K / 2), weight_props);
+        simd<uint8_t, 256> qs_b_both     = 0;
+        simd<uint8_t, 24>  scales_a_both = block_load<uint8_t, 24>(pa.scales + bia0 * K_SCALE_SIZE, element_aligned_tag{});
+        simd<uint8_t, 24>  scales_b_both = 0;
+        simd<float, 4>     dm_a_f        = block_load<sycl::half, 4>(pa.dm + bia0 * 2, element_aligned_tag{});
+        simd<float, 4>     dm_b_f        = 0.0f;
+        if (has_b) {
+            qs_b_both     = block_load<uint8_t, 256>(pb.qs + bib0 * (QK_K / 2), weight_props);
+            scales_b_both = block_load<uint8_t, 24>(pb.scales + bib0 * K_SCALE_SIZE, element_aligned_tag{});
+            dm_b_f        = block_load<sycl::half, 4>(pb.dm + bib0 * 2, element_aligned_tag{});
+        }
+
+#pragma unroll
+        for (int ib = 0; ib < 2; ++ib) {
+            const float dall_a = dm_a_f[ib * 2 + 0];
+            const float dmin_a = dm_a_f[ib * 2 + 1];
+            const float dall_b = dm_b_f[ib * 2 + 0];
+            const float dmin_b = dm_b_f[ib * 2 + 1];
+            simd<float, 8> scale_f_a, min_f_a, scale_f_b, min_f_b;
+            unpack_scale_min_k4(scales_a_both.select<12, 1>(ib * 12), dall_a, dmin_a, scale_f_a, min_f_a);
+            unpack_scale_min_k4(scales_b_both.select<12, 1>(ib * 12), dall_b, dmin_b, scale_f_b, min_f_b);
+            simd<uint8_t, 128> qs_a = qs_a_both.select<128, 1>(ib * 128);
+            simd<uint8_t, 128> qs_b = qs_b_both.select<128, 1>(ib * 128);
+            simd<float, 256> y_vec = block_load<float, 256>(y + (size_t) ib * QK_K, element_aligned_tag{});
+
+#pragma unroll
+            for (int sb = 0; sb < 8; sb += 2) {
+                const int q_offset = sb * 16;
+                simd<float, 32> y_lo = y_vec.select<32, 1>(sb * 32);
+                simd<float, 32> y_hi = y_vec.select<32, 1>((sb + 1) * 32);
+
+                const float s_a0 = scale_f_a[sb];
+                const float s_a1 = scale_f_a[sb + 1];
+                const float m_a0 = min_f_a[sb];
+                const float m_a1 = min_f_a[sb + 1];
+                const float s_b0 = scale_f_b[sb];
+                const float s_b1 = scale_f_b[sb + 1];
+                const float m_b0 = min_f_b[sb];
+                const float m_b1 = min_f_b[sb + 1];
+
+                simd<uint8_t, 32> qa_raw = qs_a.select<32, 1>(q_offset);
+                simd<uint8_t, 32> qb_raw = qs_b.select<32, 1>(q_offset);
+                simd<float, 32> deq_a_lo = convert<float>(qa_raw & simd<uint8_t, 32>(0x0F)) * s_a0 + m_a0;
+                simd<float, 32> deq_a_hi = convert<float>(qa_raw >> simd<uint8_t, 32>(4)) * s_a1 + m_a1;
+                simd<float, 32> deq_b_lo = convert<float>(qb_raw & simd<uint8_t, 32>(0x0F)) * s_b0 + m_b0;
+                simd<float, 32> deq_b_hi = convert<float>(qb_raw >> simd<uint8_t, 32>(4)) * s_b1 + m_b1;
+
+                acc_a += y_lo * deq_a_lo;
+                acc_b += y_lo * deq_b_lo;
+                acc_a += y_hi * deq_a_hi;
+                acc_b += y_hi * deq_b_hi;
+            }
+        }
+    }
+
     static ESIMD_INLINE void mac_pair(
             const ptrs & pa, size_t bia,
             const ptrs & pb, size_t bib, bool has_b,
@@ -392,23 +456,30 @@ template <> struct esimd_reorder_q_traits<GGML_TYPE_IQ4_XS> {
             sycl::ext::intel::esimd::simd<int8_t, 128> & lo_s8,
             sycl::ext::intel::esimd::simd<int8_t, 128> & hi_s8) {
         using namespace sycl::ext::intel::esimd;
-        constexpr uint32_t M = 0x11111111u;
-        const simd<uint32_t, 32> c0 = q4 & M;
-        const simd<uint32_t, 32> c1 = (q4 >> 1) & M;
-        const simd<uint32_t, 32> c2 = (q4 >> 2) & M;
-        const simd<uint32_t, 32> c3 = (q4 >> 3) & M;
+        const simd<uint32_t, 32> M11(0x11111111u);
+        const simd<uint32_t, 32> M33(0x33333333u);
+        const simd<uint32_t, 32> M44(0x44444444u);
+        const simd<uint32_t, 32> M0F(0x0F0F0F0Fu);
 
-        const simd<uint32_t, 32> c9_14 = c3 & ((c0 ^ c1) | (c0 ^ c2));
-        const simd<uint32_t, 32> hi    = (q4 - c9_14) ^ 0x88888888u;
+        const simd<uint32_t, 32> q1 = q4 >> 1;
+        const simd<uint32_t, 32> q2 = q4 >> 2;
+        const simd<uint32_t, 32> q3 = q4 >> 3;
 
-        const simd<uint32_t, 32> b0 = ((~c3 & ((~c2 & (~c0 | c1)) | (c2 & ~c1))) | (c3 & ~(c0 & c1 & ~c2))) & M;
-        const simd<uint32_t, 32> b1 = ((~c2 & c1 & c0) | (~c3 & c2 & (~c0 | c1))) & M;
-        const simd<uint32_t, 32> b2 = ((~c3 & ((c1 ^ c2) | (c2 & c0))) | (c3 & ((~c2 & c0) | (c2 & ~c1)))) & M;
-        const simd<uint32_t, 32> b3 = ((~c3 & ((c0 ^ c1) | (c1 ^ c2))) | (c3 & ((c1 & ~c0) | (~c2 & (c0 ^ c1))))) & M;
+        const simd<uint32_t, 32> t_c914 = bfn<static_cast<bfn_t>(0x7Eu)>(q4, q1, q2);
+        const simd<uint32_t, 32> c9_14  = bfn<static_cast<bfn_t>(0x80u)>(q3, t_c914, M11);
+        const simd<uint32_t, 32> hi     = (q4 - c9_14) ^ 0x88888888u;
 
-        const simd<uint32_t, 32> lo = b0 | (b1 << 1) | (b2 << 2) | (b3 << 3);
-        simd<uint32_t, 32> v1 = (lo & 0x0f0f0f0fu) | ((hi & 0x0f0f0f0fu) << 4);
-        simd<uint32_t, 32> v2 = ((lo >> 4) & 0x0f0f0f0fu) | (hi & 0xf0f0f0f0u);
+        const simd<uint32_t, 32> b0 = bfn<static_cast<bfn_t>(0x5Bu)>(bfn<static_cast<bfn_t>(0x1Au)>(q1, q2, q3), q4, q2);
+        const simd<uint32_t, 32> b1 = bfn<static_cast<bfn_t>(0x15u)>(bfn<static_cast<bfn_t>(0x27u)>(q4, q1, q2), q2, q3);
+        const simd<uint32_t, 32> b2 = bfn<static_cast<bfn_t>(0x92u)>(bfn<static_cast<bfn_t>(0x3Fu)>(q4, q1, q3), b0, t_c914);
+        const simd<uint32_t, 32> b3 = bfn<static_cast<bfn_t>(0x70u)>(bfn<static_cast<bfn_t>(0x38u)>(q4, q1, q2), q3, t_c914);
+
+        const simd<uint32_t, 32> lo01 = bfn<static_cast<bfn_t>(0xACu)>(b0, b1 << 1, M11);
+        const simd<uint32_t, 32> lo23 = bfn<static_cast<bfn_t>(0xACu)>(b2 << 2, b3 << 3, M44);
+        const simd<uint32_t, 32> lo   = bfn<static_cast<bfn_t>(0xACu)>(lo01, lo23, M33);
+
+        simd<uint32_t, 32> v1 = bfn<static_cast<bfn_t>(0xACu)>(lo, hi << 4, M0F);
+        simd<uint32_t, 32> v2 = bfn<static_cast<bfn_t>(0xACu)>(lo >> 4, hi, M0F);
         lo_s8 = v1.bit_cast_view<int8_t>();
         hi_s8 = v2.bit_cast_view<int8_t>();
     }

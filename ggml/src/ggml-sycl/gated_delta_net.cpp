@@ -527,16 +527,16 @@ void gated_delta_net_sycl(const float *     q,
             }
             q_sq = warp_reduce_sum<warp_size>(q_sq);
             k_sq = warp_reduce_sum<warp_size>(k_sq);
-            const float q_s = sycl::rsqrt(q_sq / (float) S_v + rep.eps) * rep.qk_scale;
-            const float k_s = sycl::rsqrt(k_sq / (float) S_v + rep.eps) * rep.qk_scale;
+            const float q_s = sycl::native::rsqrt(q_sq / (float) S_v + rep.eps) * rep.qk_scale;
+            const float k_s = sycl::native::rsqrt(k_sq / (float) S_v + rep.eps) * rep.qk_scale;
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
                 q_reg[r] *= q_s;
                 k_reg[r] *= k_s;
             }
-            beta_val = 1.0f / (1.0f + sycl::exp(-beta_val));
+            beta_val = 1.0f / (1.0f + sycl::native::exp(-beta_val));
             const float alpha = g_log + rep.dt[h_idx];
-            g_log = (sycl::fmax(alpha, 0.0f) + sycl::log1p(sycl::exp(-sycl::fabs(alpha)))) * rep.a[h_idx];
+            g_log = (sycl::fmax(alpha, 0.0f) + sycl::log1p(sycl::native::exp(-sycl::fabs(alpha)))) * rep.a[h_idx];
         }
 
         if constexpr (replay && !KDA) {

@@ -223,11 +223,43 @@ struct bin_bcast_sycl {
                     sycl::float4 *       d4  = reinterpret_cast<sycl::float4 *>(dst_dd);
                     stream->parallel_for(
                         sycl::nd_range<1>(sycl::range<1>(grid), sycl::range<1>(wg)),
-                        [=](sycl::nd_item<1> item_ct1) {
+                        [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                             const size_t idx = item_ct1.get_global_id(0);
                             if (idx < n4) {
                                 const sycl::float4 a = a4[idx];
                                 const sycl::float4 b = b4[idx];
+                                d4[idx] = sycl::float4(
+                                    bin_op(a.x(), b.x()), bin_op(a.y(), b.y()),
+                                    bin_op(a.z(), b.z()), bin_op(a.w(), b.w()));
+                            }
+                        });
+                    return;
+                }
+                if (src0_dd != nullptr && src0_is_contiguous && src1_is_contiguous &&
+                        !src0_is_permuted && !src1_is_permuted &&
+                        ne2 == 1 && ne3 == 1 &&
+                        ne11 == 1 && ne12 == 1 && ne13 == 1 && cne1[0] == ne0 &&
+                        s00 == 1 && s10 == 1 && nb0 == sizeof(float) &&
+                        nb01 == (size_t) ne0 * sizeof(float) && nb1 == (size_t) ne0 * sizeof(float) &&
+                        (ne0 % 4) == 0 && ne0 > 0 && ne1 > 1 &&
+                        (uint64_t) (ne0 >> 2) * (uint64_t) ne1 <= UINT32_MAX &&
+                        (((uintptr_t) src0_dd | (uintptr_t) src1_dd | (uintptr_t) dst_dd) & 15u) == 0) {
+                    const uint32_t       row_n4    = (uint32_t) (ne0 >> 2);
+                    const uint32_t       total_n4  = row_n4 * (uint32_t) ne1;
+                    const sycl::uint3    row_n4_fd = init_fastdiv_values(row_n4);
+                    const size_t         wg        = (total_n4 <= 64) ? 64 : 256;
+                    const size_t         grid      = ((total_n4 + wg - 1) / wg) * wg;
+                    const sycl::float4 * a4        = reinterpret_cast<const sycl::float4 *>(src0_dd);
+                    const sycl::float4 * b4        = reinterpret_cast<const sycl::float4 *>(src1_dd);
+                    sycl::float4 *       d4        = reinterpret_cast<sycl::float4 *>(dst_dd);
+                    stream->parallel_for(
+                        sycl::nd_range<1>(sycl::range<1>(grid), sycl::range<1>(wg)),
+                        [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                            const uint32_t idx = (uint32_t) item_ct1.get_global_id(0);
+                            if (idx < total_n4) {
+                                const sycl::uint2  dm = fast_div_modulo(idx, row_n4_fd);
+                                const sycl::float4 a  = a4[idx];
+                                const sycl::float4 b  = b4[dm.y()];
                                 d4[idx] = sycl::float4(
                                     bin_op(a.x(), b.x()), bin_op(a.y(), b.y()),
                                     bin_op(a.z(), b.z()), bin_op(a.w(), b.w()));
@@ -260,14 +292,16 @@ struct bin_bcast_sycl {
                 // this is the maximum number of blocks in z direction, fallback to 1D grid kernel
                 int block_num = (ne0*ne1*ne2*ne3 + block_size - 1) / block_size;
                 {
-                    dpct::has_capability_or_fail(stream->get_device(),
-                                                 {sycl::aspect::fp16});
+                    if constexpr (!std::is_same_v<src0_t, float> || !std::is_same_v<src1_t, float> || !std::is_same_v<dst_t, float>) {
+                        dpct::has_capability_or_fail(stream->get_device(),
+                                                     {sycl::aspect::fp16});
+                    }
 
                     stream->parallel_for(
                         sycl::nd_range<3>(sycl::range<3>(1, 1, block_num) *
                                               sycl::range<3>(1, 1, block_size),
                                           sycl::range<3>(1, 1, block_size)),
-                        [=](sycl::nd_item<3> item_ct1) {
+                        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                             k_bin_bcast_unravel<bin_op>(
                                 src0_dd, src1_dd, dst_dd, ne0, ne1, ne2, ne3,
                                 ne11, ne12, ne13, s1, s2, s3, s00, s01, s02,
@@ -281,12 +315,14 @@ struct bin_bcast_sycl {
                 info::device::max_work_group_size. Adjust the work-group size if
                 needed.
                 */
-                dpct::has_capability_or_fail(stream->get_device(),
-                                             {sycl::aspect::fp16});
+                if constexpr (!std::is_same_v<src0_t, float> || !std::is_same_v<src1_t, float> || !std::is_same_v<dst_t, float>) {
+                    dpct::has_capability_or_fail(stream->get_device(),
+                                                 {sycl::aspect::fp16});
+                }
 
                 stream->parallel_for(
                     sycl::nd_range<3>(block_nums * block_dims, block_dims),
-                    [=](sycl::nd_item<3> item_ct1) {
+                    [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                         k_bin_bcast<bin_op>(src0_dd, src1_dd, dst_dd, ne0, ne1,
                                             ne2, ne3, ne11, ne12, ne13,
                                             s1, s2, s3, s00, s01, s02, s03, s10, s11, s12, s13,

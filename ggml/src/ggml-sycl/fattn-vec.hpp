@@ -295,14 +295,14 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
     }
 
     const int k_VKQ_max = KV_max ? KV_max[sequence * item_ct1.get_group_range(2) + item_ct1.get_group(2)] : ne11;
-    K += item_ct1.get_group(1) * nthreads * nb11;
-    V += item_ct1.get_group(1) * nthreads * nb21;
-    maskh += item_ct1.get_group(1) * nthreads;
+    K += (int64_t) item_ct1.get_group(1) * nthreads * nb11;
+    V += (int64_t) item_ct1.get_group(1) * nthreads * nb21;
+    maskh += (int64_t) item_ct1.get_group(1) * nthreads;
     for (int k_VKQ_0 = item_ct1.get_group(1) * nthreads; k_VKQ_0 < k_VKQ_max;
          k_VKQ_0 += item_ct1.get_group_range(1) * nthreads,
              // Increment pointers after each loop:
-         K += item_ct1.get_group_range(1) * nthreads * nb11, V += item_ct1.get_group_range(1) * nthreads * nb21,
-             maskh += item_ct1.get_group_range(1) * nthreads) {
+         K += (int64_t) item_ct1.get_group_range(1) * nthreads * nb11, V += (int64_t) item_ct1.get_group_range(1) * nthreads * nb21,
+             maskh += (int64_t) item_ct1.get_group_range(1) * nthreads) {
         // Calculate KQ tile and keep track of new maximum KQ values:
         float KQ_reg[ncols]={}; // KQ in registers.
         float KQ_max_new[ncols]={};

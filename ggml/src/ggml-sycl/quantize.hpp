@@ -44,7 +44,8 @@ __dpct_inline__ static void quantize_q8_1_impl(const float * __restrict__ x,
     }
     amax              = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
     d                 = amax * (1.0f / 127.0f);
-    const float inv_d = amax == 0.0f ? 0.0f : 127.0f / amax;
+    const float r     = sycl::native::recip(amax);
+    const float inv_d = amax == 0.0f ? 0.0f : 127.0f * (r * (2.0f - amax * r));
 
     int sum_q = 0;
 #pragma unroll(ElementsPerWI)

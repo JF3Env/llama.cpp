@@ -500,6 +500,9 @@ static bool lightning_indexer_fast_sycl(ggml_backend_sycl_context & ctx, ggml_te
     if constexpr (!std::is_same_v<k_t, block_q8_0>) {
         if (xmx_combo >= 0) {
             xmx_visit_combo(xmx_combo, [&](auto combo) {
+                if constexpr (decltype(combo)::TN > 16) {
+                    return;
+                } else {
                 using S = li_xmx_config<decltype(combo)>;
                 if (n_batch > INT32_MAX - S::WG_TOK || n_batch > INT32_MAX - S::TOK || n_kv > INT32_MAX - S::KEYS) {
                     return;
@@ -518,6 +521,7 @@ static bool lightning_indexer_fast_sycl(ggml_backend_sycl_context & ctx, ggml_te
                     q->nb[1], q->nb[2], q->nb[3], k->nb[2], k->nb[3], w->nb[1], w->nb[3], m->nb[1], m->nb[3], dst->nb[1], dst->nb[3],
                     ctx.stream());
                 launched = true;
+                }
             });
         }
     }
@@ -532,7 +536,7 @@ static bool lightning_indexer_fast_sycl(ggml_backend_sycl_context & ctx, ggml_te
         return false;
     }
     for (int b0 = 0; b0 < n_batch; ) {
-        const int count = std::min(step, n_batch - b0);
+        const int count = std::min(8, std::min(step, n_batch - b0));
         auto call_vec = [&](auto nbatch_c) {
             constexpr int NBATCH = decltype(nbatch_c)::value;
             lightning_indexer_vec_sycl<k_t, NBATCH>(
@@ -542,7 +546,15 @@ static bool lightning_indexer_fast_sycl(ggml_backend_sycl_context & ctx, ggml_te
                 q->nb[1], q->nb[2], q->nb[3], k->nb[2], k->nb[3], w->nb[1], w->nb[3], m->nb[1], m->nb[3], dst->nb[1], dst->nb[3],
                 ctx.stream());
         };
-        if (count == 4) {
+        if (count == 8) {
+            call_vec(std::integral_constant<int, 8>{});
+        } else if (count == 7) {
+            call_vec(std::integral_constant<int, 7>{});
+        } else if (count == 6) {
+            call_vec(std::integral_constant<int, 6>{});
+        } else if (count == 5) {
+            call_vec(std::integral_constant<int, 5>{});
+        } else if (count == 4) {
             call_vec(std::integral_constant<int, 4>{});
         } else if (count == 3) {
             call_vec(std::integral_constant<int, 3>{});

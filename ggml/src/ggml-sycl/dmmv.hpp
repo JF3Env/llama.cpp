@@ -52,4 +52,10 @@ void ggml_sycl_mul_mat_vec_f32_esimd(
     int ncols, int nrows, int ncols_dst,
     int stride_col_y, int stride_col_dst, dpct::queue_ptr stream);
 
+// Fused F32 router GEMV + Top-8 softmax-norm for 1-token E=256 MoE routing.
+void ggml_sycl_mul_mat_vec_f32_topk_moe_esimd(
+    uint32_t * done_cnt, const float * vx, const float * y,
+    float * logits, float * weights, int32_t * ids,
+    int ncols, int nrows, float scale_val, dpct::queue_ptr stream);
+
 #endif // GGML_SYCL_DMMV_HPP

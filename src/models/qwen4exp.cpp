@@ -439,12 +439,14 @@ llama_model_qwen4exp::graph::build_hc_mix(
     cb(gate, "hc_gate", il);
 
     ggml_tensor * mixed = nullptr;
-    if (cparams.fused_dsv4_hc_pre && il >= 0) {
+    if (cparams.fused_dsv4_hc_pre) {
         // sigmoid gate and mean over the streams in one op
         mixed = ggml_dsv4_hc_pre_gated(ctx0,
                 ggml_reshape_3d(ctx0, xn,   n_embd, hc, nt),
                 ggml_reshape_3d(ctx0, gate, n_embd, hc, nt), 1.0f / (float) hc);
-        res->add_fused_node({LLM_FUSED_OP_DSV4_HC_PRE, mixed, il});
+        if (il >= 0) {
+            res->add_fused_node({LLM_FUSED_OP_DSV4_HC_PRE, mixed, il});
+        }
     } else {
         ggml_tensor * gated = ggml_mul(ctx0, xn, ggml_sigmoid(ctx0, gate));
         gated = ggml_reshape_3d(ctx0, gated, n_embd, hc, nt);
@@ -888,8 +890,8 @@ public:
         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
             return 0;
         }
-        if (ubatch.n_seqs_unq == 1 && ubatch.n_tokens >= 2 && ubatch.n_tokens <= 8) {
-            return ubatch.n_tokens;
+        if (ubatch.equal_seqs() && ubatch.n_seq_tokens >= 2 && ubatch.n_seq_tokens <= 8) {
+            return ubatch.n_seq_tokens;
         }
         return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
     }
@@ -1139,7 +1141,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
 
     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
     // which is the lightning indexer with every head weight set to that scale
-    ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+    if (!qsa_idx_weights || qsa_idx_weights->ne[0] != n_idx_h || qsa_idx_weights->ne[1] != n_tokens) {
+        qsa_idx_weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+    }
+    ggml_tensor * weights = qsa_idx_weights;
     ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
     cb(score, "indexer_score", il);
 
@@ -1294,7 +1299,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         // pad the queries to whole groups, the padding rows see no cells and are dropped
         // decode pads by 0 rows: every graph then has the nodes of the reserved prompt graph and reuses its allocation,
         // where a view of q in place of the pad would let q's memory be reused before the attention reads it
-        q = ggml_pad(ctx0, q, 0, 0, n_group*sel_rows->ne[1] - n_tokens, 0);
+        if (n_group * sel_rows->ne[1] > n_tokens) {
+            q = ggml_pad(ctx0, q, 0, 0, n_group*sel_rows->ne[1] - n_tokens, 0);
+        }
         cb(q, "q_qsa", il);
 
         cur = build_attn_mha(q, k, v, sel, sel_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
@@ -1858,7 +1865,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
         res->add_fused_node({LLM_FUSED_OP_CONV_2D_DW, y, il});
 
         // [n_seq_tokens, hc_dim, n_seqs] -> [hc_dim, n_seq_tokens, n_seqs]
-        conv_out = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_reshape_3d(ctx0, y, n_seq_tokens, hc_dim, n_seqs)));
+        if (n_seq_tokens == 1) {
+            conv_out = ggml_reshape_3d(ctx0, y, hc_dim, 1, n_seqs);
+        } else {
+            conv_out = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_reshape_3d(ctx0, y, n_seq_tokens, hc_dim, n_seqs)));
+        }
     } else {
         // some backends have no dilated depthwise conv, so they keep the im2col + mul_mat form
         ggml_tensor * padded2 = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);

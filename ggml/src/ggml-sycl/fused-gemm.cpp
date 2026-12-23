@@ -54,29 +54,46 @@ static constexpr int64_t grouped_gemm_max_tiles(int64_t total_rows, int64_t n_as
 // BN = 16 split 17 + 17 need 2 + 2 tiles, where the ceil gives 3.
 static_assert(grouped_gemm_max_tiles(34, 2, 16) == 4);
 
-// src1 [N][K] -> packed [K/V][Npad][V] so B tiles load straight from global memory
+// src1 [N][K] -> packed [K/V][Npad][V] via 16x16 SLM transpose so both loads and stores coalesce
 template <typename E, typename T_src>
 static void fused_gemm_pack_b(const T_src * y, typename E::store * packed, int N, int Npad, int K,
                               dpct::queue_ptr stream) {
     constexpr int V   = 4 / sizeof(typename E::store);
     const int     kqs = K / V;
-    stream->parallel_for(sycl::range<1>((size_t) Npad * kqs), [=](sycl::id<1> id) {
-        const int idx = id[0];
-        const int n   = idx / kqs;
-        const int kq  = idx - n * kqs;
-        typename E::store vals[V] = {};
-        if (n < N) {
-            const T_src * src = y + (size_t) n * K + V * kq;
+    const size_t  n_tiles = (size_t) ((Npad + 15) / 16);
+    const size_t  k_tiles = (size_t) ((kqs + 15) / 16);
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<uint32_t, 1> slm(sycl::range<1>(16 * 17), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>(n_tiles * 16, k_tiles * 16), sycl::range<2>(16, 16)),
+            [=](sycl::nd_item<2> it) {
+                const int ln = it.get_local_id(0);
+                const int lk = it.get_local_id(1);
+                const int bn = it.get_group(0) * 16;
+                const int bk = it.get_group(1) * 16;
+
+                const int rn = bn + ln;
+                const int rk = bk + lk;
+                uint32_t  packed32 = 0;
+                if (rn < N && rk < kqs) {
+                    typename E::store vals[V];
+                    const T_src *     src = y + (size_t) rn * K + (size_t) V * rk;
 #pragma unroll
-            for (int v = 0; v < V; ++v) {
-                vals[v] = E::cvt((float) src[v]);
-            }
-        }
-        typename E::store * out = packed + ((size_t) kq * Npad + n) * V;
-#pragma unroll
-        for (int v = 0; v < V; ++v) {
-            out[v] = vals[v];
-        }
+                    for (int v = 0; v < V; ++v) {
+                        vals[v] = E::cvt((float) src[v]);
+                    }
+                    memcpy(&packed32, vals, sizeof(packed32));
+                }
+                slm[ln * 17 + lk] = packed32;
+                sycl::group_barrier(it.get_group());
+
+                const int wn = bn + lk;
+                const int wk = bk + ln;
+                if (wn < Npad && wk < kqs) {
+                    uint32_t * out = reinterpret_cast<uint32_t *>(packed + ((size_t) wk * Npad + wn) * V);
+                    *out           = slm[lk * 17 + ln];
+                }
+            });
     });
 }
 
@@ -1339,8 +1356,17 @@ bool ggml_sycl_grouped_dequant_gemm_device_supported(ggml_type src0_type, bool r
         return false;
     }
     const sycl::device device = stream->get_device();
-    if (device.get_info<sycl::info::device::max_work_group_size>() < MMID_SCHED_WG ||
-        device.get_info<sycl::info::device::local_mem_size>() < 3 * (n_as + 1) * sizeof(uint32_t)) {
+    thread_local bool         tls_dev_ok = false;
+    thread_local sycl::device tls_dev;
+    thread_local size_t       tls_max_wg   = 0;
+    thread_local size_t       tls_slm_size = 0;
+    if (!tls_dev_ok || tls_dev != device) {
+        tls_dev      = device;
+        tls_max_wg   = device.get_info<sycl::info::device::max_work_group_size>();
+        tls_slm_size = device.get_info<sycl::info::device::local_mem_size>();
+        tls_dev_ok   = true;
+    }
+    if (tls_max_wg < MMID_SCHED_WG || tls_slm_size < 3 * (n_as + 1) * sizeof(uint32_t)) {
         return false;
     }
     if (grouped_gemm_max_tiles(total_rows, n_as, GGML_SYCL_FG_BN) > INT32_MAX / GGML_SYCL_FG_BN) {

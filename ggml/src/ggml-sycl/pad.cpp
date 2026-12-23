@@ -28,7 +28,7 @@ static void pad_f32(const float * src, size_t s00, size_t s01, size_t s02, size_
         return;
     }
 
-    const int64_t dst_idx = i3*(ne0*ne1*ne2) + i2*(ne0*ne1) + i1*ne0 + i0;
+    const int64_t dst_idx = (int64_t) i3 * ne0 * ne1 * ne2 + (int64_t) i2 * ne0 * ne1 + (int64_t) i1 * ne0 + i0;
     if ((i0 >= lp0 && i0 < ne0 - rp0) &&
         (i1 >= lp1 && i1 < ne1 - rp1) &&
         (i2 >= lp2 && i2 < ne2 - rp2) &&
@@ -85,6 +85,13 @@ void ggml_sycl_op_pad(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const int32_t rp2 = ((const int32_t *)(dst->op_params))[5];
     const int32_t lp3 = ((const int32_t *)(dst->op_params))[6];
     const int32_t rp3 = ((const int32_t *)(dst->op_params))[7];
+
+    if (lp0 == 0 && rp0 == 0 && lp1 == 0 && rp1 == 0 &&
+        lp2 == 0 && rp2 == 0 && lp3 == 0 && rp3 == 0 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(dst)) {
+        ggml_sycl_memcpy_d2d(stream, dst_d, src0_d, ggml_nbytes(dst));
+        return;
+    }
 
     pad_f32_sycl(src0_d, s00, s01, s02, s03, dst_d,
                  lp0, rp0, lp1, rp1, lp2, rp2, lp3, rp3,

@@ -469,6 +469,9 @@ private:
     int32_t n_reallocs_diff = 0;
 
     ggml_backend_t backend_cpu = nullptr;
+    ggml_backend_t cached_tp_backend_cpu = nullptr;
+    decltype(ggml_backend_cpu_set_threadpool) * set_threadpool_fn = nullptr;
+    decltype(ggml_threadpool_pause) *           pause_fn          = nullptr;
     std::vector<ggml_backend_ptr> backends;
 
     // training

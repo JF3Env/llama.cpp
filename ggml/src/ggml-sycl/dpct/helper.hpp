@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <map>
+#include <optional>
 
 #include <sycl/sycl.hpp>
 #include <sycl/half_type.hpp>
@@ -726,7 +727,13 @@ namespace dpct
 
       sycl::queue &in_order_queue() { return _q_in_order; }
 
-      sycl::queue &out_of_order_queue() { return _q_out_of_order; }
+      sycl::queue &out_of_order_queue() {
+        std::lock_guard<mutex_type> lock(m_mutex);
+        if (!_q_out_of_order.has_value()) {
+          _q_out_of_order = create_queue_impl(true);
+        }
+        return *_q_out_of_order;
+      }
 
       sycl::queue &default_queue() { return in_order_queue(); }
 
@@ -788,12 +795,14 @@ namespace dpct
       }
 
      private:
-      void clear_queues() { _queues.clear(); }
+      void clear_queues() {
+        _queues.clear();
+        _q_out_of_order.reset();
+      }
 
       void init_queues() {
         _q_in_order =
             create_queue_impl(true, sycl::property::queue::in_order());
-        _q_out_of_order = create_queue_impl(true);
         _saved_queue = default_queue();
       }
 
@@ -839,7 +848,8 @@ namespace dpct
       void get_version(int &major, int &minor) const {
         detail::get_version(*this, major, minor);
       }
-      sycl::queue _q_in_order, _q_out_of_order;
+      sycl::queue _q_in_order;
+      std::optional<sycl::queue> _q_out_of_order;
       sycl::queue _saved_queue;
       std::vector<sycl::queue> _queues;
       mutable mutex_type m_mutex;
@@ -2029,6 +2039,18 @@ namespace dpct
     has_capability_or_fail(const sycl::device &dev,
                            const std::initializer_list<sycl::aspect> &props)
     {
+        if (props.size() == 1 && *props.begin() == sycl::aspect::fp16) {
+            thread_local sycl::device tls_fp16_dev;
+            thread_local bool         tls_fp16_ok = false;
+            if (tls_fp16_ok && tls_fp16_dev == dev) {
+                return;
+            }
+            if (dev.has(sycl::aspect::fp16)) {
+                tls_fp16_dev = dev;
+                tls_fp16_ok  = true;
+                return;
+            }
+        }
         for (const auto &it : props)
         {
             if (dev.has(it))

@@ -2188,32 +2188,29 @@ vec_dot_iq4_xs_q8_1(const void *__restrict__ vbq,
 // q8_1 ints 0..3 and the high nibbles with ints 4..7. A lane decodes them once for all columns.
 struct reorder_vec_dot_iq4_32 {
     struct weights {
-        int   v[8];
-        float d;
+        sycl::uint4 q4;
+        float       d;
     };
 
     static __dpct_inline__ weights decode(const uint8_t * qs, const float d) {
-        const sycl::int4 q4 = *reinterpret_cast<const sycl::int4 *>(qs);
-
         weights w;
-        iq4nl_codes_to_int8_pair((uint32_t) q4.x(), w.v[0], w.v[4]);
-        iq4nl_codes_to_int8_pair((uint32_t) q4.y(), w.v[1], w.v[5]);
-        iq4nl_codes_to_int8_pair((uint32_t) q4.z(), w.v[2], w.v[6]);
-        iq4nl_codes_to_int8_pair((uint32_t) q4.w(), w.v[3], w.v[7]);
-        w.d = d;
+        w.q4 = *reinterpret_cast<const sycl::uint4 *>(qs);
+        w.d  = d;
         return w;
     }
 
     static __dpct_inline__ float dot32(const weights & w, const int8_t * q8, const sycl::half2 ds8) {
-        const int * u     = (const int *) q8;
-        int         sumi1 = 0;
-        int         sumi2 = 0;
+        const sycl::int4 u0 = reinterpret_cast<const sycl::int4 *>(q8)[0];
+        const sycl::int4 u1 = reinterpret_cast<const sycl::int4 *>(q8)[1];
+        const uint32_t   q_arr[4] = { w.q4.x(), w.q4.y(), w.q4.z(), w.q4.w() };
+        int              sumi     = 0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            sumi1 = dpct::dp4a(w.v[j + 0], u[j + 0], sumi1);
-            sumi2 = dpct::dp4a(w.v[j + 4], u[j + 4], sumi2);
+            int v1, v2;
+            iq4nl_codes_to_int8_pair(q_arr[j], v1, v2);
+            sumi = dpct::dp4a(v2, u1[j], dpct::dp4a(v1, u0[j], sumi));
         }
-        return w.d * (float) ds8[0] * (sumi1 + sumi2);
+        return w.d * (float) ds8[0] * sumi;
     }
 };
 

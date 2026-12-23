@@ -63,12 +63,12 @@ static void rope_norm(const T *x, D *dst, const int ne00, const int ne01,
     const uint32_t i2 = (row_dst - i3 * ne01 * ne02) / ne01;
     const uint32_t i1 = row_dst - i3 * ne01 * ne02 - i2 * ne01;
 
-    int idst = i0 + i1 * s1 + i2 * s2 + i3 * s3;
-    const int ix = i0 + i1 * s01 + i2 * s02 + i3 * s03;
+    int64_t idst = (int64_t) i0 + (int64_t) i1 * s1 + (int64_t) i2 * s2 + (int64_t) i3 * s3;
+    const int64_t ix = (int64_t) i0 + (int64_t) i1 * s01 + (int64_t) i2 * s02 + (int64_t) i3 * s03;
 
     if (set_rows_stride != 0) {
-        idst = i1 * s1 + i0;
-        idst += row_indices[i2] * set_rows_stride;
+        idst = (int64_t) i1 * s1 + i0;
+        idst += (int64_t) row_indices[i2] * set_rows_stride;
     }
 
     const auto &store_coaelsced = [&](float x0, float x1) {
@@ -87,7 +87,7 @@ static void rope_norm(const T *x, D *dst, const int ne00, const int ne01,
 
     const int iw = i0 - n_offs; // relative idx
 
-    const float theta_base = pos[i2] * sycl::native::exp2((iw * 0.5f) * theta_scale);
+    const float theta_base = pos[i2] * sycl::exp2((iw * 0.5f) * theta_scale);
 
     const float freq_factor = has_ff ? freq_factors[iw / 2] : 1.0f;
 
@@ -128,11 +128,11 @@ static void rope_neox(const T *x, D *dst, const int ne00, const int ne01,
     const uint32_t i2 = (row_dst - i3 * ne01 * ne02) / ne01;
     const uint32_t i1 = row_dst - i3 * ne01 * ne02 - i2 * ne01;
 
-    int idst = i0 / 2 + i1 * s1 + i2 * s2 + i3 * s3;
-    const int ix = i0 / 2 + i1 * s01 + i2 * s02 + i3 * s03;
+    int64_t idst = (int64_t) i0 / 2 + (int64_t) i1 * s1 + (int64_t) i2 * s2 + (int64_t) i3 * s3;
+    const int64_t ix = (int64_t) i0 / 2 + (int64_t) i1 * s01 + (int64_t) i2 * s02 + (int64_t) i3 * s03;
 
     if (set_rows_stride != 0) {
-        idst = i1 * s1 + i0 / 2;
+        idst = (int64_t) i1 * s1 + i0 / 2;
         idst += row_indices[i2] * set_rows_stride;
     }
 
@@ -145,7 +145,7 @@ static void rope_neox(const T *x, D *dst, const int ne00, const int ne01,
 
     const int iw = i0 - n_offs; // relative idx
 
-    const float theta_base = pos[i2] * sycl::native::exp2((iw * 0.5f) * theta_scale);
+    const float theta_base = pos[i2] * sycl::exp2((iw * 0.5f) * theta_scale);
 
     const float freq_factor = has_ff ? freq_factors[iw / 2] : 1.0f;
 
@@ -187,8 +187,8 @@ static void rope_multi(const T *x, T *dst, const int ne00, const int ne01,
     const uint32_t i2 = (row_dst - i3 * ne01 * ne02) / ne01;
     const uint32_t i1 = row_dst - i3 * ne01 * ne02 - i2 * ne01;
 
-    int idst = i0 / 2 + i1 * s1 + i2 * s2 + i3 * s3;
-    const int ix = i0 / 2 + i1 * s01 + i2 * s02 + i3 * s03;
+    int64_t idst = (int64_t) i0 / 2 + (int64_t) i1 * s1 + (int64_t) i2 * s2 + (int64_t) i3 * s3;
+    const int64_t ix = (int64_t) i0 / 2 + (int64_t) i1 * s01 + (int64_t) i2 * s02 + (int64_t) i3 * s03;
 
     if (i0 < n_offs || i0 >= n_offs + n_dims) {
         dst[idst + i0 / 2 + 0] = x[ix + i0 / 2 + 0];
@@ -204,7 +204,7 @@ static void rope_multi(const T *x, T *dst, const int ne00, const int ne01,
     const int sec_w = sections.v[1] + sections.v[0];
     const int sector = (iw / 2) % sect_dims;
 
-    const float freq_pow = sycl::native::exp2((iw * 0.5f) * theta_scale);
+    const float freq_pow = sycl::exp2((iw * 0.5f) * theta_scale);
     float theta_base = 0.0f;
     if (is_imrope) {
         if (sector % 3 == 1 && sector < 3 * sections.v[1]) { // h
@@ -268,8 +268,8 @@ static void rope_vision(const T *x, T *dst, const int ne00, const int ne01,
     const uint32_t i2 = (row_dst - i3 * ne01 * ne02) / ne01;
     const uint32_t i1 = row_dst - i3 * ne01 * ne02 - i2 * ne01;
 
-    int idst = i0 / 2 + i1 * s1 + i2 * s2 + i3 * s3;
-    const int ix = i0 / 2 + i1 * s01 + i2 * s02 + i3 * s03;
+    int64_t idst = (int64_t) i0 / 2 + (int64_t) i1 * s1 + (int64_t) i2 * s2 + (int64_t) i3 * s3;
+    const int64_t ix = (int64_t) i0 / 2 + (int64_t) i1 * s01 + (int64_t) i2 * s02 + (int64_t) i3 * s03;
 
     const int sect_dims = sections.v[0] + sections.v[1];
     const int sec_w = sections.v[1] + sections.v[0];
@@ -278,10 +278,10 @@ static void rope_vision(const T *x, T *dst, const int ne00, const int ne01,
     float theta_base = 0.0;
     if (sector < sections.v[0]) {
         const int p = sector;
-        theta_base = pos[i2] * sycl::native::exp2((float) p * theta_scale);
+        theta_base = pos[i2] * sycl::exp2((float) p * theta_scale);
     } else if (sector >= sections.v[0] && sector < sec_w) {
         const int p = sector - sections.v[0];
-        theta_base = pos[i2 + ne02] * sycl::native::exp2((float) p * theta_scale);
+        theta_base = pos[i2 + ne02] * sycl::exp2((float) p * theta_scale);
     }
 
     const float freq_factor = has_ff ? freq_factors[i0 / 2] : 1.0f;
@@ -765,7 +765,7 @@ static void kpool_rms_norm_mul_rope_set_rows_sycl(
                                 }
                             }
                         }
-                        const float theta_base  = pos[pos_idx] * sycl::native::exp2((i0 * 0.5f) * theta_scale);
+                        const float theta_base  = pos[pos_idx] * sycl::exp2((i0 * 0.5f) * theta_scale);
                         const float freq_factor = has_ff ? freq_factors[i0 / 2] : 1.0f;
                         float       cos_theta   = 1.0f;
                         float       sin_theta   = 0.0f;
@@ -1072,7 +1072,7 @@ static void rms_norm_mul_rope_sycl(
                             }
                             pos_val = pos[pos_idx];
                         }
-                        const float theta_base  = pos_val * sycl::native::exp2((i0 * 0.5f) * theta_scale);
+                        const float theta_base  = pos_val * sycl::exp2((i0 * 0.5f) * theta_scale);
                         const float freq_factor = has_ff ? freq_factors[i0 / 2] : 1.0f;
                         float       cos_theta   = 1.0f;
                         float       sin_theta   = 0.0f;

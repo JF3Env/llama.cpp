@@ -638,14 +638,17 @@ bool server_http_context::start() {
             srv->set_address_family(AF_UNIX);
             // AF_UNIX ignores the port, but bind_to_port requires a nonzero value.
             was_bound = srv->bind_to_port(host, 8080);
-        } else if (port == 0) {
-            const auto bound_port = srv->bind_to_any_port(host);
-            was_bound = bound_port >= 0;
-            if (was_bound) {
-                port = bound_port;
-            }
         } else {
-            was_bound = srv->bind_to_port(host, port);
+            srv->set_tcp_nodelay(true);
+            if (port == 0) {
+                const auto bound_port = srv->bind_to_any_port(host);
+                was_bound = bound_port >= 0;
+                if (was_bound) {
+                    port = bound_port;
+                }
+            } else {
+                was_bound = srv->bind_to_port(host, port);
+            }
         }
         if (!was_bound) {
             SRV_ERR("couldn't bind HTTP server socket, hostname: %s, port: %d\n", host.c_str(), port);

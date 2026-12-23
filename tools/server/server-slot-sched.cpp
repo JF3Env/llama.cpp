@@ -463,7 +463,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
 }
 
 static bool is_better_match(size_t lcp, float f_keep, size_t lcp_best, float f_keep_best) {
-    return f_keep >= 0.25f && f_keep > f_keep_best && lcp > lcp_best;
+    return f_keep >= 0.25f && (lcp > lcp_best || (lcp == lcp_best && f_keep > f_keep_best));
 }
 
 server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min) {

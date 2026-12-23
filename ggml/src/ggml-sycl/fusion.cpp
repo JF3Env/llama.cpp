@@ -743,7 +743,7 @@ int ggml_sycl_match_shexp_gate_add(const ggml_cgraph * cgraph, int i) {
         return 0;
     }
     const bool gate_ok = n_dot ?
-        sig->src[0] == node && node->src[0]->ne[1] == 1 && !ggml_get_src_scale(node, 0) && !ggml_get_src_scale(node, 1) :
+        sig->src[0] == node && node->src[0]->ne[1] >= 1 && node->src[0]->ne[1] <= 8 && !ggml_get_src_scale(node, 0) && !ggml_get_src_scale(node, 1) :
         sig->src[0]->ne[0] == 1;
     return gate_ok ? n_dot + 3 : 0;
 }
@@ -2132,7 +2132,7 @@ static bool sycl_match_hc_pre_from_mm(
         if (w->type != GGML_TYPE_Q6_K || w->ne[0] != QK_K || w->ne[2] != 1 || w->ne[3] != 1) {
             return false;
         }
-        if (act->type != GGML_TYPE_F32 || act->ne[0] != QK_K || act->ne[1] < 1 || act->ne[1] > 4 ||
+        if (act->type != GGML_TYPE_F32 || act->ne[0] != QK_K || act->ne[1] < 1 || act->ne[1] > 8 ||
                 act->ne[2] != 1 || act->ne[3] != 1 || !ggml_is_contiguous(act)) {
             return false;
         }
@@ -2198,7 +2198,7 @@ static bool sycl_match_scale_silu_hc_pre_detail(
     if (scale->type != GGML_TYPE_F32 || !ggml_is_contiguous(scale) ||
             scale->src[0] == nullptr || scale->src[0]->type != GGML_TYPE_F32 ||
             !ggml_is_contiguous(scale->src[0]) || scale->ne[0] < QK_K ||
-            scale->ne[1] < 1 || scale->ne[1] > 4 || scale->ne[2] != 1 || scale->ne[3] != 1 ||
+            scale->ne[1] < 1 || scale->ne[1] > 8 || scale->ne[2] != 1 || scale->ne[3] != 1 ||
             scale->nb[1] != scale->src[0]->nb[1]) {
         return false;
     }

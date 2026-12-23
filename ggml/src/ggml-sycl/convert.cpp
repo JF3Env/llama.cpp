@@ -669,10 +669,48 @@ static void convert_unary_nc(const void * __restrict__ vx, dst_t * __restrict__ 
 }
 
 template <typename src_t, typename dst_t>
+static void convert_unary_nc_vec4(const void * __restrict__ vx, dst_t * __restrict__ y, const int64_t ne00, const int64_t ne01,
+                               const int64_t ne02, const int64_t s01, const int64_t s02, const int64_t s03,
+                               const sycl::nd_item<3> & item_ct1) {
+    const int64_t work_group_size = item_ct1.get_local_range(2);
+    const int64_t global_id       = item_ct1.get_local_id(2) + work_group_size * item_ct1.get_group(2);
+
+    const int64_t i01 = item_ct1.get_group(1);
+    const int64_t i02 = item_ct1.get_group(0) % ne02;
+    const int64_t i03 = item_ct1.get_group(0) / ne02;
+
+    const sycl::float4 * x4 = reinterpret_cast<const sycl::float4 *>(static_cast<const src_t *>(vx) + i03 * s03 + i02 * s02 + i01 * s01);
+    sycl::half4 *        y4 = reinterpret_cast<sycl::half4 *>(y + ((i03 * ne02 + i02) * ne01 + i01) * ne00);
+    const int64_t        n4 = ne00 / 4;
+    const int64_t        stride = work_group_size * item_ct1.get_group_range(2);
+
+    for (int64_t i = global_id; i < n4; i += stride) {
+        const sycl::float4 v = x4[i];
+        y4[i] = v.convert<sycl::half, sycl::rounding_mode::automatic>();
+    }
+}
+
+template <typename src_t, typename dst_t>
 static void convert_unary_nc_sycl(const void * __restrict__ vx, dst_t * __restrict__ y,
                                   const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
                                   const int64_t s01, const int64_t s02, const int64_t s03, dpct::queue_ptr queue) {
     dpct::has_capability_or_fail(queue->get_device(), { sycl::aspect::fp16 });
+
+    if constexpr (std::is_same_v<src_t, float> && std::is_same_v<dst_t, sycl::half>) {
+        if (ne00 % 4 == 0 && s01 % 4 == 0 && s02 % 4 == 0 && s03 % 4 == 0 &&
+            (uintptr_t) vx % 16 == 0 && (uintptr_t) y % 8 == 0) {
+            const int64_t n4 = ne00 / 4;
+            sycl::range<3> global_size(ne02 * ne03, ne01, ceil_div(n4, SYCL_DEQUANTIZE_BLOCK_SIZE));
+            int64_t downsized_workgroup = downsample_sycl_global_range(
+                (int64_t) (global_size[0] * global_size[1] * global_size[2]), SYCL_DEQUANTIZE_BLOCK_SIZE);
+            GGML_ASSERT(downsized_workgroup >= 1);
+            sycl::range<3> workgroup_size(1, 1, downsized_workgroup);
+            queue->parallel_for(sycl::nd_range<3>(global_size * workgroup_size, workgroup_size), [=](sycl::nd_item<3> item_ct1) {
+                convert_unary_nc_vec4<src_t, dst_t>(vx, y, ne00, ne01, ne02, s01, s02, s03, item_ct1);
+            });
+            return;
+        }
+    }
 
     sycl::range<3> global_size(ne02 * ne03, ne01, ceil_div(ne00, SYCL_DEQUANTIZE_BLOCK_SIZE));
 

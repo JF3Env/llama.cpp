@@ -604,7 +604,7 @@ static void dsv4_hc_post_rms_norm_mul_f32_vec4(
                 }
 
                 const float sum_sq = sycl::reduce_over_group(item.get_group(), ss, sycl::plus<float>());
-                const float scale  = sycl::rsqrt(sum_sq * inv_n_embd + eps);
+                const float scale  = sycl::native::rsqrt(sum_sq * inv_n_embd + eps);
 
 #pragma unroll
                 for (int k = 0; k < k_steps; ++k) {
@@ -919,7 +919,7 @@ struct dsv4_hc_pre_k256_fused_esimd_kernel {
 
         constexpr float log2e = 1.4426950408889634f;
         // Cooperative 32-thread N_TOK KiB SLM prologue cuts redundant exp2 32x and keeps GRFs under 128.
-        esimd::slm_init<N_TOK * QK_K * sizeof(float)>();
+        esimd::slm_init<(N_TOK == 1 ? (QK_K * sizeof(float) + 512) : (N_TOK * QK_K * sizeof(float)))>();
         const int tid = (int) item.get_local_id(0);
 #pragma unroll
         for (int t = 0; t < N_TOK; ++t) {
@@ -929,10 +929,8 @@ struct dsv4_hc_pre_k256_fused_esimd_kernel {
                 if constexpr (WRITE_SCALE) {
                     if (item.get_group(0) == 0) {
                         block_store<float, 8>(scale_dst + off_t + tid * 8, v);
-                        if (tid == 0) {
-                            for (int64_t k = QK_K; k < scale_ne0; ++k) {
-                                scale_dst[off_t + k] = raw_src[off_t + k] * scale_val + scale_bias;
-                            }
+                        for (int64_t k = QK_K + tid; k < scale_ne0; k += 32) {
+                            scale_dst[off_t + k] = raw_src[off_t + k] * scale_val + scale_bias;
                         }
                     }
                 }
@@ -945,16 +943,20 @@ struct dsv4_hc_pre_k256_fused_esimd_kernel {
         }
         esimd::barrier();
 
-        const esimd::properties l1uc_l2c{
+        const esimd::properties l1uc_l2uc{
             esimd::cache_hint_L1<esimd::cache_hint::uncached>,
             esimd::cache_hint_L2<esimd::cache_hint::cached>,
             esimd::alignment<64>
         };
+        const esimd::properties l1uc_l2uc_el{
+            esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+            esimd::cache_hint_L2<esimd::cache_hint::cached>
+        };
 
         // Double-buffer stream c+1 loads to saturate GDDR6 within 128 GRFs.
-        simd<uint8_t, 128> ql_cur = block_load<uint8_t, 128>(pa.ql + (size_t) i0 * 128, l1uc_l2c);
-        simd<uint8_t, 64>  qh_cur = block_load<uint8_t, 64>(pa.qh + (size_t) i0 * 64, l1uc_l2c);
-        simd<int8_t, 16>   sc_cur = block_load<int8_t, 16>(pa.scales + (size_t) i0 * 16);
+        simd<uint8_t, 128> ql_cur = block_load<uint8_t, 128>(pa.ql + (size_t) i0 * 128, l1uc_l2uc);
+        simd<uint8_t, 64>  qh_cur = block_load<uint8_t, 64>(pa.qh + (size_t) i0 * 64, l1uc_l2uc);
+        simd<int8_t, 16>   sc_cur = block_load<int8_t, 16>(pa.scales + (size_t) i0 * 16, l1uc_l2uc_el);
         float              d_cur  = (float) pa.d[i0];
 
         simd<float, 4> gates[N_TOK];
@@ -962,6 +964,8 @@ struct dsv4_hc_pre_k256_fused_esimd_kernel {
         for (int t = 0; t < N_TOK; ++t) {
             gates[t] = 0.0f;
         }
+        const simd<uint32_t, 8> M0F(0x0F0F0F0Fu);
+        const simd<uint32_t, 8> M3F(0x3F3F3F3Fu);
 #pragma unroll
         for (int c = 0; c < DSV4_HC; ++c) {
             simd<uint8_t, 128> ql_next;
@@ -970,13 +974,13 @@ struct dsv4_hc_pre_k256_fused_esimd_kernel {
             float              d_next = 0.0f;
             if (c + 1 < DSV4_HC) {
                 const size_t row_next = (size_t) i0 + (size_t) (c + 1) * (size_t) n_embd;
-                ql_next = block_load<uint8_t, 128>(pa.ql + row_next * 128, l1uc_l2c);
-                qh_next = block_load<uint8_t, 64>(pa.qh + row_next * 64, l1uc_l2c);
-                sc_next = block_load<int8_t, 16>(pa.scales + row_next * 16);
+                ql_next = block_load<uint8_t, 128>(pa.ql + row_next * 128, l1uc_l2uc);
+                qh_next = block_load<uint8_t, 64>(pa.qh + row_next * 64, l1uc_l2uc);
+                sc_next = block_load<int8_t, 16>(pa.scales + row_next * 16, l1uc_l2uc_el);
                 d_next  = (float) pa.d[row_next];
             }
 
-            simd<float, 16> sc_f = convert<float>(sc_cur);
+            simd<float, 16> sc_f = convert<float>(sc_cur) * d_cur;
             simd<float, 32> acc[N_TOK];
 #pragma unroll
             for (int t = 0; t < N_TOK; ++t) {
@@ -984,31 +988,31 @@ struct dsv4_hc_pre_k256_fused_esimd_kernel {
             }
 #pragma unroll
             for (int im = 0; im < 2; ++im) {
-                simd<uint8_t, 32> ql_lo   = ql_cur.select<32, 1>(64 * im);
-                simd<uint8_t, 32> ql_hi   = ql_cur.select<32, 1>(64 * im + 32);
-                simd<uint8_t, 32> qh_bits = qh_cur.select<32, 1>(32 * im);
+                simd<uint32_t, 8> ql_lo_u = ql_cur.select<32, 1>(64 * im).bit_cast_view<uint32_t>().read();
+                simd<uint32_t, 8> ql_hi_u = ql_cur.select<32, 1>(64 * im + 32).bit_cast_view<uint32_t>().read();
+                simd<uint32_t, 8> qh_u    = qh_cur.select<32, 1>(32 * im).bit_cast_view<uint32_t>().read();
 #pragma unroll
                 for (int g = 0; g < 4; ++g) {
-                    const float     sc_lo  = sc_f[8 * im + 2 * g + 0] * d_cur;
-                    const float     sc_hi  = sc_f[8 * im + 2 * g + 1] * d_cur;
+                    const float     sc_lo  = sc_f[8 * im + 2 * g + 0];
+                    const float     sc_hi  = sc_f[8 * im + 2 * g + 1];
                     simd<float, 32> sc_vec = ggml_sycl_esimd::splat_lo_hi(sc_lo, sc_hi);
 
-                    simd<uint8_t, 32> qa;
+                    simd<uint32_t, 8> qa_u;
                     switch (g) {
                         case 0:
-                            qa = (ql_lo & simd<uint8_t, 32>(0x0F)) | ((qh_bits & simd<uint8_t, 32>(0x03)) << simd<uint8_t, 32>(4));
+                            qa_u = esimd::bfn<static_cast<esimd::bfn_t>(0xACu)>(ql_lo_u, qh_u << 4, M0F) & M3F;
                             break;
                         case 1:
-                            qa = (ql_hi & simd<uint8_t, 32>(0x0F)) | ((qh_bits & simd<uint8_t, 32>(0x0C)) << simd<uint8_t, 32>(2));
+                            qa_u = esimd::bfn<static_cast<esimd::bfn_t>(0xACu)>(ql_hi_u, qh_u << 2, M0F) & M3F;
                             break;
                         case 2:
-                            qa = (ql_lo >> simd<uint8_t, 32>(4)) | (qh_bits & simd<uint8_t, 32>(0x30));
+                            qa_u = esimd::bfn<static_cast<esimd::bfn_t>(0xACu)>(ql_lo_u >> 4, qh_u, M0F) & M3F;
                             break;
                         default:
-                            qa = (ql_hi >> simd<uint8_t, 32>(4)) | ((qh_bits & simd<uint8_t, 32>(0xC0)) >> simd<uint8_t, 32>(2));
+                            qa_u = esimd::bfn<static_cast<esimd::bfn_t>(0xACu)>(ql_hi_u >> 4, qh_u >> 2, M0F) & M3F;
                             break;
                     }
-                    simd<float, 32> wf = convert<float>(qa.bit_cast_view<int8_t>() - int8_t(32)) * sc_vec;
+                    simd<float, 32> wf = convert<float>(qa_u.bit_cast_view<int8_t>() - int8_t(32)) * sc_vec;
 #pragma unroll
                     for (int t = 0; t < N_TOK; ++t) {
                         simd<float, 32> y_g = esimd::slm_block_load<float, 32>((uint32_t) (t * QK_K + 32 * (4 * im + g)) * (uint32_t) sizeof(float));
@@ -1026,6 +1030,32 @@ struct dsv4_hc_pre_k256_fused_esimd_kernel {
                 qh_cur = qh_next;
                 sc_cur = sc_next;
                 d_cur  = d_next;
+            }
+        }
+
+        if constexpr (N_TOK == 1) {
+            if ((int64_t) item.get_group(0) * 32 + 32 <= n_embd) {
+                esimd::slm_block_store<float, 4>(1024u + (uint32_t) (tid * 16), gates[0]);
+                esimd::barrier();
+                if (tid < 2) {
+                    const int64_t   r0  = (int64_t) item.get_group(0) * 32 + (int64_t) tid * 16;
+                    simd<float, 64> g64 = esimd::slm_block_load<float, 64>(1024u + (uint32_t) (tid * 256));
+                    simd<float, 16> acc16 = 0.0f;
+#pragma unroll
+                    for (int c = 0; c < DSV4_HC; ++c) {
+                        simd<float, 16> gc = g64.select<16, 4>(c);
+                        simd<float, 16> wc = 1.0f / (1.0f + esimd::exp2(-gc * log2e));
+                        simd<float, 16> xc = block_load<float, 16>(x + r0 + (int64_t) c * sx1, element_aligned_tag{});
+                        acc16 += xc * wc;
+                    }
+                    const simd<float, 16> out16 = acc16 * hc_scale;
+                    if (((uintptr_t) (dst + r0) & 63u) == 0) {
+                        block_store<float, 16>(dst + r0, out16, properties{ alignment<64> });
+                    } else {
+                        block_store<float, 16>(dst + r0, out16, element_aligned_tag{});
+                    }
+                }
+                return;
             }
         }
 
@@ -1075,7 +1105,7 @@ bool ggml_sycl_dsv4_hc_pre_gate_mm_supported(int device, const ggml_tensor * mm,
     if (w->ne[0] != QK_K || w->ne[2] != 1 || w->ne[3] != 1) {
         return false;
     }
-    if (act->ne[0] != QK_K || act->ne[1] < 1 || act->ne[1] > 4 || act->ne[2] != 1 || act->ne[3] != 1 || !ggml_is_contiguous(act)) {
+    if (act->ne[0] != QK_K || act->ne[1] < 1 || act->ne[1] > 8 || act->ne[2] != 1 || act->ne[3] != 1 || !ggml_is_contiguous(act)) {
         return false;
     }
     const int64_t nt = act->ne[1];
@@ -1192,6 +1222,10 @@ void ggml_sycl_op_dsv4_hc_pre_gate_mm(ggml_backend_sycl_context & ctx, const ggm
         case 2: launch_tok(std::integral_constant<int, 2>{}); break;
         case 3: launch_tok(std::integral_constant<int, 3>{}); break;
         case 4: launch_tok(std::integral_constant<int, 4>{}); break;
+        case 5: launch_tok(std::integral_constant<int, 5>{}); break;
+        case 6: launch_tok(std::integral_constant<int, 6>{}); break;
+        case 7: launch_tok(std::integral_constant<int, 7>{}); break;
+        case 8: launch_tok(std::integral_constant<int, 8>{}); break;
         default: GGML_ABORT("unsupported n_tokens=%lld in dsv4_hc_pre_gate_mm", (long long) nt);
     }
 #else
