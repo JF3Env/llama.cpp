@@ -587,6 +587,14 @@ struct ggml_backend_sycl_context {
             }
             q8_1_cache_pool = nullptr;
         }
+        if (top_k_rows_buf != nullptr && top_k_rows_q != nullptr) {
+            try {
+                sycl::free(top_k_rows_buf, *top_k_rows_q);
+            } catch (...) {
+            }
+            top_k_rows_buf = nullptr;
+            top_k_rows_buf_elems = 0;
+        }
     }
 
     static constexpr size_t q8_1_cache_slots      = 4;
@@ -704,10 +712,36 @@ struct ggml_backend_sycl_context {
         }
     }
 
+    uint32_t * ensure_top_k_rows_buf(sycl::queue * q, size_t elems) {
+        if (elems == 0) {
+            return nullptr;
+        }
+        if (top_k_rows_buf == nullptr || top_k_rows_buf_elems < elems) {
+            if (top_k_rows_buf != nullptr && top_k_rows_q != nullptr) {
+                try {
+                    sycl::free(top_k_rows_buf, *top_k_rows_q);
+                } catch (...) {
+                }
+            }
+            top_k_rows_buf = sycl::malloc_device<uint32_t>(elems, *q);
+            if (top_k_rows_buf == nullptr) {
+                top_k_rows_buf_elems = 0;
+                return nullptr;
+            }
+            q->memset(top_k_rows_buf, 0, elems * sizeof(uint32_t)).wait();
+            top_k_rows_buf_elems = elems;
+            top_k_rows_q         = q;
+        }
+        return top_k_rows_buf;
+    }
+
     void *                     moe_dedup_buf          = nullptr;
     sycl::queue *              moe_dedup_q            = nullptr;
     uint32_t *                 router_done_cnt_buf    = nullptr;
     sycl::queue *              router_done_cnt_q      = nullptr;
+    uint32_t *                 top_k_rows_buf         = nullptr;
+    size_t                     top_k_rows_buf_elems   = 0;
+    sycl::queue *              top_k_rows_q           = nullptr;
     const void *               last_dedup_ids         = nullptr;
     const void *               last_dedup_tensor      = nullptr;
     size_t                     last_dedup_bytes       = 0;
@@ -791,6 +825,40 @@ struct ggml_backend_sycl_context {
     }
 
     std::unordered_map<std::string, sdpa_partition> sdpa_partitions;
+
+    struct dnnl_gemm_cache_key {
+        const void * q_ptr;
+        int64_t outer, ra, rb, m, n, k;
+        int64_t stra0, stra1, stra2;
+        int64_t strb0, strb1, strb2;
+        int at, bt, ct;
+        bool det;
+        bool operator==(const dnnl_gemm_cache_key & o) const {
+            return q_ptr == o.q_ptr && outer == o.outer && ra == o.ra && rb == o.rb &&
+                   m == o.m && n == o.n && k == o.k &&
+                   stra0 == o.stra0 && stra1 == o.stra1 && stra2 == o.stra2 &&
+                   strb0 == o.strb0 && strb1 == o.strb1 && strb2 == o.strb2 &&
+                   at == o.at && bt == o.bt && ct == o.ct && det == o.det;
+        }
+    };
+    struct dnnl_gemm_cache_hash {
+        size_t operator()(const dnnl_gemm_cache_key & s) const {
+            uint64_t h = (uintptr_t) s.q_ptr;
+            auto mix = [&](uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); };
+            mix(s.outer); mix(s.ra); mix(s.rb); mix(s.m); mix(s.n); mix(s.k);
+            mix(s.stra0); mix(s.stra1); mix(s.stra2);
+            mix(s.strb0); mix(s.strb1); mix(s.strb2);
+            mix(((uint64_t) s.at << 16) | ((uint64_t) s.bt << 8) | (uint64_t) s.ct | ((uint64_t) s.det << 24));
+            return (size_t) h;
+        }
+    };
+    struct dnnl_gemm_cache_val {
+        dnnl::memory::desc a_md;
+        dnnl::memory::desc b_md;
+        dnnl::matmul::primitive_desc pd;
+        dnnl::matmul prim;
+    };
+    std::unordered_map<dnnl_gemm_cache_key, dnnl_gemm_cache_val, dnnl_gemm_cache_hash> gemm_prim_cache;
 #endif
 
     // pool
@@ -849,7 +917,7 @@ struct ggml_backend_sycl_context {
 
         auto it = sycl_graphs.find(first_node_ptr);
         if (it == sycl_graphs.end()) {
-            constexpr size_t MAX_SYCL_GRAPHS = 16;
+            constexpr size_t MAX_SYCL_GRAPHS = 64;
             if (sycl_graphs.size() >= MAX_SYCL_GRAPHS) {
                 auto oldest = sycl_graphs.begin();
                 for (auto cur = std::next(oldest); cur != sycl_graphs.end(); ++cur) {

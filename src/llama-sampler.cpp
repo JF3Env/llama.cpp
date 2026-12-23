@@ -138,26 +138,79 @@ static void llama_token_data_array_partial_sort(const llama_token_data_array & c
         return a.logit > b.logit;
     };
 
-    constexpr int   nbuckets     = 128;
-    constexpr float bucket_low   = -10.0f;
-    constexpr float bucket_high  =  10.0f;
-    constexpr float bucket_scale = nbuckets/(bucket_high - bucket_low);
-    constexpr float bucket_inter = -bucket_low * bucket_scale;
-
-    std::vector<int> bucket_idx;
-    std::vector<int> histo(nbuckets, 0);
-
-    std::vector<llama_token_data*> bucket_ptrs;
-
-    bucket_idx.reserve(cur.size);
-
-    for (int i = 0; i < (int)cur.size; ++i) {
-        const float val = cur.data[i].logit;
-        int ib = int(bucket_scale * val + bucket_inter); //nbuckets * (val - bucket_low) / (bucket_high - bucket_low);
-        ib = std::max(0, std::min(nbuckets - 1, ib));
-        bucket_idx.push_back(ib);
-        ++histo[ib];
+    const int n = (int) cur.size;
+    if (n == 0 || npartial <= 0) {
+        res.clear();
+        return;
     }
+    if (npartial >= n) {
+        res.assign(cur.data, cur.data + n);
+        std::sort(res.begin(), res.end(), comp);
+        return;
+    }
+
+    float max_l = cur.data[0].logit;
+    for (int i = 1; i < n; ++i) {
+        if (cur.data[i].logit > max_l) {
+            max_l = cur.data[i].logit;
+        }
+    }
+    if (!std::isfinite(max_l)) {
+        res.resize(npartial);
+        std::partial_sort_copy(cur.data, cur.data + n, res.begin(), res.end(), comp);
+        return;
+    }
+
+    constexpr int nbuckets = 256;
+    float bucket_low  = max_l - 30.0f;
+    float bucket_high = max_l;
+    float bucket_scale = nbuckets / (bucket_high - bucket_low);
+
+    int histo[nbuckets] = {0};
+    int n_in_window = 0;
+    for (int i = 0; i < n; ++i) {
+        const float val = cur.data[i].logit;
+        if (val >= bucket_low) {
+            int ib = int(bucket_scale * (val - bucket_low));
+            ib = std::max(0, std::min(nbuckets - 1, ib));
+            ++histo[ib];
+            ++n_in_window;
+        }
+    }
+
+    if (n_in_window < npartial) {
+        if (npartial <= 512) {
+            res.resize(npartial);
+            std::partial_sort_copy(cur.data, cur.data + n, res.begin(), res.end(), comp);
+            return;
+        }
+        float min_l = max_l;
+        int n_finite = 0;
+        for (int i = 0; i < n; ++i) {
+            const float val = cur.data[i].logit;
+            if (std::isfinite(val)) {
+                min_l = std::min(min_l, val);
+                ++n_finite;
+            }
+        }
+        if (n_finite < npartial || max_l - min_l < 1e-6f) {
+            res.resize(npartial);
+            std::partial_sort_copy(cur.data, cur.data + n, res.begin(), res.end(), comp);
+            return;
+        }
+        bucket_low = min_l;
+        bucket_scale = nbuckets / (bucket_high - bucket_low);
+        std::fill(histo, histo + nbuckets, 0);
+        for (int i = 0; i < n; ++i) {
+            const float val = cur.data[i].logit;
+            if (val >= bucket_low) {
+                int ib = int(bucket_scale * (val - bucket_low));
+                ib = std::max(0, std::min(nbuckets - 1, ib));
+                ++histo[ib];
+            }
+        }
+    }
+
     int nhave = 0;
     int ib = nbuckets - 1;
     for ( ; ib >= 0; --ib) {
@@ -168,15 +221,19 @@ static void llama_token_data_array_partial_sort(const llama_token_data_array & c
     }
     res.resize(nhave);
     auto * ptr = res.data();
-    bucket_ptrs.reserve(nbuckets - ib);
+    llama_token_data * bucket_ptrs[nbuckets];
     for (int j = nbuckets - 1; j >= ib; --j) {
-        bucket_ptrs.push_back(ptr);
+        bucket_ptrs[j] = ptr;
         ptr += histo[j];
     }
-    for (int i = 0; i < (int)cur.size; ++i) {
-        int j = bucket_idx[i];
-        if (j >= ib) {
-            *bucket_ptrs[nbuckets - 1 - j]++ = cur.data[i];
+    for (int i = 0; i < n; ++i) {
+        const float val = cur.data[i].logit;
+        if (val >= bucket_low) {
+            int j = int(bucket_scale * (val - bucket_low));
+            j = std::max(0, std::min(nbuckets - 1, j));
+            if (j >= ib) {
+                *bucket_ptrs[j]++ = cur.data[i];
+            }
         }
     }
 
@@ -1488,6 +1545,11 @@ static void llama_sampler_top_k_backend_apply(
         struct llama_sampler_data * data) {
     auto * sctx = (llama_sampler_top_k *) smpl->ctx;
 
+    if ((int64_t) sctx->k >= ggml_nelements(data->logits)) {
+        GGML_UNUSED(gf);
+        return;
+    }
+
     struct ggml_tensor * logits = ggml_reshape_1d(ctx, data->logits, ggml_nelements(data->logits));
 
     struct ggml_tensor * top_k = ggml_top_k(ctx, logits, sctx->k);
@@ -1522,6 +1584,13 @@ static struct llama_sampler_i llama_sampler_top_k_i = {
     /* .backend_reset     = */ nullptr,
     /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_top_k>,
 };
+
+int32_t llama_sampler_get_top_k(const struct llama_sampler * sampler) {
+    if (!sampler || sampler->iface != &llama_sampler_top_k_i) {
+        return -1;
+    }
+    return ((const llama_sampler_top_k *) sampler->ctx)->k;
+}
 
 struct llama_sampler * llama_sampler_init_top_k(int32_t k) {
     const bool is_empty = (k <= 0);

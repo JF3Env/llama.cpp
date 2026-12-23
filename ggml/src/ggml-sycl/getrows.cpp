@@ -420,15 +420,20 @@ static void get_rows_sycl_float(ggml_backend_sycl_context & ctx, const ggml_tens
         dpct::has_capability_or_fail(stream->get_device(),
                                      {sycl::aspect::fp16});
 
-        if (ne00 == 1 && ne11 == 1 && ne12 == 1 && nb01 == sizeof(src0_t) && s1 == 1) {
+        if (ne00 == 1 && ne12 == 1 && nb01 == sizeof(src0_t) && s1 == 1) {
             constexpr int pack_wg = 256;
-            const int64_t nwgs    = (ne10 + pack_wg - 1) / pack_wg;
+            const int64_t total   = ne10 * ne11;
+            const int64_t nwgs    = (total + pack_wg - 1) / pack_wg;
             stream->parallel_for(
                 sycl::nd_range<1>(sycl::range<1>((size_t) nwgs * pack_wg), sycl::range<1>(pack_wg)),
                 [=](sycl::nd_item<1> it) {
-                    const int64_t i10 = (int64_t) it.get_global_id(0);
-                    if (i10 < ne10) {
-                        dst_dd[i10] = (dst_t) src0_dd[src1_dd[i10 * s10]];
+                    const int64_t i = (int64_t) it.get_global_id(0);
+                    if (i < total) {
+                        const int64_t row     = i / ne10;
+                        const int64_t col     = i % ne10;
+                        const int32_t idx     = src1_dd[row * s11 + col * s10];
+                        const char *  src_row = reinterpret_cast<const char *>(src0_dd) + (size_t) row * nb02;
+                        dst_dd[row * s2 + col] = (dst_t) reinterpret_cast<const src0_t *>(src_row)[idx];
                     }
                 });
             GGML_UNUSED(dst);

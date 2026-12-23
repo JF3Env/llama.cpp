@@ -55,6 +55,9 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
 // get the underlying llama_sampler_chain
 struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 
+// get a lightweight backend-only extractor chain (greedy argmax or top-k) when safe
+struct llama_sampler * common_sampler_get_extract(const struct common_sampler * gsmpl);
+
 // extended sampling implementation:
 //
 // - set logits

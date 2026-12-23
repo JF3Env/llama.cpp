@@ -5,6 +5,9 @@
 #include "ui.h"
 
 #include <cpp-httplib/httplib.h>
+#ifndef _WIN32
+#include <netinet/tcp.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -304,6 +307,9 @@ bool server_http_context::init_listener(const common_params & params) {
     srv->set_write_timeout(params.timeout_write);
     srv->set_socket_options([reuse_port = params.reuse_port](const socket_t sock) {
         httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1);
+#ifdef TCP_NODELAY
+        httplib::set_socket_opt(sock, IPPROTO_TCP, TCP_NODELAY, 1);
+#endif
         if (reuse_port) {
 #ifdef SO_REUSEPORT
             httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEPORT, 1);

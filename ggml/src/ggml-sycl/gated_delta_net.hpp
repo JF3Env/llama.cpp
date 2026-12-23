@@ -36,6 +36,8 @@ struct ggml_sycl_gated_delta_net_prologue {
     float *             norm_dst       = nullptr;
     int64_t             norm_w_s1      = 0;
     int64_t             norm_g_s1      = 0;
+    int64_t             norm_g_s2      = 0;
+    int64_t             norm_g_s3      = 0;
 };
 
 void ggml_sycl_op_gated_delta_net(ggml_backend_sycl_context & ctx, ggml_tensor * dst);

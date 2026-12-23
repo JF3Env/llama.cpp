@@ -33,18 +33,28 @@ bool ggml_sycl_dequantize_mul_mat_vec_glu_reorder_esimd(
     const void * vx, const void * vgate, const float * y,
     float * dst, int ncols, int nrows, dpct::queue_ptr stream);
 
-// Routed-expert mat-vec of one token on reordered expert slices (Q3_K), on the ESIMD DMMV kernel: reads the
-// f32 activation, so no q8_1 quantize. Only defined when GGML_SYCL_DMMV_HAS_ESIMD; false if the type is unhandled.
+struct ggml_sycl_moe_dedup_slot;
+
+// Routed-expert mat-vec of 1..8 tokens on reordered expert slices, on the ESIMD DMMV kernel: reads the
+// f32 activation, so no q8_1 quantize. Only defined when GGML_SYCL_DMMV_HAS_ESIMD; false if unhandled.
 bool ggml_sycl_mul_mat_vec_q_id_reorder_esimd(
     enum ggml_type src0_type, const void * vx_base, const float * y, const int32_t * ids_dev, float * dst_base,
     int ncols, int nrows, int n_experts_used, size_t expert_weight_stride, size_t dst_row_stride,
-    size_t src1_row_stride, dpct::queue_ptr stream);
+    size_t src1_row_stride, dpct::queue_ptr stream, int n_tokens = 1, size_t dst_token_stride = 0,
+    size_t src1_token_stride = 0, const ggml_sycl_moe_dedup_slot * dedup = nullptr);
 
 bool ggml_sycl_mul_mat_vec_q_id_glu_reorder_esimd(
     enum ggml_type src0_type, enum ggml_glu_op glu_op,
     const void * vx_up, const void * vx_gate, const float * y, const int32_t * ids_dev, float * dst_base,
     int ncols, int nrows, int n_experts_used, size_t expert_weight_stride, size_t dst_row_stride,
-    size_t src1_row_stride, dpct::queue_ptr stream);
+    size_t src1_row_stride, dpct::queue_ptr stream, int n_tokens = 1, size_t dst_token_stride = 0,
+    size_t src1_token_stride = 0, const ggml_sycl_moe_dedup_slot * dedup = nullptr);
+
+// Multi-column Q8_0 ESIMD GEMV for reordered narrow-row matrices (e.g. Qwen4 HC down-inject).
+void ggml_sycl_mul_mat_vec_q8_0_reorder_esimd_ncols(
+    const void * vx, const float * y, float * dst,
+    int ncols, int nrows, int ncols_dst,
+    int stride_col_y, int stride_col_dst, dpct::queue_ptr stream);
 
 // F32 mat-vec via ESIMD for single/narrow-column F32 weights (e.g., MoE routers).
 void ggml_sycl_mul_mat_vec_f32_esimd(

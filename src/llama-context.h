@@ -301,6 +301,7 @@ public:
 
 private:
     llm_graph_result * get_gf_res_prev();
+    ggml_backend_sched_t get_active_sched() const { return sched_active ? sched_active : sched.get(); }
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
@@ -401,6 +402,8 @@ private:
         std::vector<uint32_t> probs_count;
         std::vector<uint32_t> candidates_count;
 
+        size_t top_k_stride = 0;
+
         // optimization
         std::vector<llama_token> token_ids_full_vocab;
     };
@@ -495,6 +498,15 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    struct batch_graph_slot {
+        llm_graph_result_ptr   res;
+        ggml_backend_sched_ptr sched;
+        bool                   active = false;
+    };
+    static constexpr uint32_t MAX_DECODE_GRAPH_SLOTS = 8;
+    std::array<batch_graph_slot, MAX_DECODE_GRAPH_SLOTS> decode_graph_slots;
+    ggml_backend_sched * sched_active = nullptr;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

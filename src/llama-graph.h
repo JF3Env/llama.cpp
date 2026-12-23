@@ -1083,6 +1083,10 @@ public:
     std::vector<ggml_tensor *> t_sampled_logits;
     std::vector<ggml_tensor *> t_candidates;
 
+    ggml_tensor * t_sampled_2d   = nullptr;
+    ggml_tensor * t_top_k_ids    = nullptr;
+    ggml_tensor * t_top_k_logits = nullptr;
+
     std::vector<ggml_tensor *> t_sampling_all;
 
     // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it

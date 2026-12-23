@@ -51,33 +51,52 @@ public:
 
         dnnl::memory::dims a_dims    = { outer, ra, m, k };
         dnnl::memory::dims a_strides = { stra2 * ra, stra2, stra1, stra0 };
-        const auto a_in_md = dnnl::memory::desc(a_dims, at, a_strides);
 
         dnnl::memory::dims b_dims    = { outer, rb, k, n };
         dnnl::memory::dims b_strides = { strb2 * rb, strb2, strb0, strb1 };
-        const auto b_in_md = dnnl::memory::desc(b_dims, bt, b_strides);
 
         dnnl::memory::dims   c_dims    = { outer, std::max(ra, rb), m, n };
         dnnl::memory::dims   c_strides = { m * n * std::max(ra, rb), m * n, 1, m };
-        const auto c_md    = dnnl::memory::desc(c_dims, ct, c_strides);
-        dnnl::primitive_attr primitive_attr;
-        primitive_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
+        static const bool dnn_det = ggml_sycl_get_env("GGML_SYCL_DNN_DETERMINISTIC", 1) != 0;
 
+        auto & prim_cache = ctx.gemm_prim_cache;
+        const ggml_backend_sycl_context::dnnl_gemm_cache_key key{
+            q, outer, ra, rb, m, n, k,
+            stra0, stra1, stra2, strb0, strb1, strb2,
+            (int) at, (int) bt, (int) ct, dnn_det
+        };
+        auto it = prim_cache.find(key);
+        if (it == prim_cache.end()) {
+            if (prim_cache.size() >= 256) {
+                prim_cache.clear();
+            }
+            const auto a_in_md = dnnl::memory::desc(a_dims, at, a_strides);
+            const auto b_in_md = dnnl::memory::desc(b_dims, bt, b_strides);
+            const auto c_md    = dnnl::memory::desc(c_dims, ct, c_strides);
+            dnnl::primitive_attr primitive_attr;
+            primitive_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
+            if (dnn_det) {
+                primitive_attr.set_deterministic(true);
+            }
 #ifdef GGML_SYCL_F16
-        primitive_attr.set_fpmath_mode(dnnl::fpmath_mode::f16);
+            primitive_attr.set_fpmath_mode(dnnl::fpmath_mode::f16);
 #endif
+            auto matmul_pd = dnnl::matmul::primitive_desc(eng, a_in_md, b_in_md, c_md, primitive_attr);
+            auto matmul_prim = dnnl::matmul(matmul_pd);
+            it = prim_cache.emplace(key, ggml_backend_sycl_context::dnnl_gemm_cache_val{
+                a_in_md, b_in_md, std::move(matmul_pd), std::move(matmul_prim)
+            }).first;
+        }
 
-        auto a_mem = dnnl::memory(a_in_md, eng, const_cast<void*>(a));
-        auto b_mem = dnnl::memory(b_in_md, eng, const_cast<void*>(b));
-        auto matmul_pd = dnnl::matmul::primitive_desc(eng, a_in_md, b_in_md, c_md, primitive_attr);
-        auto c_mem = dnnl::memory(matmul_pd.dst_desc(), eng, c);
+        const auto & entry = it->second;
+        auto a_mem = dnnl::memory(entry.a_md, eng, const_cast<void*>(a));
+        auto b_mem = dnnl::memory(entry.b_md, eng, const_cast<void*>(b));
+        auto c_mem = dnnl::memory(entry.pd.dst_desc(), eng, c);
 
-        const auto scratchpad_md = matmul_pd.scratchpad_desc();
+        const auto scratchpad_md = entry.pd.scratchpad_desc();
         ggml_sycl_pool_alloc<uint8_t> scratchpad(ctx.pool());
         void * scratchpad_ptr = scratchpad_md.get_size() > 0 ? scratchpad.alloc(scratchpad_md.get_size()) : nullptr;
         auto scratchpad_mem = dnnl::memory(scratchpad_md, eng, scratchpad_ptr);
-
-        auto matmul_prim = dnnl::matmul(matmul_pd);
 
         std::unordered_map<int, dnnl::memory> matmul_args;
         matmul_args.insert({ DNNL_ARG_SRC, a_mem });
@@ -86,7 +105,7 @@ public:
         matmul_args.insert({ DNNL_ARG_DST, c_mem });
         matmul_args.insert({ DNNL_ARG_SCRATCHPAD, scratchpad_mem });
 
-        matmul_prim.execute(stream, matmul_args);
+        entry.prim.execute(stream, matmul_args);
     }
 
     static void row_gemm(ggml_backend_sycl_context & ctx, int m, int n, int k,

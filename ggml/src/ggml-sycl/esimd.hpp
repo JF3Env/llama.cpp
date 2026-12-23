@@ -368,6 +368,71 @@ template <> struct esimd_reorder_q_traits<GGML_TYPE_Q4_K> {
         }
     }
 
+    template <int M>
+    static ESIMD_INLINE void mac_pair_bpr2_m(
+            const ptrs & pa, size_t bia0,
+            const ptrs & pb, size_t bib0, bool has_b,
+            const float * const (&y_ptrs)[4],
+            sycl::ext::intel::esimd::simd<float, 32> (&acc_a)[4],
+            sycl::ext::intel::esimd::simd<float, 32> (&acc_b)[4]) {
+        using namespace sycl::ext::intel::esimd;
+        const properties weight_props{ cache_hint_L1<cache_hint::uncached>, cache_hint_L2<cache_hint::cached> };
+
+        simd<uint8_t, 256> qs_a_both     = block_load<uint8_t, 256>(pa.qs + bia0 * (QK_K / 2), weight_props);
+        simd<uint8_t, 256> qs_b_both     = 0;
+        simd<uint8_t, 24>  scales_a_both = block_load<uint8_t, 24>(pa.scales + bia0 * K_SCALE_SIZE, element_aligned_tag{});
+        simd<uint8_t, 24>  scales_b_both = 0;
+        simd<float, 4>     dm_a_f        = block_load<sycl::half, 4>(pa.dm + bia0 * 2, element_aligned_tag{});
+        simd<float, 4>     dm_b_f        = 0.0f;
+        if (has_b) {
+            qs_b_both     = block_load<uint8_t, 256>(pb.qs + bib0 * (QK_K / 2), weight_props);
+            scales_b_both = block_load<uint8_t, 24>(pb.scales + bib0 * K_SCALE_SIZE, element_aligned_tag{});
+            dm_b_f        = block_load<sycl::half, 4>(pb.dm + bib0 * 2, element_aligned_tag{});
+        }
+
+#pragma unroll
+        for (int ib = 0; ib < 2; ++ib) {
+            const float dall_a = dm_a_f[ib * 2 + 0];
+            const float dmin_a = dm_a_f[ib * 2 + 1];
+            const float dall_b = dm_b_f[ib * 2 + 0];
+            const float dmin_b = dm_b_f[ib * 2 + 1];
+            simd<float, 8> scale_f_a, min_f_a, scale_f_b, min_f_b;
+            unpack_scale_min_k4(scales_a_both.select<12, 1>(ib * 12), dall_a, dmin_a, scale_f_a, min_f_a);
+            unpack_scale_min_k4(scales_b_both.select<12, 1>(ib * 12), dall_b, dmin_b, scale_f_b, min_f_b);
+            simd<uint8_t, 128> qs_a = qs_a_both.select<128, 1>(ib * 128);
+            simd<uint8_t, 128> qs_b = qs_b_both.select<128, 1>(ib * 128);
+
+#pragma unroll
+            for (int sb = 0; sb < 8; sb += 2) {
+                const int q_offset = sb * 16;
+                const float s_a0 = scale_f_a[sb], s_a1 = scale_f_a[sb + 1];
+                const float m_a0 = min_f_a[sb],   m_a1 = min_f_a[sb + 1];
+                const float s_b0 = scale_f_b[sb], s_b1 = scale_f_b[sb + 1];
+                const float m_b0 = min_f_b[sb],   m_b1 = min_f_b[sb + 1];
+                const simd<uint8_t, 32> qa_raw = qs_a.select<32, 1>(q_offset);
+                const simd<uint8_t, 32> qb_raw = qs_b.select<32, 1>(q_offset);
+                const simd<uint8_t, 32> qa_lo_q = qa_raw & simd<uint8_t, 32>(0x0F);
+                const simd<uint8_t, 32> qa_hi_q = qa_raw >> simd<uint8_t, 32>(4);
+                const simd<uint8_t, 32> qb_lo_q = qb_raw & simd<uint8_t, 32>(0x0F);
+                const simd<uint8_t, 32> qb_hi_q = qb_raw >> simd<uint8_t, 32>(4);
+                const simd<float, 32> deq_a_lo = convert<float>(qa_lo_q) * s_a0 + m_a0;
+                const simd<float, 32> deq_a_hi = convert<float>(qa_hi_q) * s_a1 + m_a1;
+                const simd<float, 32> deq_b_lo = convert<float>(qb_lo_q) * s_b0 + m_b0;
+                const simd<float, 32> deq_b_hi = convert<float>(qb_hi_q) * s_b1 + m_b1;
+
+#pragma unroll
+                for (int m = 0; m < M; ++m) {
+                    simd<float, 64> ym = block_load<float, 64>(y_ptrs[m] + (size_t) ib * QK_K + sb * 32, element_aligned_tag{});
+                    acc_a[m] += ym.select<32, 1>(0)  * deq_a_lo + ym.select<32, 1>(32) * deq_a_hi;
+                    if (has_b) {
+                        acc_b[m] += ym.select<32, 1>(0)  * deq_b_lo + ym.select<32, 1>(32) * deq_b_hi;
+                    }
+                }
+            }
+        }
+    }
+
+    template <bool L2Stream = false>
     static ESIMD_INLINE void mac_pair(
             const ptrs & pa, size_t bia,
             const ptrs & pb, size_t bib, bool has_b,
@@ -375,7 +440,10 @@ template <> struct esimd_reorder_q_traits<GGML_TYPE_Q4_K> {
             sycl::ext::intel::esimd::simd<float, 32> & acc_a,
             sycl::ext::intel::esimd::simd<float, 32> & acc_b) {
         using namespace sycl::ext::intel::esimd;
-        const properties weight_props{ cache_hint_L1<cache_hint::uncached>, cache_hint_L2<cache_hint::cached> };
+        const properties weight_props{
+            cache_hint_L1<cache_hint::uncached>,
+            cache_hint_L2<cache_hint::cached>
+        };
 
         simd<uint8_t, 128> qs_a     = block_load<uint8_t, 128>(pa.qs + bia * (QK_K / 2), weight_props);
         simd<uint8_t, 128> qs_b     = 0;
@@ -431,6 +499,65 @@ template <> struct esimd_reorder_q_traits<GGML_TYPE_Q4_K> {
             acc_b += y_lo * deq_b_lo;
             acc_a += y_hi * deq_a_hi;
             acc_b += y_hi * deq_b_hi;
+        }
+    }
+
+    template <int M>
+    static ESIMD_INLINE void mac_pair_m(
+            const ptrs & pa, size_t bia,
+            const ptrs & pb, size_t bib, bool has_b,
+            size_t y_off, const float * const (&y_ptrs)[4],
+            sycl::ext::intel::esimd::simd<float, 32> (&acc_a)[4],
+            sycl::ext::intel::esimd::simd<float, 32> (&acc_b)[4]) {
+        using namespace sycl::ext::intel::esimd;
+        const properties weight_props{ cache_hint_L1<cache_hint::uncached>, cache_hint_L2<cache_hint::cached> };
+
+        simd<uint8_t, 128> qs_a     = block_load<uint8_t, 128>(pa.qs + bia * (QK_K / 2), weight_props);
+        simd<uint8_t, 128> qs_b     = 0;
+        simd<uint8_t, 12>  scales_a = block_load<uint8_t, 12>(pa.scales + bia * K_SCALE_SIZE, element_aligned_tag{});
+        simd<uint8_t, 12>  scales_b = 0;
+
+        const float dall_a = (float) pa.dm[bia * 2 + 0];
+        const float dmin_a = (float) pa.dm[bia * 2 + 1];
+        float dall_b = 0.0f;
+        float dmin_b = 0.0f;
+        if (has_b) {
+            qs_b     = block_load<uint8_t, 128>(pb.qs + bib * (QK_K / 2), weight_props);
+            scales_b = block_load<uint8_t, 12>(pb.scales + bib * K_SCALE_SIZE, element_aligned_tag{});
+            dall_b = (float) pb.dm[bib * 2 + 0];
+            dmin_b = (float) pb.dm[bib * 2 + 1];
+        }
+
+        simd<float, 8> scale_f_a, min_f_a, scale_f_b, min_f_b;
+        unpack_scale_min_k4(scales_a, dall_a, dmin_a, scale_f_a, min_f_a);
+        unpack_scale_min_k4(scales_b, dall_b, dmin_b, scale_f_b, min_f_b);
+
+#pragma unroll
+        for (int sb = 0; sb < 8; sb += 2) {
+            const int q_offset = sb * 16;
+            const float s_a0 = scale_f_a[sb], s_a1 = scale_f_a[sb + 1];
+            const float m_a0 = min_f_a[sb],   m_a1 = min_f_a[sb + 1];
+            const float s_b0 = scale_f_b[sb], s_b1 = scale_f_b[sb + 1];
+            const float m_b0 = min_f_b[sb],   m_b1 = min_f_b[sb + 1];
+            const simd<uint8_t, 32> qa_raw = qs_a.select<32, 1>(q_offset);
+            const simd<uint8_t, 32> qb_raw = qs_b.select<32, 1>(q_offset);
+            const simd<uint8_t, 32> qa_lo_q = qa_raw & simd<uint8_t, 32>(0x0F);
+            const simd<uint8_t, 32> qa_hi_q = qa_raw >> simd<uint8_t, 32>(4);
+            const simd<uint8_t, 32> qb_lo_q = qb_raw & simd<uint8_t, 32>(0x0F);
+            const simd<uint8_t, 32> qb_hi_q = qb_raw >> simd<uint8_t, 32>(4);
+            const simd<float, 32> deq_a_lo = convert<float>(qa_lo_q) * s_a0 + m_a0;
+            const simd<float, 32> deq_a_hi = convert<float>(qa_hi_q) * s_a1 + m_a1;
+            const simd<float, 32> deq_b_lo = convert<float>(qb_lo_q) * s_b0 + m_b0;
+            const simd<float, 32> deq_b_hi = convert<float>(qb_hi_q) * s_b1 + m_b1;
+
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                simd<float, 64> ym = block_load<float, 64>(y_ptrs[m] + y_off + sb * 32, element_aligned_tag{});
+                acc_a[m] += ym.select<32, 1>(0)  * deq_a_lo + ym.select<32, 1>(32) * deq_a_hi;
+                if (has_b) {
+                    acc_b[m] += ym.select<32, 1>(0)  * deq_b_lo + ym.select<32, 1>(32) * deq_b_hi;
+                }
+            }
         }
     }
 };
@@ -543,6 +670,7 @@ template <> struct esimd_reorder_q_traits<GGML_TYPE_IQ4_XS> {
         }
     }
 
+    template <bool L2Stream = false>
     static ESIMD_INLINE void mac_pair(
             const ptrs & pa, size_t bia,
             const ptrs & pb, size_t bib, bool has_b,
@@ -550,7 +678,10 @@ template <> struct esimd_reorder_q_traits<GGML_TYPE_IQ4_XS> {
             sycl::ext::intel::esimd::simd<float, 32> & acc_a,
             sycl::ext::intel::esimd::simd<float, 32> & acc_b) {
         using namespace sycl::ext::intel::esimd;
-        const properties weight_props{ cache_hint_L1<cache_hint::uncached>, cache_hint_L2<cache_hint::cached> };
+        const properties weight_props{
+            cache_hint_L1<cache_hint::uncached>,
+            cache_hint_L2<cache_hint::cached>
+        };
 
         const simd<uint32_t, 32> q4_a = block_load<uint32_t, 32>((const uint32_t *) (pa.qs + bia * (QK_K / 2)), weight_props);
         simd<uint32_t, 32> q4_b = 0;
@@ -563,6 +694,68 @@ template <> struct esimd_reorder_q_traits<GGML_TYPE_IQ4_XS> {
         mac_regs(q4_a, ma, y_vec, acc_a);
         if (has_b) {
             mac_regs(q4_b, mb, y_vec, acc_b);
+        }
+    }
+
+    template <int M>
+    static ESIMD_INLINE void mac_pair_m(
+            const ptrs & pa, size_t bia,
+            const ptrs & pb, size_t bib, bool has_b,
+            size_t y_off, const float * const (&y_ptrs)[4],
+            sycl::ext::intel::esimd::simd<float, 32> (&acc_a)[4],
+            sycl::ext::intel::esimd::simd<float, 32> (&acc_b)[4]) {
+        using namespace sycl::ext::intel::esimd;
+        const properties weight_props{ cache_hint_L1<cache_hint::uncached>, cache_hint_L2<cache_hint::cached> };
+
+        const simd<uint32_t, 32> q4_a = block_load<uint32_t, 32>((const uint32_t *) (pa.qs + bia * (QK_K / 2)), weight_props);
+        const uint64_t ma = *(const uint64_t *) (pa.meta + bia * 8);
+        simd<int8_t, 128> lo_s8_a, hi_s8_a;
+        decode_iq4_32(q4_a, lo_s8_a, hi_s8_a);
+
+        simd<int8_t, 128> lo_s8_b = 0, hi_s8_b = 0;
+        uint64_t mb = 0;
+        if (has_b) {
+            const simd<uint32_t, 32> q4_b = block_load<uint32_t, 32>((const uint32_t *) (pb.qs + bib * (QK_K / 2)), weight_props);
+            mb = *(const uint64_t *) (pb.meta + bib * 8);
+            decode_iq4_32(q4_b, lo_s8_b, hi_s8_b);
+        }
+
+        const float    dall_a = (float) sycl::bit_cast<sycl::half>((uint16_t) ma);
+        const uint16_t sh_a   = (uint16_t) (ma >> 16);
+        const uint32_t sl_a   = (uint32_t) (ma >> 32);
+        const float    dall_b = (float) sycl::bit_cast<sycl::half>((uint16_t) mb);
+        const uint16_t sh_b   = (uint16_t) (mb >> 16);
+        const uint32_t sl_b   = (uint32_t) (mb >> 32);
+
+#pragma unroll
+        for (int ib8 = 0; ib8 < 8; ++ib8) {
+            const uint32_t ls_a = ((sl_a >> (4 * ib8)) & 0xFu) | (((sh_a >> (2 * ib8)) & 3u) << 4);
+            const float    sa   = dall_a * (float) ((int) ls_a - 32);
+            const simd<int8_t, 16> q_alo = lo_s8_a.select<16, 1>(ib8 * 16);
+            const simd<int8_t, 16> q_ahi = hi_s8_a.select<16, 1>(ib8 * 16);
+            const simd<float, 16> wa_lo = convert<float>(q_alo) * sa;
+            const simd<float, 16> wa_hi = convert<float>(q_ahi) * sa;
+
+            simd<float, 16> wb_lo = 0.0f, wb_hi = 0.0f;
+            if (has_b) {
+                const uint32_t ls_b = ((sl_b >> (4 * ib8)) & 0xFu) | (((sh_b >> (2 * ib8)) & 3u) << 4);
+                const float    sb   = dall_b * (float) ((int) ls_b - 32);
+                const simd<int8_t, 16> q_blo = lo_s8_b.select<16, 1>(ib8 * 16);
+                const simd<int8_t, 16> q_bhi = hi_s8_b.select<16, 1>(ib8 * 16);
+                wb_lo = convert<float>(q_blo) * sb;
+                wb_hi = convert<float>(q_bhi) * sb;
+            }
+
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                simd<float, 32> ym = block_load<float, 32>(y_ptrs[m] + y_off + ib8 * 32, element_aligned_tag{});
+                acc_a[m].select<16, 1>(0)  += ym.select<16, 1>(0)  * wa_lo;
+                acc_a[m].select<16, 1>(16) += ym.select<16, 1>(16) * wa_hi;
+                if (has_b) {
+                    acc_b[m].select<16, 1>(0)  += ym.select<16, 1>(0)  * wb_lo;
+                    acc_b[m].select<16, 1>(16) += ym.select<16, 1>(16) * wb_hi;
+                }
+            }
         }
     }
 };
@@ -687,6 +880,75 @@ template <> struct esimd_reorder_q_traits<GGML_TYPE_Q5_K> {
             acc_b += y_hi * deq_b_hi;
         }
     }
+
+    template <int M>
+    static ESIMD_INLINE void mac_pair_m(
+            const ptrs & pa, size_t bia,
+            const ptrs & pb, size_t bib, bool has_b,
+            size_t y_off, const float * const (&y_ptrs)[4],
+            sycl::ext::intel::esimd::simd<float, 32> (&acc_a)[4],
+            sycl::ext::intel::esimd::simd<float, 32> (&acc_b)[4]) {
+        using namespace sycl::ext::intel::esimd;
+        const properties weight_props{ cache_hint_L1<cache_hint::uncached>, cache_hint_L2<cache_hint::cached> };
+
+        simd<uint8_t, 128> qs_a     = block_load<uint8_t, 128>(pa.qs + bia * (QK_K / 2), weight_props);
+        simd<uint8_t, 128> qs_b     = 0;
+        simd<uint8_t, 32>  qh_a     = block_load<uint8_t, 32>(pa.qh + bia * (QK_K / 8), element_aligned_tag{});
+        simd<uint8_t, 32>  qh_b     = 0;
+        simd<uint8_t, 12>  scales_a = block_load<uint8_t, 12>(pa.scales + bia * K_SCALE_SIZE, element_aligned_tag{});
+        simd<uint8_t, 12>  scales_b = 0;
+
+        const float dall_a = (float) pa.dm[bia * 2 + 0];
+        const float dmin_a = (float) pa.dm[bia * 2 + 1];
+        float dall_b = 0.0f;
+        float dmin_b = 0.0f;
+        if (has_b) {
+            qs_b     = block_load<uint8_t, 128>(pb.qs + bib * (QK_K / 2), weight_props);
+            qh_b     = block_load<uint8_t, 32>(pb.qh + bib * (QK_K / 8), element_aligned_tag{});
+            scales_b = block_load<uint8_t, 12>(pb.scales + bib * K_SCALE_SIZE, element_aligned_tag{});
+            dall_b = (float) pb.dm[bib * 2 + 0];
+            dmin_b = (float) pb.dm[bib * 2 + 1];
+        }
+
+        simd<float, 8> scale_f_a, min_f_a, scale_f_b, min_f_b;
+        unpack_scale_min_k4(scales_a, dall_a, dmin_a, scale_f_a, min_f_a);
+        unpack_scale_min_k4(scales_b, dall_b, dmin_b, scale_f_b, min_f_b);
+
+#pragma unroll
+        for (int sb = 0; sb < 8; sb += 2) {
+            const int q_offset = sb * 16;
+            const float s_a0 = scale_f_a[sb], s_a1 = scale_f_a[sb + 1];
+            const float m_a0 = min_f_a[sb],   m_a1 = min_f_a[sb + 1];
+            const float s_b0 = scale_f_b[sb], s_b1 = scale_f_b[sb + 1];
+            const float m_b0 = min_f_b[sb],   m_b1 = min_f_b[sb + 1];
+
+            const simd<uint8_t, 32> qa_raw  = qs_a.select<32, 1>(q_offset);
+            const simd<uint8_t, 32> qb_raw  = qs_b.select<32, 1>(q_offset);
+            const simd<uint8_t, 32> qa_lo_q = qa_raw & simd<uint8_t, 32>(0x0F);
+            const simd<uint8_t, 32> qa_hi_q = qa_raw >> simd<uint8_t, 32>(4);
+            const simd<uint8_t, 32> qb_lo_q = qb_raw & simd<uint8_t, 32>(0x0F);
+            const simd<uint8_t, 32> qb_hi_q = qb_raw >> simd<uint8_t, 32>(4);
+
+            simd<uint16_t, 32> qa_lo = convert<uint16_t>(qa_lo_q) + extract_bit_to_pos4(qh_a, sb);
+            simd<uint16_t, 32> qa_hi = convert<uint16_t>(qa_hi_q) + extract_bit_to_pos4(qh_a, sb + 1);
+            simd<uint16_t, 32> qb_lo = convert<uint16_t>(qb_lo_q) + extract_bit_to_pos4(qh_b, sb);
+            simd<uint16_t, 32> qb_hi = convert<uint16_t>(qb_hi_q) + extract_bit_to_pos4(qh_b, sb + 1);
+
+            const simd<float, 32> deq_a_lo = convert<float>(qa_lo) * s_a0 + m_a0;
+            const simd<float, 32> deq_a_hi = convert<float>(qa_hi) * s_a1 + m_a1;
+            const simd<float, 32> deq_b_lo = convert<float>(qb_lo) * s_b0 + m_b0;
+            const simd<float, 32> deq_b_hi = convert<float>(qb_hi) * s_b1 + m_b1;
+
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                simd<float, 64> ym = block_load<float, 64>(y_ptrs[m] + y_off + sb * 32, element_aligned_tag{});
+                acc_a[m] += ym.select<32, 1>(0)  * deq_a_lo + ym.select<32, 1>(32) * deq_a_hi;
+                if (has_b) {
+                    acc_b[m] += ym.select<32, 1>(0)  * deq_b_lo + ym.select<32, 1>(32) * deq_b_hi;
+                }
+            }
+        }
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -778,6 +1040,7 @@ template <> struct esimd_reorder_q_traits<GGML_TYPE_Q6_K> {
         }
     }
 
+    template <bool L2Stream = false>
     static ESIMD_INLINE void mac_pair(
             const ptrs & pa, size_t bia,
             const ptrs & pb, size_t bib, bool has_b,
@@ -785,6 +1048,30 @@ template <> struct esimd_reorder_q_traits<GGML_TYPE_Q6_K> {
             sycl::ext::intel::esimd::simd<float, 32> & acc_a,
             sycl::ext::intel::esimd::simd<float, 32> & acc_b) {
         using namespace sycl::ext::intel::esimd;
+        if constexpr (L2Stream) {
+            const properties weight_props{
+                cache_hint_L1<cache_hint::uncached>,
+                cache_hint_L2<cache_hint::cached>
+            };
+            simd<uint8_t, 128> ql_a     = block_load<uint8_t, 128>(pa.ql + bia * (QK_K / 2), weight_props);
+            simd<uint8_t, 128> ql_b     = 0;
+            simd<uint8_t, 64>  qh_a     = block_load<uint8_t, 64>(pa.qh + bia * (QK_K / 4), weight_props);
+            simd<uint8_t, 64>  qh_b     = 0;
+            simd<int8_t, 16>   scales_a = block_load<int8_t, 16>(pa.scales + bia * (QK_K / 16), element_aligned_tag{});
+            simd<int8_t, 16>   scales_b = 0;
+
+            const float d_a = (float) pa.d[bia];
+            float d_b = 0.0f;
+            if (has_b) {
+                ql_b     = block_load<uint8_t, 128>(pb.ql + bib * (QK_K / 2), weight_props);
+                qh_b     = block_load<uint8_t, 64>(pb.qh + bib * (QK_K / 4), weight_props);
+                scales_b = block_load<int8_t, 16>(pb.scales + bib * (QK_K / 16), element_aligned_tag{});
+                d_b = (float) pb.d[bib];
+            }
+
+            mac_pair_regs(ql_a, qh_a, scales_a, d_a, ql_b, qh_b, scales_b, d_b, y_vec, acc_a, acc_b);
+            return;
+        }
 
         simd<uint8_t, 128> ql_a     = block_load<uint8_t, 128>(pa.ql + bia * (QK_K / 2), element_aligned_tag{});
         simd<uint8_t, 128> ql_b     = 0;
@@ -844,7 +1131,11 @@ ESIMD_INLINE simd<uint32_t, W * XMX_ROWS> xmx_load_t(const void * base, unsigned
         }
         return r;
     } else {
-        return xmx::load_2d<HW, uint32_t, W, XMX_ROWS, 1, true, false>((const uint32_t *) base, pitch, h, pitch, x, y);
+        const properties weight_props{
+            cache_hint_L1<cache_hint::uncached>,
+            cache_hint_L2<cache_hint::cached>
+        };
+        return xmx::load_2d<HW, uint32_t, W, XMX_ROWS, 1, true, false>((const uint32_t *) base, pitch, h, pitch, x, y, weight_props);
     }
 }
 
@@ -1634,7 +1925,7 @@ static void xmx_mul_mat_ncols(const void *    vx,
             // short row variants are for tests, not built for the wide tiles
 #define XMX_CASE_WIDE(N)                                                                                             \
     case N:                                                                                                          \
-        if constexpr (!T::short_rows && (!FUSED || N <= XMX_FUSED_CHUNK)) {                                          \
+        if constexpr ((!T::short_rows || N <= 16) && (!FUSED || N <= XMX_FUSED_CHUNK)) {                                          \
             xmx_mul_mat_launch<HW, T, N, FUSED>(vx, vg, y, d, ncols, nrows, n, stride_y_bytes, ldd, glu_op, stream); \
         }                                                                                                            \
         break

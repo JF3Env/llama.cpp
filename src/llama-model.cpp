@@ -2306,7 +2306,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    if (spec_draft_vocab > 0 && params.load_mtp && hparams.n_layer_nextn > 0 &&
+    if (spec_draft_vocab > 0 && arch != LLM_ARCH_DFLASH &&
         output != nullptr && output->buffer != nullptr && ggml_is_contiguous(output) &&
         output->ne[1] > spec_draft_vocab && output_b == nullptr) {
         const int64_t n_vocab = output->ne[1];
@@ -2344,7 +2344,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 }
             }
             ggml_init_params init_p = {
-                /*.mem_size   =*/ ggml_tensor_overhead(),
+                /*.mem_size   =*/ 2 * ggml_tensor_overhead(),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -2354,6 +2354,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
             output_draft = ggml_new_tensor_2d(ctx_draft.get(), output->type, n_embd_out, v_draft);
             ggml_set_name(output_draft, "output_draft.weight");
+            output_draft_map_dev = ggml_new_tensor_2d(ctx_draft.get(), GGML_TYPE_I32, 1, v_draft);
+            ggml_set_name(output_draft_map_dev, "output_draft.map");
             ggml_backend_buffer_ptr buf_draft { ggml_backend_alloc_ctx_tensors_from_buft(ctx_draft.get(), buft) };
             if (!buf_draft) {
                 throw std::runtime_error("unable to allocate output_draft buffer");
@@ -2375,6 +2377,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 i = run_end;
             }
             ggml_backend_tensor_set(output_draft, staged.data(), 0, staged.size());
+            ggml_backend_tensor_set(output_draft_map_dev, output_draft_map.data(), 0, (size_t) v_draft * sizeof(int32_t));
 
             std::vector<ggml_backend_buffer_ptr> buffers;
             buffers.emplace_back(std::move(buf_draft));
@@ -3312,14 +3315,14 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
         return create_memory_attn(params, cparams, layers);
     }
 
-    // Gated DeltaNet keeps its offloaded recurrent state in F16: half the traffic of F32, the sums stay F32
-    // LLAMA_GDN_STATE_TYPE=f32 keeps the state in F32, as do devices that cannot read an F16 state
+    // Gated DeltaNet defaults to F32 recurrent state for 400k lossless accuracy;
+    // LLAMA_GDN_STATE_TYPE=f16 opts into F16 state when VRAM is tight.
     ggml_type gdn_state_type = GGML_TYPE_F32;
     if (cparams.offload_kqv &&
         (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 ||
          arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP)) {
         const char * env_st = std::getenv("LLAMA_GDN_STATE_TYPE");
-        gdn_state_type = env_st && std::strcmp(env_st, "f32") == 0 ? GGML_TYPE_F32 : GGML_TYPE_F16;
+        gdn_state_type = env_st && std::strcmp(env_st, "f16") == 0 ? GGML_TYPE_F16 : GGML_TYPE_F32;
         for (uint32_t il = 0; il < hparams.n_layer() && gdn_state_type == GGML_TYPE_F16; ++il) {
             if (hparams.is_recr(il) && !gdn_f16_state_supported(dev_layer(il), hparams.ssm_d_state)) {
                 gdn_state_type = GGML_TYPE_F32;

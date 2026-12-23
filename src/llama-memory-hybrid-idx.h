@@ -143,8 +143,8 @@ private:
     // true when the sequences pass the pool bound of unshared cells with these ubatches, kpool_n_max() grows then
     bool kpool_shared_update(const std::vector<llama_ubatch> & ubatches);
 
-    bool kpool_shared = false; // kpool_n_max() is per sequence
-    bool kpool_stale  = false;
+    uint32_t kpool_shared_n = 0; // non-zero when shared cells exceed unshared kpool_n_max()
+    bool     kpool_stale    = false;
 };
 
 class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {

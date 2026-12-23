@@ -62,57 +62,25 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
     const int64_t n_blocks    = g.ubatch.n_seqs_unq;
     const int64_t kernel_size = hparams.dflash_conv_kernel_size;
     const int64_t group_size  = hparams.dflash_conv_group_size;
-    const int64_t n_groups    = hidden_size / group_size;
 
     GGML_ASSERT(n_blocks > 0 && n_tokens % n_blocks == 0);
     GGML_ASSERT(dynamic && base && side >= 0 && side < 2);
 
     const int64_t block_size = n_tokens / n_blocks;
     ggml_context * ctx0 = g.ctx0;
-    // ggml_cont copies even when the tensor is already contiguous
     if (!ggml_is_contiguous(hidden) || hidden->ne[1] != n_tokens) {
         hidden = ggml_cont_2d(ctx0, hidden, hidden_size, n_tokens);
     }
     if (!ggml_is_contiguous(dynamic) || dynamic->ne[1] != n_tokens) {
         dynamic = ggml_cont_2d(ctx0, dynamic, dynamic->ne[0], n_tokens);
     }
-    ggml_tensor * blocks = ggml_reshape_3d(ctx0, hidden, hidden_size, block_size, n_blocks);
-    ggml_tensor * coeffs = ggml_reshape_4d(ctx0, dynamic, n_groups, kernel_size, 2, n_tokens);
-    ggml_tensor * coeffs_side = ggml_view_3d(ctx0, coeffs, n_groups, kernel_size, n_tokens,
-            coeffs->nb[1], coeffs->nb[3], side * coeffs->nb[2]);
 
-    ggml_tensor * coeff_all = ggml_cont(ctx0, coeffs_side);
-    coeff_all = ggml_reshape_4d(ctx0, coeff_all, 1, n_groups, kernel_size, n_tokens);
-    coeff_all = ggml_repeat_4d(ctx0, coeff_all, group_size, n_groups, kernel_size, n_tokens);
-
-    ggml_tensor * base_side = ggml_reshape_4d(ctx0,
-            ggml_view_1d(ctx0, base, hidden_size * kernel_size, side * base->nb[2]),
-            group_size, n_groups, kernel_size, 1);
-
-    ggml_tensor * weight_all = ggml_add(ctx0, coeff_all, base_side);
-
-    // taps at or past block_size only read the left padding and add nothing
-    const int64_t n_taps = std::min(kernel_size, block_size);
-
-    ggml_tensor * result = nullptr;
-    for (int64_t tap = 0; tap < n_taps; ++tap) {
-        ggml_tensor * values = blocks;
-        if (tap > 0) {
-            ggml_tensor * previous = ggml_view_3d(ctx0, blocks, hidden_size, block_size - tap, n_blocks,
-                    blocks->nb[1], blocks->nb[2], 0);
-            values = ggml_pad_ext(ctx0, previous, 0, 0, tap, 0, 0, 0, 0, 0);
-        }
-        values = ggml_reshape_2d(ctx0, values, hidden_size, n_tokens);
-
-        ggml_tensor * weight = ggml_reshape_2d(ctx0,
-                ggml_cont(ctx0, ggml_view_4d(ctx0, weight_all, group_size, n_groups, 1, n_tokens,
-                        weight_all->nb[1], weight_all->nb[2], weight_all->nb[3], tap * weight_all->nb[2])),
-                hidden_size, n_tokens);
-
-        ggml_tensor * term = ggml_mul(ctx0, weight, values);
-        result = result ? ggml_add(ctx0, result, term) : term;
-    }
-    return result;
+    ggml_tensor * args[] = { hidden, dynamic, base };
+    ggml_tensor * res = ggml_custom_4d(ctx0, GGML_TYPE_F32, hidden_size, n_tokens, 1, 1, args, 3,
+            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dflash2_conv"));
+    const int32_t params[4] = { (int32_t) block_size, (int32_t) kernel_size, (int32_t) group_size, (int32_t) side };
+    memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
+    return res;
 }
 
 // DFlash2 selector: top-k candidates per block position plus the pairwise
@@ -142,6 +110,14 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
     ggml_tensor * unary       = ggml_reshape_2d(ctx0,
             ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
+    if (res->t_logits->ne[0] < (int64_t) model.vocab.n_tokens()) {
+        GGML_ASSERT(g.cparams.ctx_other != nullptr);
+        const auto * model_other = llama_get_model(g.cparams.ctx_other);
+        GGML_ASSERT(model_other != nullptr && model_other->output_draft_map_dev != nullptr);
+        ggml_tensor * map_rows = model_other->output_draft_map_dev;
+        ggml_tensor * flat_ids = ggml_reshape_1d(ctx0, candidates, top_k * n_tokens);
+        candidates = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, map_rows, flat_ids), top_k, n_tokens);
+    }
     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
 
     // Everything below indexes [.., tokens_per_block, n_blocks]: the block
@@ -170,13 +146,13 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
                 rank, n_pred, n_pos, n_blocks);
 
         ggml_tensor * gate_bcast = ggml_reshape_4d(ctx0, gate_run, rank, 1, n_pos, n_blocks);
-        ggml_tensor * cond  = ggml_mul(ctx0, predecessor, ggml_repeat(ctx0, gate_bcast, predecessor));
+        ggml_tensor * cond  = ggml_mul(ctx0, predecessor, gate_bcast);
         ggml_tensor * score = ggml_mul_mat(ctx0, successor, cond);
         if (n_pred == 1) {
             score = ggml_repeat_4d(ctx0, score, top_k, top_k, n_pos, n_blocks);
         }
         ggml_tensor * unary_bcast = ggml_reshape_4d(ctx0, unary_run, top_k, 1, n_pos, n_blocks);
-        score = ggml_add(ctx0, score, ggml_repeat(ctx0, unary_bcast, score));
+        score = ggml_add(ctx0, score, unary_bcast);
         if (hparams.dflash_softcap_post && hparams.f_final_logit_softcapping > 0.0f) {
             const float cap = hparams.f_final_logit_softcapping;
             score = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, score, 1.0f / cap)), cap);

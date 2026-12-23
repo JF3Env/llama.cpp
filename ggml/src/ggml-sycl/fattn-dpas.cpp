@@ -16,7 +16,7 @@
 #if GGML_SYCL_FA_DPAS_BUILD
 static constexpr int   FA_DPAS_WG    = 256;      // work-group size
 static constexpr int   FA_DPAS_NSG   = 16;       // sub-groups of 16 lanes
-static constexpr int   FA_DPAS_MAX_Q = 31;       // larger batches go to the prefill kernels
+static constexpr int   FA_DPAS_MAX_Q = 32;       // larger batches go to the prefill kernels
 static constexpr int   FA_DPAS_MAX_G = 32;       // query heads per KV head
 static constexpr float FA_DPAS_MINF  = -1.0e30f; // finite start value of the running max
 
@@ -57,7 +57,7 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
         return false;
     }
     const int64_t n_q_total = Q->ne[1] * (kv_rows ? Q->ne[3] : 1);
-    if (Q->ne[1] < 1 || Q->ne[1] > FA_DPAS_MAX_Q || n_q_total > 64 || K->ne[1] < 1) {
+    if (Q->ne[1] < 1 || Q->ne[1] > FA_DPAS_MAX_Q || (!kv_rows && n_q_total > 64) || K->ne[1] < 1) {
         return false;
     }
     if (K->ne[2] < 1 || V->ne[2] != K->ne[2] || Q->ne[2] % K->ne[2] != 0 || Q->ne[2] / K->ne[2] > FA_DPAS_MAX_G) {
@@ -301,12 +301,13 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                 }
                 sycl::group_barrier(it.get_group());
 
-                const int    k_begin = split * p.chunk;
-                const int    k_end   = sycl::min(k_begin + p.chunk, p.ne11);
                 const char * Kh      = p.K + seq * p.nb13 + kvh * p.nb12;
                 const char * Vh      = p.V + seq * p.nb23 + kvh * p.nb22;
                 const sycl::half * mrow   = p.mask ? (const sycl::half *) (p.mask + (seq % p.ne33) * p.nb33) : nullptr;
                 const int32_t *    kr_seq = p.kv_rows ? p.kv_rows + (int64_t) seq * p.kv_rows_s1 : nullptr;
+                const int    k_begin = kr_seq ? split * TK : split * p.chunk;
+                const int    k_end   = kr_seq ? p.ne11 : sycl::min(k_begin + p.chunk, p.ne11);
+                const int    k_step  = kr_seq ? p.nsplit * TK : TK;
 
                 auto kv_idx = [&](int j) -> int64_t {
                     if (!kr_seq) {
@@ -392,14 +393,14 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                     constexpr int NL = RW * 4 / 64 + 1; // cache lines per row
                     for (int e = tid; e < TK * NL; e += FA_DPAS_WG) {
                         const int j = t0 + e / NL;
-                        if (j < k_end) {
+                        if (j < k_end && (!kr_seq || kr_seq[j] >= 0)) {
                             char * pa = const_cast<char *>(base) + kv_idx(j) * nb + (e % NL) * 64;
                             sycl::ext::oneapi::experimental::prefetch(pa, sycl::ext::oneapi::experimental::properties{ sycl::ext::oneapi::experimental::prefetch_hint_L1 });
                         }
                     }
                 };
 
-                for (int t0 = k_begin; t0 < k_end; t0 += TK) {
+                for (int t0 = k_begin; t0 < k_end; t0 += k_step) {
                     if (kr_seq) {
                         bool any_valid = false;
                         for (int e = lane; t0 + e < k_end && e < TK; e += 16) {
@@ -512,8 +513,8 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                     }
                     sycl::group_barrier(it.get_group());
 
-                    if (t0 + TK < k_end) {
-                        prefetch_rows(Kh, p.nb11, t0 + TK);
+                    if (t0 + k_step < k_end) {
+                        prefetch_rows(Kh, p.nb11, t0 + k_step);
                     }
 
                     // O^T = diag(alpha) O^T + V^T P^T. A = V^T (8 dims x 16 keys, lane = key), B = P^T (16 keys x 16 rows)
@@ -758,10 +759,10 @@ template <bool Q8> static void fattn_dpas_dispatch(ggml_backend_sycl_context & c
     }
 
     // small batch decode and SVIP verify: staged K/V tiles with NR16=2 avoid 2x K/V double-read
-    if (D == 256 && ne01 >= 2 && ne01 <= 8 && aligned16) {
+    if (D == 256 && ne01 >= 2 && (ne01 <= 8 || (dst->src[5] != nullptr && ne01 <= 16)) && aligned16) {
         if (ne01 * G <= 16) {
             fattn_dpas_case<256, 1, 8, 1, 1, Q8>(ctx, dst);
-        } else if (dst->src[5] != nullptr && dst->src[5]->ne[0] <= 4096) {
+        } else if (dst->src[5] != nullptr) {
             fattn_dpas_case<256, 2, 4, 2, 1, Q8>(ctx, dst);
         } else {
             fattn_dpas_case<256, 2, 8, 2, 1, Q8>(ctx, dst);

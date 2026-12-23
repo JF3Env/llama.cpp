@@ -129,8 +129,8 @@ static void set_rows_sycl_q(const char * __restrict__ src0_d,
                     if (lane == 0) {
                         blk->d = d;
                     }
-                    const int8_t iq0 = static_cast<int8_t>((int) sycl::rint(v0 * id));
-                    const int8_t iq1 = static_cast<int8_t>((int) sycl::rint(v1 * id));
+                    const int8_t iq0 = static_cast<int8_t>(sycl::clamp(sycl::rint(v0 * id), -127.0f, 127.0f));
+                    const int8_t iq1 = static_cast<int8_t>(sycl::clamp(sycl::rint(v1 * id), -127.0f, 127.0f));
                     reinterpret_cast<uint16_t *>(blk->qs)[lane] =
                         static_cast<uint16_t>(static_cast<uint8_t>(iq0)) |
                         (static_cast<uint16_t>(static_cast<uint8_t>(iq1)) << 8);
@@ -754,8 +754,8 @@ void ggml_sycl_op_set_rows_concat_fill(ggml_backend_sycl_context & ctx, const gg
                             if (lane == 0) {
                                 dst_blk->d = d;
                             }
-                            const int8_t iq0 = static_cast<int8_t>((int) sycl::rint(v0 * id));
-                            const int8_t iq1 = static_cast<int8_t>((int) sycl::rint(v1 * id));
+                            const int8_t iq0 = static_cast<int8_t>(sycl::clamp(sycl::rint(v0 * id), -127.0f, 127.0f));
+                            const int8_t iq1 = static_cast<int8_t>(sycl::clamp(sycl::rint(v1 * id), -127.0f, 127.0f));
                             reinterpret_cast<uint16_t *>(dst_blk->qs)[lane] =
                                 static_cast<uint16_t>(static_cast<uint8_t>(iq0)) |
                                 (static_cast<uint16_t>(static_cast<uint8_t>(iq1)) << 8);

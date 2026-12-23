@@ -323,7 +323,7 @@ static void kernel_ssm_conv(
     }
 
     if (d_conv == 4) {
-        if (n_t >= 1 && n_t <= 8) {
+        if (n_t >= 1 && n_t <= 31) {
             if (fused) {
                 kernel_ssm_conv_chmajor4<true>(q, src_data, weights, dst_data, d_inner, n_t, n_s,
                                                src_stride_inner, src_stride_seq, dst_stride_token,
@@ -457,12 +457,179 @@ static bool conv_window_f32_strides(const ggml_tensor * t) {
     return true;
 }
 
+static bool ggml_sycl_match_conv_window_replay(const ggml_cgraph * cgraph, int node_idx, ggml_sycl_conv_window_match & m) {
+    const ggml_tensor * get_rows = cgraph->nodes[node_idx];
+    if (get_rows->op != GGML_OP_GET_ROWS || get_rows->type != GGML_TYPE_F32 ||
+        (get_rows->flags & GGML_TENSOR_FLAG_OUTPUT) || get_rows->ne[3] != 1 ||
+        get_rows->ne[1] != 3 || ggml_node_get_use_count(cgraph, node_idx) != 1) {
+        return false;
+    }
+    const ggml_tensor * hist     = get_rows->src[0];
+    const ggml_tensor * win_cols = get_rows->src[1];
+    if (hist == nullptr || win_cols == nullptr ||
+        hist->type != GGML_TYPE_F32 || !conv_window_f32_strides(hist) || hist->nb[0] != sizeof(float) ||
+        win_cols->type != GGML_TYPE_I32 || win_cols->ne[0] != 3 || win_cols->ne[2] != 1 || win_cols->ne[3] != 1 ||
+        win_cols->nb[0] != sizeof(int32_t) || win_cols->nb[1] % sizeof(int32_t) != 0) {
+        return false;
+    }
+
+    const int64_t channels = hist->ne[0];
+    const int64_t n_seqs   = hist->ne[2];
+    if (channels <= 0 || channels > INT_MAX - 255 || n_seqs <= 0 || n_seqs > INT_MAX ||
+        get_rows->ne[0] != channels || get_rows->ne[2] != n_seqs ||
+        (win_cols->ne[1] != 1 && win_cols->ne[1] != n_seqs)) {
+        return false;
+    }
+
+    const ggml_tensor * hist_base = conv_window_base(hist);
+    const ggml_tensor * win_base  = conv_window_base(win_cols);
+    const ggml_tensor * concat    = nullptr;
+    int                 concat_idx = -1;
+    const int           c_end      = std::min(cgraph->n_nodes, node_idx + 16);
+    for (int j = node_idx + 1; j < c_end && concat == nullptr; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if ((n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || n->op == GGML_OP_VIEW || n->op == GGML_OP_RESHAPE ||
+            n->op == GGML_OP_TRANSPOSE || n->op == GGML_OP_PERMUTE || n->op == GGML_OP_NONE) {
+            continue;
+        }
+        if (n->op == GGML_OP_CONCAT && n->src[0] == get_rows) {
+            concat     = n;
+            concat_idx = j;
+            break;
+        }
+        const ggml_tensor * b = conv_window_base(n);
+        if (b == hist_base || b == win_base || b == get_rows) {
+            return false;
+        }
+    }
+    if (concat == nullptr || ggml_get_op_params_i32(concat, 0) != 1 || concat->type != GGML_TYPE_F32 ||
+        (concat->flags & GGML_TENSOR_FLAG_OUTPUT) || concat->ne[3] != 1 || !ggml_is_contiguous(concat) ||
+        concat->ne[0] != channels || concat->ne[2] != n_seqs || concat->ne[1] <= 3) {
+        return false;
+    }
+
+    const ggml_tensor * xt = concat->src[1];
+    const int64_t       n_t = concat->ne[1] - 3;
+    if (xt->type != GGML_TYPE_F32 || !conv_window_f32_strides(xt) || xt->nb[0] != sizeof(float) ||
+        xt->ne[0] != channels || xt->ne[1] != n_t || xt->ne[2] != n_seqs || xt->ne[3] != 1 ||
+        n_t <= 0 || n_t > INT_MAX - 7) {
+        return false;
+    }
+
+    if (ggml_node_get_use_count(cgraph, concat_idx) != 2) {
+        return false;
+    }
+
+    ggml_sycl_conv_window_match r;
+    r.is_replay = true;
+    r.get_rows  = get_rows;
+    r.concat    = concat;
+
+    const ggml_tensor * cont  = nullptr;
+    const ggml_tensor * cache = nullptr;
+    const int           end   = std::min(cgraph->n_nodes, concat_idx + 64);
+    for (int j = concat_idx + 1; j < end && r.conv == nullptr; ++j) {
+        ggml_tensor * n = cgraph->nodes[j];
+        if (n->op == GGML_OP_CONT && cont == nullptr && n->src[0]->op == GGML_OP_TRANSPOSE &&
+            n->src[0]->src[0] == concat && (n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+            n->type == GGML_TYPE_F32 && ggml_is_contiguous(n) && ggml_node_has_n_uses(cgraph, j, 1)) {
+            cont      = n;
+            r.cont[0] = n;
+        } else if (n->op == GGML_OP_CPY && r.n_slots == 0 &&
+                   n->src[0]->op == GGML_OP_VIEW && n->src[0]->src[0] == concat) {
+            const ggml_tensor * tail = n->src[0];
+            const ggml_tensor * dst  = n->src[1];
+            const int64_t       n_dst = tail->ne[1];
+            if ((n->flags & GGML_TENSOR_FLAG_OUTPUT) || (tail->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+                tail->ne[0] != channels || tail->ne[2] != n_seqs || tail->ne[3] != 1 ||
+                (n_dst != 3 && n_dst != 3 + n_t) ||
+                tail->nb[0] != sizeof(float) || tail->nb[1] != concat->nb[1] || tail->nb[2] != concat->nb[2] ||
+                tail->view_offs != (3 + n_t - n_dst) * concat->nb[1] ||
+                dst->type != GGML_TYPE_F32 || !conv_window_f32_strides(dst) || dst->nb[0] != sizeof(float) ||
+                dst->ne[0] != channels || dst->ne[1] != n_dst || dst->ne[2] != n_seqs || dst->ne[3] != 1) {
+                return false;
+            }
+            cache      = conv_window_base(dst);
+            r.cpy[0]   = n;
+            r.n_slots  = 1;
+        } else if (n->op == GGML_OP_SSM_CONV && cont != nullptr && n->src[0] == cont) {
+            r.conv     = n;
+            r.conv_idx = j;
+        }
+    }
+
+    if (cont == nullptr || r.n_slots != 1 || r.conv == nullptr || cache == nullptr) {
+        return false;
+    }
+
+    const ggml_tensor * weights = r.conv->src[1];
+    if (weights->type != GGML_TYPE_F32 || weights->ne[0] != 4 || weights->ne[1] != channels ||
+        !ggml_is_contiguous(weights) || r.conv->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    const ggml_tensor * x_base = conv_window_base(xt);
+    const ggml_tensor * w_base = conv_window_base(weights);
+    if (hist_base == cache || win_base == cache || x_base == cache || w_base == cache) {
+        return false;
+    }
+
+    for (int j = concat_idx + 1; j < r.conv_idx; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if ((n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || n->op == GGML_OP_VIEW || n->op == GGML_OP_RESHAPE ||
+            n->op == GGML_OP_TRANSPOSE || n->op == GGML_OP_PERMUTE || n->op == GGML_OP_NONE ||
+            n == cont || n == r.cpy[0]) {
+            continue;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            const ggml_tensor * src = n->src[s];
+            if (src == nullptr) {
+                continue;
+            }
+            const ggml_tensor * b = conv_window_base(src);
+            if (b == cache || b == concat || b == cont || b == get_rows) {
+                return false;
+            }
+        }
+        const ggml_tensor * b = conv_window_base(n);
+        if (b == cache || b == hist_base || b == win_base || b == x_base || b == w_base) {
+            return false;
+        }
+    }
+
+    if (ggml_sycl_can_fuse(cgraph, r.conv_idx, { GGML_OP_SSM_CONV, GGML_OP_ADD, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
+        r.add      = cgraph->nodes[r.conv_idx + 1];
+        r.silu     = cgraph->nodes[r.conv_idx + 2];
+        r.last_idx = r.conv_idx + 2;
+    } else if (ggml_sycl_can_fuse(cgraph, r.conv_idx, { GGML_OP_SSM_CONV, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
+        r.silu     = cgraph->nodes[r.conv_idx + 1];
+        r.last_idx = r.conv_idx + 1;
+    } else {
+        return false;
+    }
+    if (r.silu->type != GGML_TYPE_F32 || !ggml_is_contiguous(r.silu)) {
+        return false;
+    }
+    if (r.add != nullptr) {
+        const ggml_tensor * bias = r.add->src[0] == r.conv ? r.add->src[1] : r.add->src[0];
+        if (conv_window_base(bias) == cache) {
+            return false;
+        }
+    }
+
+    m = r;
+    return true;
+}
+
 bool ggml_sycl_match_conv_window(const ggml_cgraph * cgraph, int node_idx, ggml_sycl_conv_window_match & m) {
     if (!g_ggml_sycl_fuse_conv_window || !g_ggml_sycl_enable_fusion) {
         return false;
     }
 
     const ggml_tensor * concat = cgraph->nodes[node_idx];
+    if (concat->op == GGML_OP_GET_ROWS) {
+        return ggml_sycl_match_conv_window_replay(cgraph, node_idx, m);
+    }
     if (concat->op != GGML_OP_CONCAT || ggml_get_op_params_i32(concat, 0) != 0 || concat->type != GGML_TYPE_F32 ||
         (concat->flags & GGML_TENSOR_FLAG_OUTPUT) || concat->ne[3] != 1 || !ggml_is_contiguous(concat)) {
         return false;
@@ -815,7 +982,106 @@ static void kernel_ssm_conv_window(queue & q, const float * state, const float *
     });
 }
 
+template <bool HAS_BIAS>
+static void kernel_ssm_conv_window_replay(
+        queue & q, const float * hist, const int32_t * win_cols, const float * x,
+        const float * weights, const float * bias, float * dst, float * hist_dst,
+        int d_inner, int n_t, int n_s, int n_dst,
+        int64_t h_col, int64_t h_seq, int64_t wc_seq,
+        int64_t x_tok, int64_t x_seq,
+        int64_t hd_col, int64_t hd_seq) {
+    constexpr int wg = 256;
+    const int c_pad = (d_inner + wg - 1) / wg * wg;
+
+    q.parallel_for(nd_range<2>(range<2>(n_s, c_pad), range<2>(1, wg)), [=](nd_item<2> item) {
+        const int s = static_cast<int>(item.get_global_id(0));
+        const int c = static_cast<int>(item.get_global_id(1));
+        if (c >= d_inner) {
+            return;
+        }
+
+        const int32_t * wc = win_cols + s * wc_seq;
+        const float *   hp = hist + s * h_seq + c;
+        float w0 = hp[wc[0] * h_col];
+        float w1 = hp[wc[1] * h_col];
+        float w2 = hp[wc[2] * h_col];
+
+        float * hd = hist_dst + s * hd_seq + c;
+        if (n_dst > 3) {
+            hd[0 * hd_col] = w0;
+            hd[1 * hd_col] = w1;
+            hd[2 * hd_col] = w2;
+        }
+
+        const float * cwp = weights + static_cast<size_t>(c) * 4;
+        const float   cw0 = cwp[0], cw1 = cwp[1], cw2 = cwp[2], cw3 = cwp[3];
+        const float   b   = HAS_BIAS ? bias[c] : 0.0f;
+        const float * xp  = x + s * x_seq + c;
+        float *       dp  = dst + static_cast<size_t>(s) * n_t * d_inner + c;
+
+        for (int t = 0; t < n_t; ++t) {
+            const float w3 = xp[t * x_tok];
+            float sumf = w0 * cw0 + w1 * cw1 + w2 * cw2 + w3 * cw3;
+            if constexpr (HAS_BIAS) {
+                sumf += b;
+            }
+            dp[static_cast<size_t>(t) * d_inner] = op_silu(sumf);
+            if (n_dst > 3) {
+                hd[(3 + t) * hd_col] = w3;
+            }
+            w0 = w1;
+            w1 = w2;
+            w2 = w3;
+        }
+        if (n_dst == 3) {
+            hd[0 * hd_col] = w0;
+            hd[1 * hd_col] = w1;
+            hd[2 * hd_col] = w2;
+        }
+    });
+}
+
 void ggml_sycl_ssm_conv_window(ggml_backend_sycl_context & ctx, const ggml_sycl_conv_window_match & m) {
+    if (m.is_replay) {
+        const ggml_tensor * hist     = m.get_rows->src[0];
+        const ggml_tensor * win_cols = m.get_rows->src[1];
+        const ggml_tensor * xt       = m.concat->src[1];
+        const ggml_tensor * hist_dst = m.cpy[0]->src[1];
+
+        const int d_inner = m.concat->ne[0];
+        const int n_t     = xt->ne[1];
+        const int n_s     = m.concat->ne[2];
+        const int n_dst   = hist_dst->ne[1];
+
+        GGML_ASSERT(m.conv->ne[0] == d_inner && m.conv->ne[1] == n_t && m.conv->ne[2] == n_s);
+
+        const float * bias = nullptr;
+        if (m.add != nullptr) {
+            const ggml_tensor * bias_t = (m.add->src[0] == m.conv) ? m.add->src[1] : m.add->src[0];
+            bias = static_cast<const float *>(bias_t->data);
+        }
+
+        constexpr int64_t fs = sizeof(float);
+        const int64_t wc_seq = win_cols->ne[1] > 1 ? static_cast<int64_t>(win_cols->nb[1] / sizeof(int32_t)) : 0;
+        auto launch = [&](auto has_bias) {
+            kernel_ssm_conv_window_replay<decltype(has_bias)::value>(
+                *ctx.stream(), static_cast<const float *>(hist->data),
+                static_cast<const int32_t *>(win_cols->data), static_cast<const float *>(xt->data),
+                static_cast<const float *>(m.conv->src[1]->data), bias,
+                static_cast<float *>(m.silu->data), static_cast<float *>(hist_dst->data),
+                d_inner, n_t, n_s, n_dst,
+                hist->nb[1] / fs, hist->nb[2] / fs, wc_seq,
+                xt->nb[1] / fs, xt->nb[2] / fs,
+                hist_dst->nb[1] / fs, hist_dst->nb[2] / fs);
+        };
+        if (bias != nullptr) {
+            launch(std::true_type{});
+        } else {
+            launch(std::false_type{});
+        }
+        return;
+    }
+
     const ggml_tensor * state = m.concat->src[0];
     const ggml_tensor * xt    = m.concat->src[1];
 

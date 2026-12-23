@@ -876,8 +876,14 @@ public:
     // length of the cell lists in whole flash attention tiles: n_group times one token's selection, which bounds the
     // union of the group's picked blocks plus each token's own tail. a list then takes the same bytes at every group
     // size, so the prompt-size reserve graph covers them all
-    static uint32_t n_sel_rows(uint32_t n_sel, uint32_t n_group) {
-        return n_group*GGML_PAD(n_sel, 256);
+    static uint32_t n_sel_rows(uint32_t n_sel, uint32_t n_group, uint32_t n_pool = UINT32_MAX, uint32_t n_top_pool = UINT32_MAX, uint32_t kpool = 1) {
+        const uint32_t bound = n_group*GGML_PAD(n_sel, 256);
+        if (n_pool == UINT32_MAX || n_top_pool == UINT32_MAX) {
+            return bound;
+        }
+        const uint64_t n_live = std::min<uint64_t>(n_pool, (uint64_t) n_group * n_top_pool) * kpool +
+                                (uint64_t) n_group * (kpool > 0 ? kpool - 1 : 0);
+        return (uint32_t) std::min<uint64_t>(bound, GGML_PAD(n_live, 256));
     }
 
     // tokens per cell list, 0 for the n_kv-wide mask: flash attention reads only the listed rows, so the other
@@ -1162,7 +1168,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
 
         const int64_t n_group = inp_kpool->n_group;
-        const int64_t n_res   = llm_graph_input_kpool::n_sel_rows(inp_kpool->n_sel, n_group);
+        const int64_t n_res   = llm_graph_input_kpool::n_sel_rows(inp_kpool->n_sel, n_group, n_pool, n_top_pool, kpool);
 
         *sel_rows = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
                 inp_kpool->n_kv, n_res, n_group, GGML_TYPE_I32); // [n_res, n_groups]

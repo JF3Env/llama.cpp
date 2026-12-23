@@ -197,10 +197,12 @@ static inline void li_load8_q8_0(const char * k_row, const int lane, float * out
     }
 }
 
-template <typename k_t, int NBATCH = 1>
+template <typename k_t, int NBATCH = 1, bool INDEXED = false>
 static void lightning_indexer_vec_sycl(
-        const char * q, const char * k, const char * w, const char * m, char * dst,
+        const char * q, const char * k, const int32_t * k_idx,
+        const char * w, const char * m, char * dst,
         int n_head, int n_batch, int n_stream, int n_kv, int nem3, int n_kv_groups,
+        int64_t k_nrows, int64_t idx_ne1, size_t idx_s0, size_t idx_s1,
         size_t nbq1, size_t nbq2, size_t nbq3,
         size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw3,
@@ -223,11 +225,20 @@ static void lightning_indexer_vec_sycl(
             float k_reg[LI_VEC_KEYS][LI_VEC_LANE_E];
 #pragma unroll
             for (int j = 0; j < LI_VEC_KEYS; ++j) {
-                if (kv0 + j < n_kv) {
+                bool valid = (kv0 + j < n_kv);
+                int64_t row_idx = kv0 + j;
+                if constexpr (INDEXED) {
+                    if (valid) {
+                        row_idx = (int64_t) k_idx[(size_t) row_idx * idx_s0 + (size_t) (i_stream % idx_ne1) * idx_s1];
+                        valid   = row_idx >= 0 && row_idx < k_nrows;
+                    }
+                }
+                if (valid) {
+                    const char * k_base = k + (size_t) row_idx * nbk2 + (size_t) (INDEXED ? 0 : i_stream * nbk3);
                     if constexpr (std::is_same_v<k_t, block_q8_0>) {
-                        li_load8_q8_0(k + (size_t) (kv0 + j)*nbk2 + (size_t) i_stream*nbk3, lane, k_reg[j]);
+                        li_load8_q8_0(k_base, lane, k_reg[j]);
                     } else {
-                        const k_t * k_row = (const k_t *) (k + (size_t) (kv0 + j)*nbk2 + (size_t) i_stream*nbk3);
+                        const k_t * k_row = (const k_t *) k_base;
                         li_load8(k_row + lane*LI_VEC_LANE_E, k_reg[j]);
                     }
                 } else {
@@ -304,11 +315,13 @@ struct li_xmx_config : S {
 };
 
 // DIRECT_B: K is stored in the B type, so full key tiles load B from K as column-major and skip the pack
-template <typename k_t, typename S, bool DIRECT_B>
+template <typename k_t, typename S, bool DIRECT_B, bool INDEXED = false>
 static void lightning_indexer_xmx_sycl(
         ggml_backend_sycl_context & ctx,
-        const char * q, const char * k, const char * w, const char * m, char * dst,
+        const char * q, const char * k, const int32_t * k_idx,
+        const char * w, const char * m, char * dst,
         int n_head, int n_batch, int n_stream, int n_kv, int nem3,
+        int64_t k_nrows, int64_t idx_ne1, size_t idx_s0, size_t idx_s1,
         size_t nbq1, size_t nbq2, size_t nbq3,
         size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw3,
@@ -358,15 +371,27 @@ static void lightning_indexer_xmx_sycl(
                     const int  t_wg     = item.get_group(1) * S::WG_TOK;
                     const int  kv0      = item.get_group(2) * S::KEYS;
 
-                    const bool direct_b = DIRECT_B && kv0 + S::KEYS <= n_kv;
+                    const bool direct_b = !INDEXED && DIRECT_B && kv0 + S::KEYS <= n_kv;
                     for (int key = item.get_local_linear_id(); !direct_b && key < S::KEYS; key += S::THREADS) {
                         const int i_kv = kv0 + key;
+                        int64_t row_idx = i_kv;
+                        bool valid = (i_kv < n_kv);
+                        if constexpr (INDEXED) {
+                            if (valid) {
+                                row_idx = (int64_t) k_idx[(size_t) i_kv * idx_s0 + (size_t) (i_stream % idx_ne1) * idx_s1];
+                                valid   = row_idx >= 0 && row_idx < k_nrows;
+                            }
+                        }
 #pragma unroll
                         for (int e = 0; e < LI_EMBD; e += 8) {
                             float kf[8] = {};
-                            if (i_kv < n_kv) {
-                                const k_t * k_row = (const k_t *) (k + (size_t) i_kv*nbk2 + (size_t) i_stream*nbk3);
-                                li_load8(k_row + e, kf);
+                            if (valid) {
+                                const char * k_row = k + (size_t) row_idx*nbk2 + (size_t) (INDEXED ? 0 : i_stream*nbk3);
+                                if constexpr (std::is_same_v<k_t, block_q8_0>) {
+                                    li_load8_q8_0(k_row, e / 8, kf);
+                                } else {
+                                    li_load8((const k_t *) k_row + e, kf);
+                                }
                             }
 #pragma unroll
                             for (int j = 0; j < 8; j += S::VNNI) {
@@ -483,21 +508,31 @@ static void lightning_indexer_xmx_sycl(
     });
 }
 
-template <typename k_t>
-static bool lightning_indexer_fast_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * dst, int xmx_combo) {
+template <typename k_t, bool INDEXED = false>
+static bool lightning_indexer_fast_sycl(
+        ggml_backend_sycl_context & ctx, ggml_tensor * dst, int xmx_combo,
+        const ggml_tensor * k_raw = nullptr, const ggml_tensor * k_idx = nullptr) {
     const ggml_tensor * q = dst->src[0];
-    const ggml_tensor * k = dst->src[1];
+    const ggml_tensor * k = INDEXED ? k_raw : dst->src[1];
     const ggml_tensor * w = dst->src[2];
     const ggml_tensor * m = dst->src[3];
 
     const int n_head   = q->ne[1];
     const int n_batch  = q->ne[2];
     const int n_stream = q->ne[3];
-    const int n_kv     = k->ne[2];
+    const int n_kv     = dst->src[1]->ne[2];
     const int nem3     = m->ne[3];
 
+    const int32_t * k_idx_d = INDEXED ? (const int32_t *) k_idx->data : nullptr;
+    const int64_t   k_nrows = INDEXED ? k_raw->ne[1] : n_kv;
+    const int64_t   idx_ne1 = INDEXED ? k_idx->ne[1] : 1;
+    const size_t    idx_s0  = INDEXED ? k_idx->nb[0] / sizeof(int32_t) : 1;
+    const size_t    idx_s1  = INDEXED ? k_idx->nb[1] / sizeof(int32_t) : 0;
+    const size_t    nbk2    = INDEXED ? k_raw->nb[1] : k->nb[2];
+    const size_t    nbk3    = INDEXED ? 0 : k->nb[3];
+
     bool launched = false;
-    if constexpr (!std::is_same_v<k_t, block_q8_0>) {
+    {
         if (xmx_combo >= 0) {
             xmx_visit_combo(xmx_combo, [&](auto combo) {
                 if constexpr (decltype(combo)::TN > 16) {
@@ -513,12 +548,15 @@ static bool lightning_indexer_fast_sycl(ggml_backend_sycl_context & ctx, ggml_te
                 }
                 // bf16 measured 2-4% slower from K than from the packed tile; IGC has no column-major B load for TN 64,
                 // and SG8 is not tested
-                constexpr bool direct_b = std::is_same_v<k_t, sycl::half> && std::is_same_v<typename S::tsb, sycl::half> &&
+                constexpr bool direct_b = !INDEXED && std::is_same_v<k_t, sycl::half> &&
+                                          std::is_same_v<typename S::tsb, sycl::half> &&
                                           S::TN == 16 && S::SG == 16;
-                lightning_indexer_xmx_sycl<k_t, S, direct_b>(ctx,
-                    (const char *) q->data, (const char *) k->data, (const char *) w->data, (const char *) m->data, (char *) dst->data,
+                lightning_indexer_xmx_sycl<k_t, S, direct_b, INDEXED>(ctx,
+                    (const char *) q->data, (const char *) k->data, k_idx_d,
+                    (const char *) w->data, (const char *) m->data, (char *) dst->data,
                     n_head, n_batch, n_stream, n_kv, nem3,
-                    q->nb[1], q->nb[2], q->nb[3], k->nb[2], k->nb[3], w->nb[1], w->nb[3], m->nb[1], m->nb[3], dst->nb[1], dst->nb[3],
+                    k_nrows, idx_ne1, idx_s0, idx_s1,
+                    q->nb[1], q->nb[2], q->nb[3], nbk2, nbk3, w->nb[1], w->nb[3], m->nb[1], m->nb[3], dst->nb[1], dst->nb[3],
                     ctx.stream());
                 launched = true;
                 }
@@ -539,11 +577,13 @@ static bool lightning_indexer_fast_sycl(ggml_backend_sycl_context & ctx, ggml_te
         const int count = std::min(8, std::min(step, n_batch - b0));
         auto call_vec = [&](auto nbatch_c) {
             constexpr int NBATCH = decltype(nbatch_c)::value;
-            lightning_indexer_vec_sycl<k_t, NBATCH>(
-                (const char *) q->data + b0*q->nb[2], (const char *) k->data, (const char *) w->data + b0*w->nb[1],
+            lightning_indexer_vec_sycl<k_t, NBATCH, INDEXED>(
+                (const char *) q->data + b0*q->nb[2], (const char *) k->data, k_idx_d,
+                (const char *) w->data + b0*w->nb[1],
                 (const char *) m->data + b0*m->nb[1], (char *) dst->data + b0*dst->nb[1],
                 n_head, count, n_stream, n_kv, nem3, n_kv_groups,
-                q->nb[1], q->nb[2], q->nb[3], k->nb[2], k->nb[3], w->nb[1], w->nb[3], m->nb[1], m->nb[3], dst->nb[1], dst->nb[3],
+                k_nrows, idx_ne1, idx_s0, idx_s1,
+                q->nb[1], q->nb[2], q->nb[3], nbk2, nbk3, w->nb[1], w->nb[3], m->nb[1], m->nb[3], dst->nb[1], dst->nb[3],
                 ctx.stream());
         };
         if (count == 8) {
@@ -622,18 +662,20 @@ void ggml_sycl_op_lightning_indexer(ggml_backend_sycl_context & ctx, ggml_tensor
     if (g_ggml_sycl_lightning_indexer && aligned && small_shape) {
         const int type_bit = k->type == GGML_TYPE_F32  ? GGML_SYCL_LIGHTNING_INDEXER_XMX_F32 :
                              k->type == GGML_TYPE_F16  ? GGML_SYCL_LIGHTNING_INDEXER_XMX_F16 :
+                             k->type == GGML_TYPE_Q8_0 ? GGML_SYCL_LIGHTNING_INDEXER_XMX_F16 :
                              k->type == GGML_TYPE_BF16 ? GGML_SYCL_LIGHTNING_INDEXER_XMX_BF16 : 0;
+        const ggml_type xmx_k_type = k->type == GGML_TYPE_Q8_0 ? GGML_TYPE_F16 : k->type;
         const int xmx_combo = n_batch >= 8 && (g_ggml_sycl_lightning_indexer_xmx_types & type_bit) &&
                               g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 ?
             // the A operand is the f32 q
-            xmx_pick_combo(ctx.stream(), GGML_TYPE_F32, k->type, GGML_PREC_UNDEFINED, g_ggml_sycl_lightning_indexer_xmx_shapes,
+            xmx_pick_combo(ctx.stream(), GGML_TYPE_F32, xmx_k_type, GGML_PREC_UNDEFINED, g_ggml_sycl_lightning_indexer_xmx_shapes,
                            LI_XMX_PREFER) : -1;
         bool launched = false;
         switch (k->type) {
             case GGML_TYPE_F32:  launched = lightning_indexer_fast_sycl<float>(ctx, dst, xmx_combo); break;
             case GGML_TYPE_F16:  launched = lightning_indexer_fast_sycl<sycl::half>(ctx, dst, xmx_combo); break;
             case GGML_TYPE_BF16: launched = lightning_indexer_fast_sycl<sycl::ext::oneapi::bfloat16>(ctx, dst, xmx_combo); break;
-            case GGML_TYPE_Q8_0: launched = lightning_indexer_fast_sycl<block_q8_0>(ctx, dst, -1); break;
+            case GGML_TYPE_Q8_0: launched = lightning_indexer_fast_sycl<block_q8_0>(ctx, dst, xmx_combo); break;
             default: break;
         }
         if (launched) {
@@ -655,4 +697,33 @@ void ggml_sycl_op_lightning_indexer(ggml_backend_sycl_context & ctx, ggml_tensor
                 row0,
                 ctx.stream());
     }
+}
+
+void ggml_sycl_op_lightning_indexer_indexed(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
+                                            const ggml_tensor * k_raw, const ggml_tensor * k_idx) {
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/4);
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const ggml_tensor * w = dst->src[2];
+    const ggml_tensor * m = dst->src[3];
+
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && q->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 &&
+                m->type == GGML_TYPE_F16 && k_raw != nullptr && k_raw->type == GGML_TYPE_Q8_0 &&
+                k_idx != nullptr && k_idx->type == GGML_TYPE_I32);
+
+    const int64_t n_embd   = q->ne[0];
+    const int64_t n_batch  = q->ne[2];
+    const int64_t n_kv     = k->ne[2];
+
+    GGML_ASSERT(n_embd == WARP_SIZE * 8 && k_raw->ne[0] == n_embd && k_idx->ne[0] == n_kv);
+    GGML_ASSERT(q->nb[0] == ggml_type_size(q->type) && k_raw->nb[0] == ggml_type_size(k_raw->type) &&
+                k_idx->nb[0] == sizeof(int32_t) && m->nb[0] == ggml_type_size(m->type) &&
+                dst->nb[0] == ggml_type_size(dst->type));
+
+    const int xmx_combo = n_batch >= 8 && (g_ggml_sycl_lightning_indexer_xmx_types & GGML_SYCL_LIGHTNING_INDEXER_XMX_F16) &&
+                          g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 ?
+        xmx_pick_combo(ctx.stream(), GGML_TYPE_F32, GGML_TYPE_F16, GGML_PREC_UNDEFINED,
+                       g_ggml_sycl_lightning_indexer_xmx_shapes, LI_XMX_PREFER) : -1;
+    const bool launched = lightning_indexer_fast_sycl<block_q8_0, true>(ctx, dst, xmx_combo, k_raw, k_idx);
+    GGML_ASSERT(launched);
 }

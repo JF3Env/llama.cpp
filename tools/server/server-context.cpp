@@ -534,7 +534,20 @@ struct server_slot {
 
         int n_text = 0;
 
-        for (int i = 0; i < (int) prompt.tokens.size(); i++) {
+        int i_start = 0;
+        const auto & sp = task->params.sampling;
+        if (sp.grammar.empty() && sp.dry_multiplier == 0.0f && sp.adaptive_target < 0.0f) {
+            const int32_t keep = std::max({64, sp.n_prev, sp.penalty_last_n});
+            int32_t seen = 0;
+            for (int i = (int) prompt.tokens.size() - 1; i >= 0; --i) {
+                if (prompt.tokens[i] != LLAMA_TOKEN_NULL && ++seen >= keep) {
+                    i_start = i;
+                    break;
+                }
+            }
+        }
+
+        for (int i = i_start; i < (int) prompt.tokens.size(); i++) {
             const llama_token id = prompt.tokens[i];
 
             if (id != LLAMA_TOKEN_NULL) {
@@ -2348,6 +2361,9 @@ private:
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
                 llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
+            } else if (!need_pre_sample_logits && task.params.sampling.n_probs == 0 &&
+                       task.type != SERVER_TASK_TYPE_TTS) {
+                llama_set_sampler(ctx_tgt, slot.id, common_sampler_get_extract(slot.smpl.get()));
             } else {
                 llama_set_sampler(ctx_tgt, slot.id, nullptr);
             }
@@ -4076,7 +4092,7 @@ private:
                 slot.prompt.checkpoints = std::move(slot.preempt_checkpoints);
 
                 if (slot.state == SLOT_STATE_GENERATING && slot.can_speculate()) {
-                    common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+                    common_speculative_begin(spec.get(), slot.id, slot.get_spec_prompt());
                 }
 
                 // to prevent starvation, requests that waited while a request was paused can start again

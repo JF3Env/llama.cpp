@@ -211,6 +211,280 @@ bool ggml_sycl_internal_top_k_rows_supported(const ggml_tensor * op) {
     return n_group >= 1 && n_group <= 32;
 }
 
+template <typename T, bool DUAL, bool USE_SLM>
+static void top_k_rows_grouped_sycl_launch(
+        dpct::queue_ptr stream,
+        uint32_t * rows_of_all,
+        const int32_t * top_k_d, const float * score_d, const int32_t * blocks_d, const int32_t * extra_d,
+        T * dst_d, int32_t * dst_i_d,
+        int32_t n_kv, int n_group, int64_t n_res, int64_t dst_ne1, int64_t ne1, int64_t ne2,
+        int64_t n_pick, int64_t n_grp1, int64_t n_groups,
+        int64_t n_top, int64_t n_blk, int64_t n_extra,
+        int64_t sd1, int64_t sd2, int64_t sd3,
+        int64_t si1, int64_t si2, int64_t si3,
+        int64_t sk0, int64_t sk1, int64_t sk2, int64_t sk3,
+        int64_t ss0, int64_t ss1, int64_t ss2, int64_t ss3,
+        int64_t sb0, int64_t sb1,
+        int64_t se0, int64_t se1, int64_t se2, int64_t se3,
+        size_t block_size) {
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<uint32_t, 1> rows_slm(
+            sycl::range<1>(USE_SLM ? static_cast<size_t>(std::max<int64_t>(1, n_pick)) : 1), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(n_groups) * block_size), sycl::range<1>(block_size)),
+            [=](sycl::nd_item<1> item) {
+                const int64_t ig  = item.get_group(0);
+                const int64_t g   = ig % n_grp1;
+                const int64_t i2  = (ig / n_grp1) % ne2;
+                const int64_t i3  = ig / (n_grp1 * ne2);
+                const int64_t tid = item.get_local_id(0);
+                const int64_t wg  = item.get_local_range(0);
+                auto          grp = item.get_group();
+
+                uint32_t * rows_of = USE_SLM
+                    ? rows_slm.get_multi_ptr<sycl::access::decorated::no>().get()
+                    : (rows_of_all + ig * n_pick);
+
+                auto emit = [&](const int64_t e, int32_t c, const uint32_t rows) {
+                    if (e >= n_res) {
+                        return;
+                    }
+                    c = (c >= 0 && c < n_kv) ? c : -1;
+                    if constexpr (DUAL) {
+                        dst_i_d[g * si1 + i2 * si2 + i3 * si3 + e] = c;
+                        for (int j = 0; j < n_group; ++j) {
+                            const int64_t row = g * n_group + j;
+                            if (row < dst_ne1) {
+                                dst_d[row * sd1 + i2 * sd2 + i3 * sd3 + e] =
+                                    static_cast<T>((c >= 0 && ((rows >> j) & 1u) != 0) ? 0.0f : -INFINITY);
+                            }
+                        }
+                    } else if constexpr (std::is_same_v<T, int32_t>) {
+                        dst_d[g * sd1 + i2 * sd2 + i3 * sd3 + e] = c;
+                    } else {
+                        for (int j = 0; j < n_group; ++j) {
+                            const int64_t row = g * n_group + j;
+                            if (row < dst_ne1) {
+                                dst_d[row * sd1 + i2 * sd2 + i3 * sd3 + e] =
+                                    static_cast<T>((c >= 0 && ((rows >> j) & 1u) != 0) ? 0.0f : -INFINITY);
+                            }
+                        }
+                    }
+                };
+
+                for (int64_t p = tid; p < n_pick; p += wg) {
+                    rows_of[p] = 0;
+                }
+                sycl::group_barrier(grp);
+
+                for (int64_t k = tid; k < static_cast<int64_t>(n_group) * n_top; k += wg) {
+                    const int     j  = static_cast<int>(k / n_top);
+                    const int64_t i1 = g * n_group + j;
+                    if (i1 >= ne1) {
+                        break;
+                    }
+                    const int32_t p = top_k_d[(k % n_top) * sk0 + i1 * sk1 + i2 * sk2 + i3 * sk3];
+                    if (p < 0 || p >= n_pick) {
+                        continue;
+                    }
+                    if (score_d && !(score_d[p * ss0 + i1 * ss1 + i2 * ss2 + i3 * ss3] > -INFINITY)) {
+                        continue;
+                    }
+                    constexpr auto atomic_space = USE_SLM
+                        ? sycl::access::address_space::local_space
+                        : sycl::access::address_space::global_space;
+                    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                                     sycl::memory_scope::work_group,
+                                     atomic_space>(rows_of[p])
+                        .fetch_or(1u << j);
+                }
+                sycl::group_barrier(grp);
+
+                int64_t n_listed = 0;
+                for (int64_t p0 = 0; p0 < n_pick; p0 += wg) {
+                    const int64_t  p    = p0 + tid;
+                    const uint32_t rows = p < n_pick ? rows_of[p] : 0;
+                    const int      flag = rows != 0 ? 1 : 0;
+
+                    const int rank  = sycl::exclusive_scan_over_group(grp, flag, sycl::plus<int>());
+                    const int total = sycl::group_broadcast(grp, rank + flag, static_cast<size_t>(wg - 1));
+
+                    if (rows != 0) {
+                        const int64_t e0 = (n_listed + rank) * n_blk;
+                        for (int64_t i = 0; i < n_blk; ++i) {
+                            emit(e0 + i, blocks_d ? blocks_d[i * sb0 + p * sb1] : static_cast<int32_t>(p), rows);
+                        }
+                    }
+                    n_listed += total;
+                }
+
+                const int64_t e_extra = n_listed * n_blk;
+                for (int64_t k = tid; k < static_cast<int64_t>(n_group) * n_extra; k += wg) {
+                    const int     j  = static_cast<int>(k / n_extra);
+                    const int64_t i1 = g * n_group + j;
+                    emit(e_extra + k,
+                         i1 < ne1 ? extra_d[(k % n_extra) * se0 + i1 * se1 + i2 * se2 + i3 * se3] : -1,
+                         1u << j);
+                }
+                for (int64_t e = e_extra + static_cast<int64_t>(n_group) * n_extra + tid; e < n_res; e += wg) {
+                    emit(e, -1, 0);
+                }
+            });
+    });
+}
+
+template <typename T, bool DUAL>
+static void top_k_rows_grouped_compact_sycl_launch(
+        dpct::queue_ptr stream,
+        uint32_t * rows_of_all,
+        const int32_t * top_k_d, const float * score_d, const int32_t * blocks_d, const int32_t * extra_d,
+        T * dst_d, int32_t * dst_i_d,
+        int32_t n_kv, int n_group, int64_t n_res, int64_t dst_ne1, int64_t ne1, int64_t ne2,
+        int64_t n_pick, int64_t n_grp1, int64_t n_groups,
+        int64_t n_top, int64_t n_blk, int64_t n_extra,
+        int64_t sd1, int64_t sd2, int64_t sd3,
+        int64_t si1, int64_t si2, int64_t si3,
+        int64_t sk0, int64_t sk1, int64_t sk2, int64_t sk3,
+        int64_t ss0, int64_t ss1, int64_t ss2, int64_t ss3,
+        int64_t sb0, int64_t sb1,
+        int64_t se0, int64_t se1, int64_t se2, int64_t se3,
+        size_t block_size) {
+    const int64_t max_picks = std::max<int64_t>(1, static_cast<int64_t>(n_group) * n_top);
+    size_t slm_cap = 1;
+    while (slm_cap < static_cast<size_t>(max_picks)) {
+        slm_cap <<= 1;
+    }
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<uint32_t, 1> uniq_slm(sycl::range<1>(slm_cap), cgh);
+        sycl::local_accessor<uint32_t, 1> n_uniq_slm(sycl::range<1>(1), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(n_groups) * block_size), sycl::range<1>(block_size)),
+            [=](sycl::nd_item<1> item) {
+                const int64_t ig  = item.get_group(0);
+                const int64_t g   = ig % n_grp1;
+                const int64_t i2  = (ig / n_grp1) % ne2;
+                const int64_t i3  = ig / (n_grp1 * ne2);
+                const int64_t tid = item.get_local_id(0);
+                const int64_t wg  = item.get_local_range(0);
+                auto          grp = item.get_group();
+
+                uint32_t * rows_of = rows_of_all + ig * n_pick;
+                uint32_t * s_uniq  = uniq_slm.get_multi_ptr<sycl::access::decorated::no>().get();
+                uint32_t * s_count = n_uniq_slm.get_multi_ptr<sycl::access::decorated::no>().get();
+
+                auto emit = [&](const int64_t e, int32_t c, const uint32_t rows) {
+                    if (e >= n_res) {
+                        return;
+                    }
+                    c = (c >= 0 && c < n_kv) ? c : -1;
+                    if constexpr (DUAL) {
+                        dst_i_d[g * si1 + i2 * si2 + i3 * si3 + e] = c;
+                        for (int j = 0; j < n_group; ++j) {
+                            const int64_t row = g * n_group + j;
+                            if (row < dst_ne1) {
+                                dst_d[row * sd1 + i2 * sd2 + i3 * sd3 + e] =
+                                    static_cast<T>((c >= 0 && ((rows >> j) & 1u) != 0) ? 0.0f : -INFINITY);
+                            }
+                        }
+                    } else if constexpr (std::is_same_v<T, int32_t>) {
+                        dst_d[g * sd1 + i2 * sd2 + i3 * sd3 + e] = c;
+                    } else {
+                        for (int j = 0; j < n_group; ++j) {
+                            const int64_t row = g * n_group + j;
+                            if (row < dst_ne1) {
+                                dst_d[row * sd1 + i2 * sd2 + i3 * sd3 + e] =
+                                    static_cast<T>((c >= 0 && ((rows >> j) & 1u) != 0) ? 0.0f : -INFINITY);
+                            }
+                        }
+                    }
+                };
+
+                if (tid == 0) {
+                    *s_count = 0u;
+                }
+                sycl::group_barrier(grp);
+
+                for (int64_t k = tid; k < static_cast<int64_t>(n_group) * n_top; k += wg) {
+                    const int     j  = static_cast<int>(k / n_top);
+                    const int64_t i1 = g * n_group + j;
+                    if (i1 >= ne1) {
+                        break;
+                    }
+                    const int32_t p = top_k_d[(k % n_top) * sk0 + i1 * sk1 + i2 * sk2 + i3 * sk3];
+                    if (p < 0 || p >= n_pick) {
+                        continue;
+                    }
+                    if (score_d && !(score_d[p * ss0 + i1 * ss1 + i2 * ss2 + i3 * ss3] > -INFINITY)) {
+                        continue;
+                    }
+                    const uint32_t old = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                                                          sycl::memory_scope::work_group,
+                                                          sycl::access::address_space::global_space>(rows_of[p])
+                                             .fetch_or(1u << j);
+                    if (old == 0u) {
+                        const uint32_t slot = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                                                               sycl::memory_scope::work_group,
+                                                               sycl::access::address_space::local_space>(*s_count)
+                                                  .fetch_add(1u);
+                        s_uniq[slot] = static_cast<uint32_t>(p);
+                    }
+                }
+                sycl::group_barrier(grp);
+
+                const uint32_t n_uniq = *s_count;
+                uint32_t m_pad = 1u;
+                while (m_pad < n_uniq) {
+                    m_pad <<= 1;
+                }
+                for (uint32_t idx = n_uniq + static_cast<uint32_t>(tid); idx < m_pad; idx += static_cast<uint32_t>(wg)) {
+                    s_uniq[idx] = 0xFFFFFFFFu;
+                }
+                sycl::group_barrier(grp);
+
+                for (uint32_t k_s = 2u; k_s <= m_pad; k_s <<= 1) {
+                    for (uint32_t j_s = k_s >> 1; j_s > 0u; j_s >>= 1) {
+                        for (uint32_t idx = static_cast<uint32_t>(tid); idx < m_pad; idx += static_cast<uint32_t>(wg)) {
+                            const uint32_t ixj = idx ^ j_s;
+                            if (ixj > idx) {
+                                const uint32_t a   = s_uniq[idx];
+                                const uint32_t b   = s_uniq[ixj];
+                                const bool     asc = (idx & k_s) == 0u;
+                                if ((a > b) == asc) {
+                                    s_uniq[idx] = b;
+                                    s_uniq[ixj] = a;
+                                }
+                            }
+                        }
+                        sycl::group_barrier(grp);
+                    }
+                }
+
+                for (uint32_t idx = static_cast<uint32_t>(tid); idx < n_uniq; idx += static_cast<uint32_t>(wg)) {
+                    const int64_t  p    = static_cast<int64_t>(s_uniq[idx]);
+                    const uint32_t rows = rows_of[p];
+                    // Clear in place so the persistent bitset stays clean for subsequent graph runs.
+                    rows_of[p] = 0u;
+                    const int64_t e0 = static_cast<int64_t>(idx) * n_blk;
+                    for (int64_t i = 0; i < n_blk; ++i) {
+                        emit(e0 + i, blocks_d ? blocks_d[i * sb0 + p * sb1] : static_cast<int32_t>(p), rows);
+                    }
+                }
+
+                const int64_t e_extra = static_cast<int64_t>(n_uniq) * n_blk;
+                for (int64_t k = tid; k < static_cast<int64_t>(n_group) * n_extra; k += wg) {
+                    const int     j  = static_cast<int>(k / n_extra);
+                    const int64_t i1 = g * n_group + j;
+                    emit(e_extra + k,
+                         i1 < ne1 ? extra_d[(k % n_extra) * se0 + i1 * se1 + i2 * se2 + i3 * se3] : -1,
+                         1u << j);
+                }
+                for (int64_t e = e_extra + static_cast<int64_t>(n_group) * n_extra + tid; e < n_res; e += wg) {
+                    emit(e, -1, 0);
+                }
+            });
+    });
+}
+
 template <typename T, bool DUAL = false>
 static void top_k_rows_grouped_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * dst, ggml_tensor * dst_i32 = nullptr) {
     const ggml_tensor * top_k  = dst->src[0];
@@ -240,8 +514,19 @@ static void top_k_rows_grouped_sycl(ggml_backend_sycl_context & ctx, ggml_tensor
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));
     dpct::queue_ptr stream = ctx.stream();
 
-    ggml_sycl_pool_alloc<uint32_t> rows_of_alloc(ctx.pool(), std::max<int64_t>(1, n_groups * n_pick));
-    uint32_t * rows_of_all = rows_of_alloc.get();
+    const int64_t slm_limit   = n_groups == 1 ? 16384 : 8192;
+    const bool    use_slm     = n_pick <= slm_limit;
+    const bool    use_compact = !use_slm && blocks != nullptr && (n_group * top_k->ne[0] <= 4096) && (n_pick > 4096);
+
+    ggml_sycl_pool_alloc<uint32_t> rows_of_alloc(ctx.pool());
+    uint32_t * rows_of_all = nullptr;
+    if (use_compact) {
+        rows_of_all = ctx.ensure_top_k_rows_buf(stream, static_cast<size_t>(n_groups * n_pick));
+    }
+    if (!use_slm && rows_of_all == nullptr) {
+        rows_of_alloc.alloc(std::max<int64_t>(1, n_groups * n_pick));
+        rows_of_all = rows_of_alloc.get();
+    }
 
     const int32_t * top_k_d  = static_cast<const int32_t *>(top_k->data);
     const float   * score_d  = score  ? static_cast<const float *>(score->data)    : nullptr;
@@ -287,101 +572,34 @@ static void top_k_rows_grouped_sycl(ggml_backend_sycl_context & ctx, ggml_tensor
     const size_t block_size = static_cast<size_t>(
         max_wg_size > 0 ? std::min(SYCL_TOP_K_MASK_BLOCK_SIZE, max_wg_size) : SYCL_TOP_K_MASK_BLOCK_SIZE);
 
-    stream->parallel_for(
-        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(n_groups) * block_size), sycl::range<1>(block_size)),
-        [=](sycl::nd_item<1> item) {
-            const int64_t ig  = item.get_group(0);
-            const int64_t g   = ig % n_grp1;
-            const int64_t i2  = (ig / n_grp1) % ne2;
-            const int64_t i3  = ig / (n_grp1 * ne2);
-            const int64_t tid = item.get_local_id(0);
-            const int64_t wg  = item.get_local_range(0);
-            auto          grp = item.get_group();
-
-            uint32_t * rows_of = rows_of_all + ig * n_pick;
-
-            auto emit = [&](const int64_t e, int32_t c, const uint32_t rows) {
-                if (e >= n_res) {
-                    return;
-                }
-                c = (c >= 0 && c < n_kv) ? c : -1;
-                if constexpr (DUAL) {
-                    dst_i_d[g * si1 + i2 * si2 + i3 * si3 + e] = c;
-                    for (int j = 0; j < n_group; ++j) {
-                        const int64_t row = g * n_group + j;
-                        if (row < dst_ne1) {
-                            dst_d[row * sd1 + i2 * sd2 + i3 * sd3 + e] =
-                                static_cast<T>((c >= 0 && ((rows >> j) & 1u) != 0) ? 0.0f : -INFINITY);
-                        }
-                    }
-                } else if constexpr (std::is_same_v<T, int32_t>) {
-                    dst_d[g * sd1 + i2 * sd2 + i3 * sd3 + e] = c;
-                } else {
-                    for (int j = 0; j < n_group; ++j) {
-                        const int64_t row = g * n_group + j;
-                        if (row < dst_ne1) {
-                            dst_d[row * sd1 + i2 * sd2 + i3 * sd3 + e] =
-                                static_cast<T>((c >= 0 && ((rows >> j) & 1u) != 0) ? 0.0f : -INFINITY);
-                        }
-                    }
-                }
-            };
-
-            for (int64_t p = tid; p < n_pick; p += wg) {
-                rows_of[p] = 0;
-            }
-            sycl::group_barrier(grp);
-
-            for (int64_t k = tid; k < static_cast<int64_t>(n_group) * n_top; k += wg) {
-                const int     j  = static_cast<int>(k / n_top);
-                const int64_t i1 = g * n_group + j;
-                if (i1 >= ne1) {
-                    break;
-                }
-                const int32_t p = top_k_d[(k % n_top) * sk0 + i1 * sk1 + i2 * sk2 + i3 * sk3];
-                if (p < 0 || p >= n_pick) {
-                    continue;
-                }
-                if (score_d && !(score_d[p * ss0 + i1 * ss1 + i2 * ss2 + i3 * ss3] > -INFINITY)) {
-                    continue;
-                }
-                sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
-                                 sycl::memory_scope::work_group,
-                                 sycl::access::address_space::global_space>(rows_of[p])
-                    .fetch_or(1u << j);
-            }
-            sycl::group_barrier(grp);
-
-            int64_t n_listed = 0;
-            for (int64_t p0 = 0; p0 < n_pick; p0 += wg) {
-                const int64_t  p    = p0 + tid;
-                const uint32_t rows = p < n_pick ? rows_of[p] : 0;
-                const int      flag = rows != 0 ? 1 : 0;
-
-                const int rank  = sycl::exclusive_scan_over_group(grp, flag, sycl::plus<int>());
-                const int total = sycl::group_broadcast(grp, rank + flag, static_cast<size_t>(wg - 1));
-
-                if (rows != 0) {
-                    const int64_t e0 = (n_listed + rank) * n_blk;
-                    for (int64_t i = 0; i < n_blk; ++i) {
-                        emit(e0 + i, blocks_d ? blocks_d[i * sb0 + p * sb1] : static_cast<int32_t>(p), rows);
-                    }
-                }
-                n_listed += total;
-            }
-
-            const int64_t e_extra = n_listed * n_blk;
-            for (int64_t k = tid; k < static_cast<int64_t>(n_group) * n_extra; k += wg) {
-                const int     j  = static_cast<int>(k / n_extra);
-                const int64_t i1 = g * n_group + j;
-                emit(e_extra + k,
-                     i1 < ne1 ? extra_d[(k % n_extra) * se0 + i1 * se1 + i2 * se2 + i3 * se3] : -1,
-                     1u << j);
-            }
-            for (int64_t e = e_extra + static_cast<int64_t>(n_group) * n_extra + tid; e < n_res; e += wg) {
-                emit(e, -1, 0);
-            }
-        });
+    if (use_slm) {
+        top_k_rows_grouped_sycl_launch<T, DUAL, true>(
+            stream, rows_of_all,
+            top_k_d, score_d, blocks_d, extra_d, dst_d, dst_i_d,
+            n_kv, n_group, n_res, dst_ne1, ne1, ne2,
+            n_pick, n_grp1, n_groups, n_top, n_blk, n_extra,
+            sd1, sd2, sd3, si1, si2, si3,
+            sk0, sk1, sk2, sk3, ss0, ss1, ss2, ss3,
+            sb0, sb1, se0, se1, se2, se3, block_size);
+    } else if (use_compact && rows_of_all == ctx.top_k_rows_buf) {
+        top_k_rows_grouped_compact_sycl_launch<T, DUAL>(
+            stream, rows_of_all,
+            top_k_d, score_d, blocks_d, extra_d, dst_d, dst_i_d,
+            n_kv, n_group, n_res, dst_ne1, ne1, ne2,
+            n_pick, n_grp1, n_groups, n_top, n_blk, n_extra,
+            sd1, sd2, sd3, si1, si2, si3,
+            sk0, sk1, sk2, sk3, ss0, ss1, ss2, ss3,
+            sb0, sb1, se0, se1, se2, se3, block_size);
+    } else {
+        top_k_rows_grouped_sycl_launch<T, DUAL, false>(
+            stream, rows_of_all,
+            top_k_d, score_d, blocks_d, extra_d, dst_d, dst_i_d,
+            n_kv, n_group, n_res, dst_ne1, ne1, ne2,
+            n_pick, n_grp1, n_groups, n_top, n_blk, n_extra,
+            sd1, sd2, sd3, si1, si2, si3,
+            sk0, sk1, sk2, sk3, ss0, ss1, ss2, ss3,
+            sb0, sb1, se0, se1, se2, se3, block_size);
+    }
 }
 
 template <typename T, bool DUAL = false>
@@ -909,5 +1127,115 @@ void ggml_sycl_op_top_k_rows_dual(ggml_backend_sycl_context & ctx, ggml_tensor *
             break;
         default:
             GGML_ABORT("unsupported mask type");
+    }
+}
+
+bool ggml_sycl_internal_dflash2_conv_supported(const ggml_tensor * op) {
+    if (!op || op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op) || op->ne[2] != 1 || op->ne[3] != 1) {
+        return false;
+    }
+    const ggml_tensor * hidden  = op->src[0];
+    const ggml_tensor * dynamic = op->src[1];
+    const ggml_tensor * base    = op->src[2];
+    if (!hidden || !dynamic || !base ||
+            hidden->type != GGML_TYPE_F32 || dynamic->type != GGML_TYPE_F32 || base->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(hidden) || !ggml_is_contiguous(dynamic) || !ggml_is_contiguous(base)) {
+        return false;
+    }
+    const int32_t * params = (const int32_t *) (&op->op_params[GGML_INTERNAL_OP_PARAMS]);
+    const int64_t block_size  = params[0];
+    const int64_t kernel_size = params[1];
+    const int64_t group_size  = params[2];
+    const int64_t side        = params[3];
+    const int64_t hidden_size = hidden->ne[0];
+    const int64_t n_tokens    = hidden->ne[1];
+    if (block_size <= 0 || kernel_size <= 0 || group_size <= 0 || side < 0 || side > 1 ||
+            hidden_size <= 0 || n_tokens <= 0 || (n_tokens % block_size) != 0 || (hidden_size % group_size) != 0) {
+        return false;
+    }
+    const int64_t n_groups = hidden_size / group_size;
+    return dynamic->ne[0] == n_groups * kernel_size * 2 && dynamic->ne[1] == n_tokens &&
+           base->ne[0] == hidden_size && base->ne[1] == kernel_size && base->ne[2] == 2 &&
+           op->ne[0] == hidden_size && op->ne[1] == n_tokens;
+}
+
+void ggml_sycl_op_dflash2_conv(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/3);
+    const ggml_tensor * hidden  = dst->src[0];
+    const ggml_tensor * dynamic = dst->src[1];
+    const ggml_tensor * base    = dst->src[2];
+
+    const int32_t * params = (const int32_t *) (&dst->op_params[GGML_INTERNAL_OP_PARAMS]);
+    const int64_t block_size  = params[0];
+    const int64_t kernel_size = params[1];
+    const int64_t group_size  = params[2];
+    const int64_t side        = params[3];
+
+    const int64_t hidden_size = hidden->ne[0];
+    const int64_t n_tokens    = hidden->ne[1];
+    const int64_t n_groups    = hidden_size / group_size;
+    const int64_t n_taps      = std::min(kernel_size, block_size);
+    const int64_t s_base2     = (int64_t) (base->nb[2] / sizeof(float));
+
+    const float * hidden_p = (const float *) hidden->data;
+    const float * dyn_p    = (const float *) dynamic->data;
+    const float * base_p   = (const float *) base->data;
+    float *       dst_p    = (float *) dst->data;
+
+    dpct::queue_ptr stream = ctx.stream();
+    constexpr size_t wg_size = 256;
+
+    if ((hidden_size & 3) == 0 && (group_size & 3) == 0 &&
+            (((uintptr_t) hidden_p & 15u) == 0) &&
+            (((uintptr_t) base_p & 15u) == 0) &&
+            (((uintptr_t) dst_p & 15u) == 0) &&
+            ((s_base2 & 3) == 0)) {
+        const int64_t n_vec = hidden_size / 4;
+        const int64_t group_vec = group_size / 4;
+        const size_t  gx = ((size_t) n_vec + wg_size - 1) / wg_size * wg_size;
+        stream->parallel_for(
+            sycl::nd_range<2>(sycl::range<2>((size_t) n_tokens, gx), sycl::range<2>(1, wg_size)),
+            [=](sycl::nd_item<2> it) {
+                const int64_t tok = (int64_t) it.get_group(0);
+                const int64_t c4  = (int64_t) it.get_global_id(1);
+                if (c4 >= n_vec) {
+                    return;
+                }
+                const int64_t t = tok % block_size;
+                const int64_t active_taps = t + 1 < n_taps ? t + 1 : n_taps;
+                const int64_t g = c4 / group_vec;
+                const sycl::float4 * base_4   = (const sycl::float4 *) (base_p + side * s_base2) + c4;
+                const sycl::float4 * hidden_4 = (const sycl::float4 *) hidden_p + c4;
+                const float *        dyn_tok  = dyn_p + ((tok * 2 + side) * kernel_size) * n_groups + g;
+                sycl::float4 acc(0.0f);
+                for (int64_t tap = 0; tap < active_taps; ++tap) {
+                    const sycl::float4 b = base_4[tap * n_vec];
+                    const float        d = dyn_tok[tap * n_groups];
+                    const sycl::float4 h = hidden_4[(tok - tap) * n_vec];
+                    acc += (b + sycl::float4(d)) * h;
+                }
+                ((sycl::float4 *) dst_p)[tok * n_vec + c4] = acc;
+            });
+    } else {
+        const size_t gx = ((size_t) hidden_size + wg_size - 1) / wg_size * wg_size;
+        stream->parallel_for(
+            sycl::nd_range<2>(sycl::range<2>((size_t) n_tokens, gx), sycl::range<2>(1, wg_size)),
+            [=](sycl::nd_item<2> it) {
+                const int64_t tok = (int64_t) it.get_group(0);
+                const int64_t c   = (int64_t) it.get_global_id(1);
+                if (c >= hidden_size) {
+                    return;
+                }
+                const int64_t t = tok % block_size;
+                const int64_t active_taps = t + 1 < n_taps ? t + 1 : n_taps;
+                const int64_t g = c / group_size;
+                float acc = 0.0f;
+                for (int64_t tap = 0; tap < active_taps; ++tap) {
+                    const float w = base_p[side * s_base2 + tap * hidden_size + c] +
+                                    dyn_p[((tok * 2 + side) * kernel_size + tap) * n_groups + g];
+                    acc += w * hidden_p[(tok - tap) * hidden_size + c];
+                }
+                dst_p[tok * hidden_size + c] = acc;
+            });
     }
 }

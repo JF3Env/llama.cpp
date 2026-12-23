@@ -50,7 +50,7 @@ __dpct_inline__ static void quantize_q8_1_impl(const float * __restrict__ x,
     int sum_q = 0;
 #pragma unroll(ElementsPerWI)
     for (int i = 0; i < ElementsPerWI; i++) {
-        const int8_t q      = (int8_t) sycl::rint(wi_f32_vals[i] * inv_d);
+        const int8_t q      = (int8_t) sycl::clamp(sycl::rint(wi_f32_vals[i] * inv_d), -127.0f, 127.0f);
         quantized_values[i] = q;
         sum_q += q;
     }

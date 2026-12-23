@@ -75,4 +75,8 @@ void ggml_sycl_opt_for_reorder_dmmv(ggml_backend_sycl_context & ctx, const ggml_
                                     const ggml_tensor * src1, ggml_tensor * dst);
 int  ggml_sycl_try_fuse_top_k_rows_pair(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i);
 
+void ggml_sycl_gather_get_rows_lightning_indexer(ggml_cgraph * cgraph, int li_idx,
+                                                 ggml_backend_graph_optimize_params * params);
+int  ggml_sycl_try_fuse_get_rows_lightning_indexer(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i);
+
 #endif  // GGML_SYCL_FUSION_HPP

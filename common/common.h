@@ -192,6 +192,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
+    COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX,   // self-speculative decoding with online suffix automaton (SAM)
     COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
 };
 
@@ -402,6 +403,12 @@ struct common_params_speculative_ngram_cache {
     std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
 };
 
+struct common_params_speculative_ngram_suffix {
+    int32_t n_min   = 3;
+    int32_t n_max   = 15;
+    int32_t n_match = 64;
+};
+
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
 
@@ -417,6 +424,7 @@ struct common_params_speculative {
     common_params_speculative_ngram_map ngram_map_k4v;
 
     common_params_speculative_ngram_cache ngram_cache;
+    common_params_speculative_ngram_suffix ngram_suffix;
 
     bool has_dft() const {
         return !draft.mparams.empty();
@@ -441,17 +449,29 @@ struct common_params_speculative {
     }
 
     uint32_t need_n_rs_seq() const {
-        bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
-            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
-        });
+        uint32_t n_rs = 0;
+        const int32_t ext = !has_synth() ? suffix_ext_max() : 0;
 
-        const uint32_t ext = (!has_synth() && needs_rs_seq) ? (uint32_t) suffix_ext_max() : 0u;
-        return needs_rs_seq ? ((uint32_t) std::max(0, draft.n_max) + ext) : 0u;
+        for (const auto t : types) {
+            if (t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
+                t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
+                t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
+                t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
+                t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+                t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR) {
+                n_rs = std::max<uint32_t>(n_rs, (uint32_t) (std::max(0, draft.n_max) + ext));
+            } else if (t == COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX) {
+                n_rs = std::max<uint32_t>(n_rs, (uint32_t) std::max(0, ngram_suffix.n_max));
+            } else if (t == COMMON_SPECULATIVE_TYPE_NGRAM_MOD) {
+                n_rs = std::max<uint32_t>(n_rs, (uint32_t) std::max(0, ngram_mod.n_max));
+            } else if (t == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE ||
+                       t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K  ||
+                       t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V) {
+                n_rs = std::max<uint32_t>(n_rs, 16u);
+            }
+        }
+
+        return n_rs;
     }
 };
 

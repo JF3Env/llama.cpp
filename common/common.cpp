@@ -1715,6 +1715,11 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
     if (spec_mtp) {
         cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
     }
+    if (has_draft && std::find(params.speculative.types.begin(), params.speculative.types.end(),
+            COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) != params.speculative.types.end()) {
+        const uint32_t max_dft_out = std::max<uint32_t>(16u, (uint32_t) (std::max(1, params.speculative.draft.n_max) + 1) * std::max<uint32_t>(1u, cparams_dft.n_seq_max));
+        cparams_dft.n_outputs_max = std::min(cparams_dft.n_batch, std::max<uint32_t>(max_dft_out, 32u));
+    }
     cparams_dft.n_rs_seq = 0;
 
     const common_fit_extra_model extra = {

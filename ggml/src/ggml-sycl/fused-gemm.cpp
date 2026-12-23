@@ -195,18 +195,48 @@ static __dpct_inline__ void fg_pack_quarter(const float * __restrict__ t, typena
     }
 }
 
+static __dpct_inline__ void fg_iq4nl_codes_to_int8_pair(const uint32_t q4, int & val1, int & val2) {
+    constexpr uint32_t M = 0x11111111u;
+    const uint32_t c0 = q4 & M;
+    const uint32_t c1 = (q4 >> 1) & M;
+    const uint32_t c2 = (q4 >> 2) & M;
+    const uint32_t c3 = (q4 >> 3) & M;
+
+    const uint32_t t7E   = (c0 ^ c1) | (c0 ^ c2);
+    const uint32_t c9_14 = c3 & t7E;
+    const uint32_t hi    = (q4 - c9_14) ^ 0x88888888u;
+
+    const uint32_t t08   = c0 & c1 & ~c2;
+    const uint32_t b0_f0 = (~c2 & (~c0 | c1)) | (c2 & ~c1);
+    const uint32_t b0    = ((c3 & ~t08) | (~c3 & b0_f0)) & M;
+    const uint32_t b1_f0 = (~c2 & c1 & c0) | (c2 & (~c0 | c1));
+    const uint32_t b1    = ((c3 & t08) | (~c3 & b1_f0)) & M;
+    const uint32_t b2_f0 = (c1 ^ c2) | (c2 & c0);
+    const uint32_t b2_f1 = (~c2 & c0) | (c2 & ~c1);
+    const uint32_t b2    = ((c3 & b2_f1) | (~c3 & b2_f0)) & M;
+    const uint32_t b3_f1 = (~c2 & (c0 ^ c1)) | (c2 & c1 & ~c0);
+    const uint32_t b3    = ((c3 & b3_f1) | (~c3 & t7E)) & M;
+
+    const uint32_t lo = b0 | (b1 << 1) | (b2 << 2) | (b3 << 3);
+
+    val1 = (int) ((lo & 0x0f0f0f0fu) | ((hi & 0x0f0f0f0fu) << 4));
+    val2 = (int) (((lo >> 4) & 0x0f0f0f0fu) | (hi & 0xf0f0f0f0u));
+}
+
 template <> struct fg_a<block_iq4_nl> {
     template <typename E, typename P> static __dpct_inline__ void stage(const P & p, const int, typename E::pair * a) {
         using L            = ggml_sycl_layout<block_iq4_nl>;
         const float     d  = fg_f16(p.template f<L::D>());
         const auto      qb = fg_load<16>(p.template f<L::QS>());
-        const uint8_t * qs = qb.b;
+        const uint32_t * qw = reinterpret_cast<const uint32_t *>(qb.b);
 #pragma unroll
-        for (int j = 0; j < QK4_NL / 2; j += 2) {
-            const uint8_t q0 = qs[j];
-            const uint8_t q1 = qs[j + 1];
-            a[j / 2]         = E::make(d * kvalues_iq4nl[q0 & 0xf], d * kvalues_iq4nl[q1 & 0xf]);
-            a[j / 2 + 8]     = E::make(d * kvalues_iq4nl[q0 >> 4], d * kvalues_iq4nl[q1 >> 4]);
+        for (int k = 0; k < 4; ++k) {
+            int v1, v2;
+            fg_iq4nl_codes_to_int8_pair(qw[k], v1, v2);
+            a[2 * k + 0]     = E::make(d * (int8_t) (v1 >>  0), d * (int8_t) (v1 >>  8));
+            a[2 * k + 1]     = E::make(d * (int8_t) (v1 >> 16), d * (int8_t) (v1 >> 24));
+            a[2 * k + 8]     = E::make(d * (int8_t) (v2 >>  0), d * (int8_t) (v2 >>  8));
+            a[2 * k + 9]     = E::make(d * (int8_t) (v2 >> 16), d * (int8_t) (v2 >> 24));
         }
     }
 };
@@ -252,11 +282,16 @@ template <> struct fg_a<block_iq4_xs> {
         const int       sl = (*p.template f<L::SL>(ib / 2) >> (4 * (ib % 2))) & 0xf;
         const int       sh = (fg_u16(p.template f<L::SH>()) >> (2 * ib)) & 3;
         const float     d  = fg_f16(p.template f<L::D>()) * ((sl | (sh << 4)) - 32);
-        const uint8_t * q4 = p.template f<L::QS>(16 * ib);
+        const auto      qb = fg_load<16>(p.template f<L::QS>(16 * ib));
+        const uint32_t * qw = reinterpret_cast<const uint32_t *>(qb.b);
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            a[j]     = E::make(d * kvalues_iq4nl[q4[2 * j] & 0xf], d * kvalues_iq4nl[q4[2 * j + 1] & 0xf]);
-            a[8 + j] = E::make(d * kvalues_iq4nl[q4[2 * j] >> 4], d * kvalues_iq4nl[q4[2 * j + 1] >> 4]);
+        for (int k = 0; k < 4; ++k) {
+            int v1, v2;
+            fg_iq4nl_codes_to_int8_pair(qw[k], v1, v2);
+            a[2 * k + 0]     = E::make(d * (int8_t) (v1 >>  0), d * (int8_t) (v1 >>  8));
+            a[2 * k + 1]     = E::make(d * (int8_t) (v1 >> 16), d * (int8_t) (v1 >> 24));
+            a[2 * k + 8]     = E::make(d * (int8_t) (v2 >>  0), d * (int8_t) (v2 >>  8));
+            a[2 * k + 9]     = E::make(d * (int8_t) (v2 >> 16), d * (int8_t) (v2 >> 24));
         }
     }
 };

@@ -46,11 +46,51 @@ static void pad_f32(const float * src, size_t s00, size_t s01, size_t s02, size_
     }
 }
 
+static void pad_f32_vec4(const float * src, size_t s01, size_t s02, size_t s03,
+                         float * dst,
+                         const int lp0, const int rp0, const int lp1, const int rp1,
+                         const int lp2, const int rp2, const int lp3, const int rp3,
+                         const int ne0, const int ne1, const int ne2, const int ne3,
+                         sycl::nd_item<3> item_ct1) {
+    const int i0 = ((int) item_ct1.get_local_id(2) + (int) item_ct1.get_group(2) * (int) item_ct1.get_local_range(2)) * 4;
+    const int i1 = (int) item_ct1.get_group(1);
+    const int i2 = (int) item_ct1.get_group(0) % ne2;
+    const int i3 = (int) item_ct1.get_group(0) / ne2;
+    if (i0 >= ne0 || i1 >= ne1 || i2 >= ne2 || i3 >= ne3) {
+        return;
+    }
+    const int64_t dst_idx = (int64_t) i3 * ne0 * ne1 * ne2 + (int64_t) i2 * ne0 * ne1 + (int64_t) i1 * ne0 + i0;
+    sycl::float4 v(0.0f);
+    if ((i0 >= lp0 && i0 + 3 < ne0 - rp0) &&
+        (i1 >= lp1 && i1 < ne1 - rp1) &&
+        (i2 >= lp2 && i2 < ne2 - rp2) &&
+        (i3 >= lp3 && i3 < ne3 - rp3)) {
+        const int64_t src_idx = (int64_t) (i3 - lp3) * s03 + (int64_t) (i2 - lp2) * s02 + (int64_t) (i1 - lp1) * s01 + (i0 - lp0);
+        v = *reinterpret_cast<const sycl::float4 *>(src + src_idx);
+    }
+    *reinterpret_cast<sycl::float4 *>(dst + dst_idx) = v;
+}
+
 static void pad_f32_sycl(const float * src, size_t s00, size_t s01, size_t s02, size_t s03,
                          float * dst, const int lp0, const int rp0, const int lp1, const int rp1,
                          const int lp2, const int rp2, const int lp3, const int rp3,
                          const int ne0, const int ne1, const int ne2, const int ne3,
                          dpct::queue_ptr stream) {
+    if (s00 == 1 && (ne0 & 3) == 0 && (lp0 & 3) == 0 && (rp0 & 3) == 0 &&
+        (s01 & 3) == 0 && (s02 & 3) == 0 && (s03 & 3) == 0 &&
+        ((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0) {
+        const int ne0_v = ne0 / 4;
+        const int num_blocks = (ne0_v + SYCL_PAD_BLOCK_SIZE - 1) / SYCL_PAD_BLOCK_SIZE;
+        sycl::range<3> grid(ne2 * ne3, ne1, num_blocks);
+        stream->parallel_for(
+            sycl::nd_range<3>(grid * sycl::range<3>(1, 1, SYCL_PAD_BLOCK_SIZE),
+                              sycl::range<3>(1, 1, SYCL_PAD_BLOCK_SIZE)),
+            [=](sycl::nd_item<3> item_ct1) {
+                pad_f32_vec4(src, s01, s02, s03, dst, lp0, rp0, lp1, rp1, lp2, rp2, lp3, rp3,
+                             ne0, ne1, ne2, ne3, item_ct1);
+            });
+        return;
+    }
     int num_blocks = (ne0 + SYCL_PAD_BLOCK_SIZE - 1) / SYCL_PAD_BLOCK_SIZE;
     sycl::range<3> grid(ne2 * ne3, ne1, num_blocks);
     stream->parallel_for(

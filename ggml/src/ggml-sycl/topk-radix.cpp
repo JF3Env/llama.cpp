@@ -171,37 +171,62 @@ static void top_k_radix_select_f32(
     sycl::group_barrier(item_ct1.get_group());
 
     const uint32_t base_eq = (uint32_t) k - need;
+    const auto     grp     = item_ct1.get_group();
+    uint32_t       gt_off  = 0;
+    uint32_t       eq_off  = 0;
 
     if (use_kreg) {
 #pragma unroll
         for (int idx = 0; idx < MAX_REG_KEYS; ++idx) {
-            const int col = tid + idx * block_size;
-            if (col >= ncols) {
-                break;
-            }
-            const uint32_t kp = kreg[idx] & mask;
-            if (kp > prefix) {
-                const uint32_t pos = local_atomic(*s_cnt_gt).fetch_add(1u);
-                dst_idx[pos] = col;
-            } else if (kp == prefix) {
-                const uint32_t pos = local_atomic(*s_cnt_eq).fetch_add(1u);
+            const int      col      = tid + idx * block_size;
+            const bool     in_range = col < ncols;
+            const uint32_t kp       = in_range ? (kreg[idx] & mask) : 0u;
+            const bool     is_gt    = in_range && (kp > prefix);
+            const bool     is_eq    = in_range && (kp == prefix);
+            const uint32_t g_incl   = sycl::inclusive_scan_over_group(grp, is_gt ? 1u : 0u, sycl::plus<uint32_t>());
+            const uint32_t e_incl   = sycl::inclusive_scan_over_group(grp, is_eq ? 1u : 0u, sycl::plus<uint32_t>());
+            if (is_gt) {
+                dst_idx[gt_off + g_incl - 1u] = col;
+            } else if (is_eq) {
+                const uint32_t pos = eq_off + e_incl - 1u;
                 if (pos < need) {
                     dst_idx[base_eq + pos] = col;
                 }
             }
+            if (tid == block_size - 1) {
+                *s_cnt_gt = g_incl;
+                *s_cnt_eq = e_incl;
+            }
+            sycl::group_barrier(grp);
+            gt_off += *s_cnt_gt;
+            eq_off += *s_cnt_eq;
+            sycl::group_barrier(grp);
         }
     } else {
-        for (int col = tid; col < ncols; col += block_size) {
-            const uint32_t kp = top_k_radix_key(src[col]) & mask;
-            if (kp > prefix) {
-                const uint32_t pos = local_atomic(*s_cnt_gt).fetch_add(1u);
-                dst_idx[pos] = col;
-            } else if (kp == prefix) {
-                const uint32_t pos = local_atomic(*s_cnt_eq).fetch_add(1u);
+        for (int col0 = 0; col0 < ncols; col0 += block_size) {
+            const int      col      = col0 + tid;
+            const bool     in_range = col < ncols;
+            const uint32_t kp       = in_range ? (top_k_radix_key(src[col]) & mask) : 0u;
+            const bool     is_gt    = in_range && (kp > prefix);
+            const bool     is_eq    = in_range && (kp == prefix);
+            const uint32_t g_incl   = sycl::inclusive_scan_over_group(grp, is_gt ? 1u : 0u, sycl::plus<uint32_t>());
+            const uint32_t e_incl   = sycl::inclusive_scan_over_group(grp, is_eq ? 1u : 0u, sycl::plus<uint32_t>());
+            if (is_gt) {
+                dst_idx[gt_off + g_incl - 1u] = col;
+            } else if (is_eq) {
+                const uint32_t pos = eq_off + e_incl - 1u;
                 if (pos < need) {
                     dst_idx[base_eq + pos] = col;
                 }
             }
+            if (tid == block_size - 1) {
+                *s_cnt_gt = g_incl;
+                *s_cnt_eq = e_incl;
+            }
+            sycl::group_barrier(grp);
+            gt_off += *s_cnt_gt;
+            eq_off += *s_cnt_eq;
+            sycl::group_barrier(grp);
         }
     }
 }
@@ -278,8 +303,8 @@ static constexpr int SYCL_TOP_K_RADIX_ROW_WORDS  = SYCL_TOP_K_RADIX_BUCKETS + 6;
 // on Xe2 and lands in the flat region on Xe-HPG. It is the one number here that a correct
 // core count would remove; it was tuned on Xe2 and has not been measured on Xe-HPG.
 static constexpr int SYCL_TOP_K_RADIX_GROUPS_PER_NSM = 2;
-// Splitting trades one kernel for five; 16384 covers 182k-ctx pooled keys on 32-core B70.
-static constexpr int SYCL_TOP_K_RADIX_MIN_SPLIT_COLS = 16384;
+// Splitting trades one kernel for five; 32768 avoids splitting 64k QSA pool arrays.
+static constexpr int SYCL_TOP_K_RADIX_MIN_SPLIT_COLS = 32768;
 // A partition thinner than this cannot keep a group's sweep busy.
 static constexpr int SYCL_TOP_K_RADIX_MIN_PART_COLS  = 4096;
 

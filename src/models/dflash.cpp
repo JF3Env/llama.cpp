@@ -336,6 +336,11 @@ ggml_tensor * llama_model_dflash::get_lm_head(const llm_graph_context & g, const
     GGML_ASSERT(g.cparams.ctx_other != nullptr);
     const auto * model_other = llama_get_model(g.cparams.ctx_other);
 
+    if (model.dflash_selector_hidden != nullptr && model_other->output_draft != nullptr &&
+        model_other->output_draft_map_dev != nullptr && model_other->vocab.n_tokens() == model.vocab.n_tokens()) {
+        return model_other->output_draft;
+    }
+
     GGML_ASSERT(model_other->output != nullptr && "DFlash draft requires the target model's output projection");
     return model_other->output;
 }

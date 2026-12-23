@@ -5,6 +5,7 @@
 #include "fwht.hpp"
 #include "gated_delta_net.hpp"
 #include "ggml-backend-impl.h"
+#include "lightning-indexer.hpp"
 #include "mmvq.hpp"
 #include "norm.hpp"
 #include "rope.hpp"
@@ -1153,9 +1154,9 @@ int ggml_sycl_try_fuse_gdn_prologue(ggml_backend_sycl_context & ctx, ggml_cgraph
         return 0;
     }
 
-    int     idxs[31];
-    ggml_op ops_ext[31];
-    int     outs[8];
+    int     idxs[48];
+    ggml_op ops_ext[48];
+    int     outs[16];
     int     n_sub = 0;
     int     n_out = 0;
     for (int j = 0; j < n; ++j) {
@@ -1168,11 +1169,12 @@ int ggml_sycl_try_fuse_gdn_prologue(ggml_backend_sycl_context & ctx, ggml_cgraph
         const bool          is_store = t->op == GGML_OP_CPY;
         const bool          is_view  = t->op == GGML_OP_VIEW &&
             (t->view_src == gdn || t->view_src == nd[3] || t->view_src == nd[6] ||
-             t->view_src == nd[7] || t->view_src == nd[8]);
+             t->view_src == nd[7] || t->view_src == nd[8] ||
+             t->view_src == k || t->view_src == v);
         if (!is_store && !is_view) {
             continue;
         }
-        if (n_sub == 31 || n_out == 8) {
+        if (n_sub == 48 || n_out == 16) {
             return 0;
         }
         idxs[n_sub]      = j;
@@ -1201,8 +1203,13 @@ int ggml_sycl_try_fuse_gdn_prologue(ggml_backend_sycl_context & ctx, ggml_cgraph
     pro.eps      = ggml_get_op_params_f32(nd[0], 0);
     pro.qk_scale = ggml_get_op_params_f32(nd[1], 0);
 
-    // Try fusing trailing rms_norm + mul(norm_w) + silu/sigmoid(gate) + mul into single-token ESIMD GDN.
-    if (n_tokens == 1 && n_seqs == 1 && g_ggml_sycl_enable_esimd && gdn->src[6] == nullptr &&
+    // Try fusing trailing rms_norm + mul(norm_w) + silu/sigmoid(gate) + mul into ESIMD GDN.
+    const bool replay_ok = gdn->src[6] == nullptr ||
+        (gdn->src[7] != nullptr && gdn->src[8] != nullptr && gdn->src[9] != nullptr &&
+         gdn->src[9]->type == GGML_TYPE_I32 &&
+         (uintptr_t) gdn->src[6]->data % 16 == 0 &&
+         gdn->src[6]->nb[1] % 16 == 0 && gdn->src[6]->nb[2] % 16 == 0 && gdn->src[6]->nb[3] % 16 == 0);
+    if (g_ggml_sycl_enable_esimd && replay_ok &&
             (uintptr_t) cache.data % 16 == 0 && (uintptr_t) gdn->src[5]->data % 16 == 0 &&
             cache.slot_stride * ggml_type_size(cache.state_type) % 16 == 0) {
         const int j0 = i + n + skip;
@@ -1219,17 +1226,21 @@ int ggml_sycl_try_fuse_gdn_prologue(ggml_backend_sycl_context & ctx, ggml_cgraph
             const ggml_tensor * gate   = unary->src[0];
             const bool gdn_view_ok = x_norm == gdn ||
                 (x_norm->op == GGML_OP_VIEW && x_norm->view_src == gdn && x_norm->view_offs == 0 &&
-                 x_norm->ne[0] == S_v && x_norm->ne[1] == H && x_norm->ne[2] == 1 && x_norm->ne[3] == 1 &&
-                 x_norm->nb[0] == sizeof(float) && x_norm->nb[1] == S_v * sizeof(float));
+                 x_norm->ne[0] == S_v && x_norm->ne[1] == H &&
+                 x_norm->ne[2] == n_tokens && x_norm->ne[3] == n_seqs &&
+                 x_norm->nb[0] == sizeof(float) && x_norm->nb[1] == S_v * sizeof(float) &&
+                 (n_tokens == 1 || x_norm->nb[2] == S_v * H * sizeof(float)) &&
+                 (n_seqs == 1 || x_norm->nb[3] == S_v * H * n_tokens * sizeof(float)));
             bool pre_views_ok = gdn_view_ok && norm_w != nullptr && norm_w != rms && gate != rms && gate != mul_w &&
                 sycl_other_src(f_dst, mul_w) == unary &&
                 norm_w->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32 && f_dst->type == GGML_TYPE_F32 &&
                 ggml_is_contiguous(f_dst) && f_dst->ne[0] == S_v && f_dst->ne[1] == H &&
-                f_dst->ne[2] == 1 && f_dst->ne[3] == 1 &&
+                f_dst->ne[2] == n_tokens && f_dst->ne[3] == n_seqs &&
                 norm_w->ne[0] == S_v && (norm_w->ne[1] == 1 || norm_w->ne[1] == H) &&
                 norm_w->ne[2] == 1 && norm_w->ne[3] == 1 && norm_w->nb[0] == sizeof(float) &&
-                gate->ne[0] == S_v && gate->ne[1] == H && gate->ne[2] == 1 && gate->ne[3] == 1 &&
-                gate->nb[0] == sizeof(float);
+                gate->ne[0] == S_v && gate->ne[1] == H && gate->ne[2] == n_tokens && gate->ne[3] == n_seqs &&
+                gate->nb[0] == sizeof(float) &&
+                gate->nb[1] % sizeof(float) == 0 && gate->nb[2] % sizeof(float) == 0 && gate->nb[3] % sizeof(float) == 0;
             for (int k = j0; k < j_rms && pre_views_ok; ++k) {
                 const ggml_tensor * pv = cgraph->nodes[k];
                 if (pv->view_src == gdn && pv != x_norm) {
@@ -1242,15 +1253,17 @@ int ggml_sycl_try_fuse_gdn_prologue(ggml_backend_sycl_context & ctx, ggml_cgraph
                     pre_views_ok = false;
                 }
             }
-            for (const ggml_tensor * t : { q, k, v, alpha, dt, a, beta, (const ggml_tensor *) gdn->src[5], norm_w, gate }) {
-                if (!sycl_spans_disjoint(f_dst, t)) {
+            for (const ggml_tensor * t : { q, k, v, alpha, dt, a, beta, (const ggml_tensor *) gdn->src[5],
+                     (const ggml_tensor *) gdn->src[6], (const ggml_tensor *) gdn->src[7],
+                     (const ggml_tensor *) gdn->src[8], (const ggml_tensor *) gdn->src[9], norm_w, gate }) {
+                if (t != nullptr && !sycl_spans_disjoint(f_dst, t)) {
                     pre_views_ok = false;
                 }
             }
-            if (pre_views_ok && n_sub + n_pre_views + n_norm <= 31 && n_out + n_pre_views + n_norm <= 12) {
-                int     idxs_f[31];
-                ggml_op ops_f[31];
-                int     outs_f[12];
+            if (pre_views_ok && n_sub + n_pre_views + n_norm <= 48 && n_out + n_pre_views + n_norm <= 16) {
+                int     idxs_f[48];
+                ggml_op ops_f[48];
+                int     outs_f[16];
                 int     n_sub_f = n_sub;
                 int     n_out_f = 0;
                 for (int s = 0; s < n_sub; ++s) {
@@ -1286,6 +1299,8 @@ int ggml_sycl_try_fuse_gdn_prologue(ggml_backend_sycl_context & ctx, ggml_cgraph
                     pro.norm_dst       = (float *) f_dst->data;
                     pro.norm_w_s1      = norm_w->ne[1] > 1 ? (int64_t) (norm_w->nb[1] / sizeof(float)) : 0;
                     pro.norm_g_s1      = (int64_t) (gate->nb[1] / sizeof(float));
+                    pro.norm_g_s2      = (int64_t) (gate->nb[2] / sizeof(float));
+                    pro.norm_g_s3      = (int64_t) (gate->nb[3] / sizeof(float));
 
                     ggml_sycl_op_gated_delta_net_prologue(ctx, gdn, cache, pro);
                     return n - 1 + skip + n_pre_views + n_norm;
@@ -1341,7 +1356,7 @@ void ggml_sycl_gather_gdn_prologue(ggml_cgraph * cgraph, int gdn_idx, ggml_backe
             params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(sycl_view_root(t)), gdn);
         }
         // Keep GDN inputs live until trailing rms_norm_mul_gate output when epilogue fuses.
-        for (int j = gdn_idx + 1; j < std::min(cgraph->n_nodes, gdn_idx + 16); ++j) {
+        for (int j = gdn_idx + 1; j < std::min(cgraph->n_nodes, gdn_idx + 24); ++j) {
             if (cgraph->nodes[j]->op != GGML_OP_RMS_NORM) {
                 continue;
             }
@@ -1359,7 +1374,7 @@ void ggml_sycl_gather_gdn_prologue(ggml_cgraph * cgraph, int gdn_idx, ggml_backe
                 if (norm_gate) {
                     params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(sycl_view_root(norm_gate)), gdn);
                 }
-                for (const ggml_tensor * t : { q->src[0]->src[0], k->src[0]->src[0], gdn->src[2], add->src[0], add->src[1], mul->src[1], beta->src[0], gdn->src[5] }) {
+                for (const ggml_tensor * t : { q->src[0]->src[0], k->src[0]->src[0], gdn->src[2], add->src[0], add->src[1], mul->src[1], beta->src[0], gdn->src[5], gdn->src[6], gdn->src[7], gdn->src[8], gdn->src[9] }) {
                     if (t) {
                         params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(sycl_view_root(t)), f_dst);
                     }
@@ -2129,10 +2144,10 @@ static bool sycl_match_hc_pre_from_mm(
         if (w == nullptr || act == nullptr || x == nullptr) {
             return false;
         }
-        if (w->type != GGML_TYPE_Q6_K || w->ne[0] != QK_K || w->ne[2] != 1 || w->ne[3] != 1) {
+        if ((w->type != GGML_TYPE_Q6_K && w->type != GGML_TYPE_Q8_0) || w->ne[0] != QK_K || w->ne[2] != 1 || w->ne[3] != 1) {
             return false;
         }
-        if (act->type != GGML_TYPE_F32 || act->ne[0] != QK_K || act->ne[1] < 1 || act->ne[1] > 8 ||
+        if (act->type != GGML_TYPE_F32 || act->ne[0] != QK_K || act->ne[1] < 1 || act->ne[1] > 16 ||
                 act->ne[2] != 1 || act->ne[3] != 1 || !ggml_is_contiguous(act)) {
             return false;
         }
@@ -2351,4 +2366,162 @@ int ggml_sycl_try_fuse_top_k_rows_pair(ggml_backend_sycl_context & ctx, ggml_cgr
     }
     ggml_sycl_op_top_k_rows_dual(ctx, dst_mask, dst_i32);
     return j - i;
+}
+
+static bool sycl_get_rows_lightning_indexer_eligible(const ggml_tensor * get_rows, const ggml_tensor * reshape,
+                                                   const ggml_tensor * li) {
+    if (!g_ggml_sycl_enable_fusion || !g_ggml_sycl_lightning_indexer ||
+            get_rows == nullptr || li == nullptr ||
+            get_rows->op != GGML_OP_GET_ROWS || li->op != GGML_OP_LIGHTNING_INDEXER ||
+            (get_rows->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+        return false;
+    }
+    if (reshape != nullptr) {
+        if (reshape->op != GGML_OP_RESHAPE || reshape->view_src != get_rows || reshape->view_offs != 0 ||
+                !ggml_is_contiguous(reshape) || (reshape->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+            return false;
+        }
+        if (li->src[1] != reshape) {
+            return false;
+        }
+    } else if (li->src[1] != get_rows) {
+        return false;
+    }
+
+    const ggml_tensor * k_raw = get_rows->src[0];
+    const ggml_tensor * k_idx = get_rows->src[1];
+    const ggml_tensor * q     = li->src[0];
+    const ggml_tensor * k     = li->src[1];
+    const ggml_tensor * w     = li->src[2];
+    const ggml_tensor * m     = li->src[3];
+    if (k_raw == nullptr || k_idx == nullptr || q == nullptr || k == nullptr || w == nullptr || m == nullptr) {
+        return false;
+    }
+    if (li->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 ||
+            !(m->type == GGML_TYPE_F16 || (m->type == GGML_TYPE_I32 && m->ne[0] == 2)) ||
+            k_raw->type != GGML_TYPE_Q8_0 || k_idx->type != GGML_TYPE_I32) {
+        return false;
+    }
+    if (k_raw->ne[0] != WARP_SIZE * 8 || k_raw->ne[2] != 1 || k_raw->ne[3] != 1 ||
+            k_raw->nb[0] != sizeof(block_q8_0) || k_idx->ne[2] != 1 || k_idx->ne[3] != 1 ||
+            k_idx->nb[0] != sizeof(int32_t) || k_idx->ne[0] != k->ne[2] || !ggml_is_contiguous(get_rows)) {
+        return false;
+    }
+    if (q->ne[0] != WARP_SIZE * 8 || q->nb[0] != sizeof(float) || m->nb[0] != ggml_type_size(m->type) ||
+            li->nb[0] != sizeof(float)) {
+        return false;
+    }
+    const bool aligned = reinterpret_cast<uintptr_t>(q->data) % 16 == 0 &&
+                         q->nb[1] % 16 == 0 && q->nb[2] % 16 == 0 && q->nb[3] % 16 == 0 &&
+                         reinterpret_cast<uintptr_t>(k_raw->data) % 2 == 0 && k_raw->nb[1] % 2 == 0;
+    const int64_t max_index = INT32_MAX - 128;
+    const bool shape_ok = q->ne[1] > 0 && q->ne[2] > 0 && q->ne[3] > 0 && k->ne[2] > 0 && m->ne[3] > 0 &&
+                          q->ne[1] <= max_index && q->ne[2] <= max_index && q->ne[3] <= max_index &&
+                          k->ne[2] <= max_index && m->ne[3] <= max_index;
+    const int64_t n_kv_groups = (k->ne[2] + 31) / 32;
+    const int64_t step_ok     = INT32_MAX / (4 * WARP_SIZE) / std::max<int64_t>(1, n_kv_groups) / q->ne[3];
+    if (!aligned || !shape_ok || step_ok == 0) {
+        return false;
+    }
+    return sycl_spans_disjoint(li, k_raw) && sycl_spans_disjoint(li, k_idx);
+}
+
+void ggml_sycl_gather_get_rows_lightning_indexer(ggml_cgraph * cgraph, int li_idx,
+                                                 ggml_backend_graph_optimize_params * params) {
+    if (!g_ggml_sycl_enable_fusion || !g_ggml_sycl_lightning_indexer ||
+            li_idx <= 0 || li_idx >= cgraph->n_nodes) {
+        return;
+    }
+    ggml_tensor * li = cgraph->nodes[li_idx];
+    if (li->op != GGML_OP_LIGHTNING_INDEXER || li->src[1] == nullptr) {
+        return;
+    }
+    ggml_tensor * k_view   = li->src[1];
+    ggml_tensor * reshape  = k_view->op == GGML_OP_RESHAPE ? k_view : nullptr;
+    ggml_tensor * get_rows = reshape ? reshape->view_src : k_view;
+    if (!sycl_get_rows_lightning_indexer_eligible(get_rows, reshape, li)) {
+        return;
+    }
+
+    const int lo      = std::max(0, li_idx - 64);
+    const int gr_idx  = sycl_node_idx(cgraph, get_rows, lo, li_idx);
+    if (gr_idx < 0) {
+        return;
+    }
+    const int resh_idx = reshape ? sycl_node_idx(cgraph, reshape, gr_idx + 1, li_idx) : -1;
+    if (reshape && resh_idx < 0) {
+        return;
+    }
+    if (gr_idx + (reshape ? 2 : 1) == li_idx && (!reshape || resh_idx == gr_idx + 1)) {
+        return;
+    }
+
+    for (int j = gr_idx + 1; j < cgraph->n_nodes; ++j) {
+        if (j == resh_idx || j == li_idx) {
+            continue;
+        }
+        const ggml_tensor * t = cgraph->nodes[j];
+        if (t->view_src == get_rows || (reshape && t->view_src == reshape)) {
+            return;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (t->src[s] == get_rows || (reshape && t->src[s] == reshape)) {
+                return;
+            }
+        }
+    }
+
+    std::vector<int> moved;
+    std::vector<ggml_tensor *> run;
+    moved.push_back(gr_idx);
+    run.push_back(get_rows);
+    if (reshape) {
+        moved.push_back(resh_idx);
+        run.push_back(reshape);
+    }
+    if (sycl_gather_nodes_ordered(cgraph, moved, run, li_idx)) {
+        params->add_alloc_dep(params->user_data, get_rows->src[0], li);
+        params->add_alloc_dep(params->user_data, get_rows->src[1], li);
+        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(sycl_view_root(get_rows->src[0])), li);
+        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(sycl_view_root(get_rows->src[1])), li);
+    }
+}
+
+int ggml_sycl_try_fuse_get_rows_lightning_indexer(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i) {
+    if (!g_ggml_sycl_enable_fusion || !g_ggml_sycl_lightning_indexer ||
+            i < 0 || i + 1 >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * get_rows = cgraph->nodes[i];
+    if (get_rows->op != GGML_OP_GET_ROWS || get_rows->src[0] == nullptr ||
+            get_rows->src[0]->type != GGML_TYPE_Q8_0) {
+        return 0;
+    }
+    int next = i + 1;
+    ggml_tensor * reshape = nullptr;
+    if (next < cgraph->n_nodes && cgraph->nodes[next]->op == GGML_OP_RESHAPE &&
+            cgraph->nodes[next]->view_src == get_rows) {
+        reshape = cgraph->nodes[next];
+        ++next;
+    }
+    if (next >= cgraph->n_nodes || cgraph->nodes[next]->op != GGML_OP_LIGHTNING_INDEXER) {
+        return 0;
+    }
+    ggml_tensor * li = cgraph->nodes[next];
+    if (!sycl_get_rows_lightning_indexer_eligible(get_rows, reshape, li)) {
+        return 0;
+    }
+    for (int j = next + 1; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * t = cgraph->nodes[j];
+        if (t->view_src == get_rows || (reshape && t->view_src == reshape)) {
+            return 0;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (t->src[s] == get_rows || (reshape && t->src[s] == reshape)) {
+                return 0;
+            }
+        }
+    }
+    ggml_sycl_op_lightning_indexer_indexed(ctx, li, get_rows->src[0], get_rows->src[1]);
+    return next - i;
 }

@@ -12462,14 +12462,57 @@ static void ggml_compute_forward_internal_saxpy(
     }
 }
 
+static void ggml_compute_forward_internal_dflash2_conv(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * hidden  = dst->src[0];
+    const ggml_tensor * dynamic = dst->src[1];
+    const ggml_tensor * base    = dst->src[2];
+
+    const int32_t * op_p      = (const int32_t *) (&dst->op_params[GGML_INTERNAL_OP_PARAMS]);
+    const int64_t block_size  = op_p[0];
+    const int64_t kernel_size = op_p[1];
+    const int64_t group_size  = op_p[2];
+    const int64_t side        = op_p[3];
+
+    const int64_t hidden_size = hidden->ne[0];
+    const int64_t n_tokens    = hidden->ne[1];
+    const int64_t n_groups    = hidden_size / group_size;
+    const int64_t n_taps      = std::min(kernel_size, block_size);
+
+    const float * hidden_p = (const float *) hidden->data;
+    const float * dyn_p    = (const float *) dynamic->data;
+    const float * base_p   = (const float *) base->data;
+    float *       dst_p    = (float *) dst->data;
+
+    const int64_t s_base2 = base->nb[2] / sizeof(float);
+
+    for (int64_t tok = params->ith; tok < n_tokens; tok += params->nth) {
+        const int64_t t = tok % block_size;
+        const int64_t active_taps = std::min(n_taps, t + 1);
+        float * out = dst_p + tok * hidden_size;
+        for (int64_t c = 0; c < hidden_size; ++c) {
+            const int64_t g = c / group_size;
+            float acc = 0.0f;
+            for (int64_t tap = 0; tap < active_taps; ++tap) {
+                const float w = base_p[side * s_base2 + tap * hidden_size + c] +
+                                dyn_p[((tok * 2 + side) * kernel_size + tap) * n_groups + g];
+                acc += w * hidden_p[(tok - tap) * hidden_size + c];
+            }
+            out[c] = acc;
+        }
+    }
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
     const char         * id;
     ggml_internal_op_fun fun;
 } ggml_internal_ops[] = {
-    { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
-    { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
+    { "ggml_internal_saxpy",        ggml_compute_forward_internal_saxpy        },
+    { "ggml_internal_top_k_rows",   ggml_compute_forward_top_k_rows            },
+    { "ggml_internal_dflash2_conv", ggml_compute_forward_internal_dflash2_conv },
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {
@@ -13006,9 +13049,15 @@ void ggml_compute_forward_lightning_indexer(
     for (int s = 0; s < n_stream; ++s) {
         for (int t = 0; t < n_tokens; ++t) {
             const float       *   w_row =       (float *) ((char *)   w->data + t*nbw1 +        s*nbw3);
-            const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
+            const char        *   m_ptr =                 (char *)   m->data + t*nbm1 + (s%nem3)*nbm3;
+            const ggml_fp16_t *   m_row = m->type == GGML_TYPE_F16 ? (const ggml_fp16_t *) m_ptr : nullptr;
+            const int32_t     *   m_rng = m->type == GGML_TYPE_I32 ? (const int32_t *)     m_ptr : nullptr;
             float             * dst_row =       (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
             for (int ik = ir0; ik < ir1; ++ik) {
+                if (m_rng && (ik < m_rng[0] || ik >= m_rng[1])) {
+                    dst_row[ik] = -INFINITY;
+                    continue;
+                }
                 char * k_row = (char *) k->data + ik*nbk2 + s*nbk3;
                 if (k_to_float) {
                     k_to_float(k_row, k_row_f32, n_embd);
@@ -13025,7 +13074,7 @@ void ggml_compute_forward_lightning_indexer(
                     score += MAX(qk, 0.0f) * w_row[h];
                 }
                 // apply mask
-                dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
+                dst_row[ik] = m_rng ? score : (score + GGML_CPU_FP16_TO_FP32(m_row[ik]));
             }
         }
     }

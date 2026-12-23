@@ -1129,10 +1129,34 @@ static void reorder_mul_mat_vec_q8_0_q8_1_sycl_switch_ncols(
                 reorder_mul_mat_vec_q8_0_q8_1_sycl_ncols<4, 1>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream);
             }
             break;
-        case 5: reorder_mul_mat_vec_q8_0_q8_1_sycl_ncols<5>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream); break;
-        case 6: reorder_mul_mat_vec_q8_0_q8_1_sycl_ncols<6>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream); break;
-        case 7: reorder_mul_mat_vec_q8_0_q8_1_sycl_ncols<7>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream); break;
-        case 8: reorder_mul_mat_vec_q8_0_q8_1_sycl_ncols<8>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream); break;
+        case 5:
+            if (nrows >= 512) {
+                reorder_mul_mat_vec_q8_0_q8_1_sycl_ncols<5, 2>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream);
+            } else {
+                reorder_mul_mat_vec_q8_0_q8_1_sycl_ncols<5, 1>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream);
+            }
+            break;
+        case 6:
+            if (nrows >= 512) {
+                reorder_mul_mat_vec_q8_0_q8_1_sycl_ncols<6, 2>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream);
+            } else {
+                reorder_mul_mat_vec_q8_0_q8_1_sycl_ncols<6, 1>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream);
+            }
+            break;
+        case 7:
+            if (nrows >= 512) {
+                reorder_mul_mat_vec_q8_0_q8_1_sycl_ncols<7, 2>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream);
+            } else {
+                reorder_mul_mat_vec_q8_0_q8_1_sycl_ncols<7, 1>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream);
+            }
+            break;
+        case 8:
+            if (nrows >= 512) {
+                reorder_mul_mat_vec_q8_0_q8_1_sycl_ncols<8, 2>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream);
+            } else {
+                reorder_mul_mat_vec_q8_0_q8_1_sycl_ncols<8, 1>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream);
+            }
+            break;
         default: GGML_ABORT("unsupported ncols_dst=%d for Q8_0 reorder multi-col MMVQ", ncols_dst);
     }
 }
@@ -1509,7 +1533,7 @@ static void reorder_mul_mat_vec_q4_k_q8_1_sycl_ncols(
         const int ncols, const int nrows,
         const int stride_col_y_bytes, const int stride_col_dst,
         dpct::queue_ptr stream) {
-    constexpr int rows_per_sg = ncols_dst >= 3 && ncols_dst <= 4 ? 2 : 1;
+    constexpr int rows_per_sg = ncols_dst >= 3 && ncols_dst <= 8 ? 2 : 1;
     reorder_mul_mat_vec_q4_k_q8_1_sycl_ncols_impl<ncols_dst, rows_per_sg>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream);
 }
 
@@ -2185,13 +2209,13 @@ static bool ggml_sycl_mul_mat_vec_q_xmx(int                 device,
         !extra->optimized_feature.reorder) {
         return false;
     }
-    if (src1_ncols <= MMVQ_MAX_BATCH_SIZE && row_diff < 512) {
+    if ((src1_ncols <= 4 && row_diff < 512) || row_diff < 256) {
         return false;
     }
-    if (src0->type == GGML_TYPE_Q8_0 && src1_ncols <= MMVQ_MAX_BATCH_SIZE && src0->ne[0] < 4 * QK_K) {
+    if (src0->type == GGML_TYPE_Q8_0 && src1_ncols <= 4 && src0->ne[0] < 4 * QK_K) {
         return false;
     }
-    if (src0->type == GGML_TYPE_Q6_K && src1_ncols <= MMVQ_MAX_BATCH_SIZE && row_diff >= 32768) {
+    if (src0->type == GGML_TYPE_Q6_K && src1_ncols <= 4 && row_diff >= 32768) {
         return false;
     }
     if (src1_ncols < ggml_sycl_xmx_min_cols(src0->type) || src1_ncols > g_ggml_sycl_xmx_max_cols) {
@@ -2204,9 +2228,9 @@ static bool ggml_sycl_mul_mat_vec_q_xmx(int                 device,
         return false;
     }
 
-    // rows under 64 bytes use the variant without 2D block loads, it is not built for the widest tile
+    // rows under 64 bytes use the variant without 2D block loads, it is not built for the wide tile (32/64)
     const bool short_rows = ne00 < 4 * QK_K;
-    if (short_rows && src1_ncols > 8) {
+    if (short_rows && src1_ncols > 16) {
         return false;
     }
 
@@ -2247,9 +2271,9 @@ bool ggml_sycl_mul_mat_vec_q_glu_xmx(int              device,
         (uintptr_t) vy % 64 != 0 || stride_col_y_bytes % 16 != 0) {
         return false;
     }
-    // rows under 64 bytes use the variant without 2D block loads, it is not built for the wide tiles
+    // rows under 64 bytes use the variant without 2D block loads, it is not built for the wide tiles (32/64)
     const bool short_rows = ncols < 4 * QK_K;
-    if (short_rows && ncols_dst > 8) {
+    if (short_rows && ncols_dst > 16) {
         return false;
     }
     return ggml_sycl_mul_mat_vec_q_xmx_type(src0_type, short_rows, vx, vgate, (const char *) vy, dst, ncols, nrows,
@@ -3785,7 +3809,8 @@ bool ggml_sycl_mul_mat_vec_q_id_reorder(
                 expert_weight_stride, dst_row_stride, dst_token_stride, src1_row_stride, src1_token_stride, ids_token_stride, stream);
             return true;
         case GGML_TYPE_IQ4_XS:
-            if (dedup != nullptr && n_tokens >= 2 && n_tokens <= MMVQ_MAX_BATCH_SIZE) {
+            if (dedup != nullptr && n_tokens >= 2 && n_tokens <= MMVQ_MAX_BATCH_SIZE &&
+                (((uintptr_t) vx_base | expert_weight_stride) & 15u) == 0) {
                 constexpr int        rows_per_sg = 2;
                 constexpr int        mmv_y       = 4;
                 const int            block_num_y = ceil_div(nrows, mmv_y * rows_per_sg);
@@ -4052,18 +4077,22 @@ __dpct_inline__ static void mul_mat_vec_q_id_glu_reorder_iq4xs_dedup_m(
         const bool valid = i < blocks_per_row;
         const int  iby   = valid ? (i * block_type::block_to_q8_1_ratio()) : 0;
 
-        float       d8_m[M];
-        const int * u0_m[M];
+        float      d8_m[M];
+        sycl::int4 u0_m[M];
+        sycl::int4 u1_m[M];
 #pragma unroll
         for (int m = 0; m < M; ++m) {
             if (valid) {
                 const char *        vy             = (const char *) vy_base + (size_t) slot.tok[m] * src1_token_stride + (size_t) slot.slot[m] * src1_row_stride;
                 const int8_t *      q8_1_quant_ptr = (const int8_t *) vy + iby * QK8_1;
                 const sycl::half2 * q8_1_ds_ptr    = (const sycl::half2 *) ((const char *) vy + ncols + iby * sizeof(sycl::half2));
-                u0_m[m] = reinterpret_cast<const int *>(q8_1_quant_ptr + ib32 * QK8_1);
+                const sycl::int4 *  u_ptr          = reinterpret_cast<const sycl::int4 *>(q8_1_quant_ptr + ib32 * QK8_1);
+                u0_m[m] = u_ptr[0];
+                u1_m[m] = u_ptr[1];
                 d8_m[m] = (float) q8_1_ds_ptr[ib32][0];
             } else {
-                u0_m[m] = nullptr;
+                u0_m[m] = sycl::int4(0);
+                u1_m[m] = sycl::int4(0);
                 d8_m[m] = 0.0f;
             }
         }
@@ -4105,7 +4134,7 @@ __dpct_inline__ static void mul_mat_vec_q_id_glu_reorder_iq4xs_dedup_m(
                     iq4nl_codes_to_int8_pair(qg[j], vg1, vg2);
 #pragma unroll
                     for (int m = 0; m < M; ++m) {
-                        sg_acc[m] = dpct::dp4a(vg2, u0_m[m][j + 4], dpct::dp4a(vg1, u0_m[m][j], sg_acc[m]));
+                        sg_acc[m] = dpct::dp4a(vg2, u1_m[m][j], dpct::dp4a(vg1, u0_m[m][j], sg_acc[m]));
                     }
                 }
 #pragma unroll
@@ -4127,7 +4156,7 @@ __dpct_inline__ static void mul_mat_vec_q_id_glu_reorder_iq4xs_dedup_m(
                     iq4nl_codes_to_int8_pair(qu[j], vu1, vu2);
 #pragma unroll
                     for (int m = 0; m < M; ++m) {
-                        su_acc[m] = dpct::dp4a(vu2, u0_m[m][j + 4], dpct::dp4a(vu1, u0_m[m][j], su_acc[m]));
+                        su_acc[m] = dpct::dp4a(vu2, u1_m[m][j], dpct::dp4a(vu1, u0_m[m][j], su_acc[m]));
                     }
                 }
 #pragma unroll

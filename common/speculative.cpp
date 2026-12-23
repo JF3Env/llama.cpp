@@ -83,7 +83,8 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
     {"ngram-mod",      COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
-    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE}
+    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE},
+    {"ngram-suffix",   COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX}
 };
 
 static std::string common_speculative_get_devices_str(const std::vector<ggml_backend_dev_t> & devices) {
@@ -479,6 +480,243 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
     void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
         // noop
+    }
+};
+
+// Online O(1)-amortized Suffix Automaton (SAM) for up to 400k+ context tokens.
+// Uses ~32 B/state (2 inline edges + flat overflow edge pool) for ~26 MB host RAM at 400k.
+struct common_speculative_impl_ngram_suffix final : public common_speculative_impl {
+    common_params_speculative_ngram_suffix params;
+
+    struct sam_edge {
+        llama_token tok  = -1;
+        int32_t     next = -1;
+        int32_t     link = -1;
+    };
+
+    struct sam_state {
+        int32_t     link       = -1;
+        int32_t     len        = 0;
+        int32_t     end_pos    = -1;
+        int32_t     ext_head   = -1;
+        llama_token k0         = -1;
+        int32_t     v0         = -1;
+        llama_token k1         = -1;
+        int32_t     v1         = -1;
+    };
+
+    struct seq_sam {
+        std::vector<llama_token> tokens;
+        std::vector<sam_state>   states;
+        std::vector<sam_edge>    edges;
+        int32_t                  last = 0;
+
+        seq_sam() { reset(); }
+
+        void reset() {
+            tokens.clear();
+            states.clear();
+            edges.clear();
+            states.push_back(sam_state{});
+            last = 0;
+        }
+
+        int32_t get_next(int32_t s, llama_token c) const {
+            const sam_state & st = states[s];
+            if (st.k0 == c) {
+                return st.v0;
+            }
+            if (st.k1 == c) {
+                return st.v1;
+            }
+            for (int32_t e = st.ext_head; e >= 0; e = edges[e].link) {
+                if (edges[e].tok == c) {
+                    return edges[e].next;
+                }
+            }
+            return -1;
+        }
+
+        void set_next(int32_t s, llama_token c, int32_t nxt) {
+            sam_state & st = states[s];
+            if (st.k0 == c || st.v0 < 0) {
+                st.k0 = c;
+                st.v0 = nxt;
+                return;
+            }
+            if (st.k1 == c || st.v1 < 0) {
+                st.k1 = c;
+                st.v1 = nxt;
+                return;
+            }
+            for (int32_t e = st.ext_head; e >= 0; e = edges[e].link) {
+                if (edges[e].tok == c) {
+                    edges[e].next = nxt;
+                    return;
+                }
+            }
+            const int32_t e = (int32_t) edges.size();
+            edges.push_back({ c, nxt, st.ext_head });
+            st.ext_head = e;
+        }
+
+        int32_t clone_state(int32_t q, int32_t new_len) {
+            const int32_t clone = (int32_t) states.size();
+            sam_state cp = states[q];
+            cp.len      = new_len;
+            cp.ext_head = -1;
+            const int32_t q_ext = states[q].ext_head;
+            states.push_back(cp);
+
+            int32_t tail = -1;
+            for (int32_t e = q_ext; e >= 0; e = edges[e].link) {
+                const int32_t ne = (int32_t) edges.size();
+                edges.push_back({ edges[e].tok, edges[e].next, -1 });
+                if (tail < 0) {
+                    states[clone].ext_head = ne;
+                } else {
+                    edges[tail].link = ne;
+                }
+                tail = ne;
+            }
+            return clone;
+        }
+
+        void extend(llama_token c) {
+            const int32_t pos = (int32_t) tokens.size();
+            tokens.push_back(c);
+
+            const int32_t cur = (int32_t) states.size();
+            sam_state st;
+            st.len     = states[last].len + 1;
+            st.end_pos = pos;
+            states.push_back(st);
+
+            int32_t p = last;
+            while (p >= 0 && get_next(p, c) < 0) {
+                set_next(p, c, cur);
+                p = states[p].link;
+            }
+            if (p < 0) {
+                states[cur].link = 0;
+            } else {
+                const int32_t q = get_next(p, c);
+                if (states[p].len + 1 == states[q].len) {
+                    states[cur].link = q;
+                } else {
+                    const int32_t clone = clone_state(q, states[p].len + 1);
+                    while (p >= 0 && get_next(p, c) == q) {
+                        set_next(p, c, clone);
+                        p = states[p].link;
+                    }
+                    states[q].link   = clone;
+                    states[cur].link = clone;
+                }
+            }
+            last = cur;
+        }
+
+        void sync(const llama_tokens & prompt) {
+            size_t lcp = 0;
+            const size_t n_common = std::min(tokens.size(), prompt.size());
+            while (lcp < n_common && tokens[lcp] == prompt[lcp]) {
+                ++lcp;
+            }
+            if (lcp < tokens.size()) {
+                reset();
+                lcp = 0;
+            }
+            if (prompt.size() > tokens.size()) {
+                states.reserve(std::max(states.capacity(), prompt.size() * 2 + 16));
+                edges.reserve(std::max(edges.capacity(), prompt.size() * 2 + 16));
+                tokens.reserve(prompt.size() + 64);
+                for (size_t i = lcp; i < prompt.size(); ++i) {
+                    extend(prompt[i]);
+                }
+            }
+        }
+    };
+
+    std::vector<seq_sam> sams;
+
+    common_speculative_impl_ngram_suffix(const common_params_speculative & params, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX, n_seq, params.ngram_suffix.n_max)
+        , params(params.ngram_suffix)
+        , sams(n_seq) {}
+
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            sams[seq_id].reset();
+            sams[seq_id].sync(prompt);
+        }
+    }
+
+    bool process(const common_batch & /*batch*/) override {
+        return true;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        assert(dparams.size() == n_seq);
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting || dp.prompt == nullptr) {
+                continue;
+            }
+
+            const int32_t limit = dp.n_max > 0 ? std::min(params.n_max, dp.n_max) : params.n_max;
+            if (limit <= 0 || params.n_min <= 0) {
+                continue;
+            }
+
+            auto & sam = sams[seq_id];
+            sam.sync(*dp.prompt);
+            if ((int32_t) sam.tokens.size() < params.n_min) {
+                continue;
+            }
+
+            const int32_t H = (int32_t) sam.tokens.size();
+            const int32_t w = std::min(H, std::max(1, params.n_match - 1));
+            int32_t st  = 0;
+            int32_t len = 0;
+            auto step = [&](llama_token tok) {
+                while (st > 0 && sam.get_next(st, tok) < 0) {
+                    st  = sam.states[st].link;
+                    len = sam.states[st].len;
+                }
+                const int32_t nx = sam.get_next(st, tok);
+                if (nx >= 0) {
+                    st = nx;
+                    ++len;
+                }
+            };
+            for (int32_t i = H - w; i < H; ++i) {
+                step(sam.tokens[i]);
+            }
+            step(dp.id_last);
+
+            while (st > 0 && (sam.states[st].end_pos < 0 || sam.states[st].end_pos + 1 >= H)) {
+                st  = sam.states[st].link;
+                len = std::min(len, sam.states[st].len);
+            }
+            if (st <= 0 || len < params.n_min) {
+                continue;
+            }
+
+            const int32_t start = sam.states[st].end_pos + 1;
+            const int32_t avail = std::min(limit, H - start);
+            if (avail <= 0) {
+                continue;
+            }
+            auto & result = *dp.result;
+            result.reserve(avail);
+            for (int32_t i = 0; i < avail; ++i) {
+                result.push_back(sam.tokens[start + i]);
+            }
+        }
+    }
+
+    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
     }
 };
 
@@ -1247,6 +1485,63 @@ public:
         auto * ctx_dft = this->params.ctx_dft;
 
         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
+
+        // Coalesce multi-sequence device-feature injection into a single ctx_dft decode when it fits one ubatch.
+        if (use_dev_features && n_seq > 1 && this->type != COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) {
+            std::vector<int32_t> start_offsets(n_seq, 0);
+            int32_t total_inject = 0;
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_batch_beg[seq_id] < 0) {
+                    continue;
+                }
+                const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
+                const bool pos_pinned = batch_in.tokens[i_batch_beg[seq_id]].pos[0] == batch_in.tokens[i_batch_end[seq_id]].pos[0];
+                if (has_embeddings && n_rows > 1 && pos_pinned) {
+                    start_offsets[seq_id] = n_rows;
+                    continue;
+                }
+                int32_t start_offset = 0;
+                if (swa_bound > 0) {
+                    const llama_pos pos_max = batch_in.tokens[i_batch_end[seq_id]].pos[0];
+                    start_offset = n_rows;
+                    while (start_offset > 0 &&
+                            (int64_t) pos_max - (int64_t) batch_in.tokens[i_batch_beg[seq_id] + start_offset - 1].pos[0] < swa_bound) {
+                        --start_offset;
+                    }
+                    if (start_offset > 0) {
+                        const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0];
+                        const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+                        if (p_last >= 0 && p_first != p_last + 1) {
+                            llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                        }
+                    }
+                }
+                start_offsets[seq_id] = start_offset;
+                total_inject += n_rows - start_offset;
+            }
+            if (total_inject > 0 && total_inject <= n_ubatch) {
+                batch_inject.clear();
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    if (i_batch_beg[seq_id] < 0) {
+                        continue;
+                    }
+                    const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
+                    for (int32_t i = start_offsets[seq_id]; i < n_rows; ++i) {
+                        const int32_t   row        = i_batch_beg[seq_id] + i;
+                        const llama_pos p          = batch_in.tokens[row].pos[0];
+                        const llama_pos pos_arr[4] = { p, p, p, 0 };
+                        batch_inject.add_embd_row(row, pos_arr, seq_id, false);
+                    }
+                }
+                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+                if (rc != 0) {
+                    LOG_ERR("%s: batched llama_process(ctx_dft) failed rc=%d (n_tokens=%d)\n",
+                            __func__, rc, (int) total_inject);
+                    return false;
+                }
+                return true;
+            }
+        }
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_beg[seq_id] < 0) {
@@ -2750,13 +3045,14 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
             sinfo.i_last = cur_len - n;
         }
 
-        result.resize(n + params.n_max);
+        const int n_draft_limit = dparams.n_max > 0 ? std::min(params.n_max, dparams.n_max) : params.n_max;
+        result.resize(n + n_draft_limit);
         for (size_t i = 0; i < n - 1; ++i) {
             result[i] = prompt.at(cur_len - n + 1 + i);
         }
         result[n - 1] = dparams.id_last;
 
-        for (int i = 0; i < params.n_max; ++i) {
+        for (int i = 0; i < n_draft_limit; ++i) {
             const llama_token token = mod.get(result.data() + i);
             if (token == common_ngram_mod::EMPTY) {
                 if (i < params.n_min) {
@@ -3009,7 +3305,7 @@ static void common_speculative_extend_suffix_ngram(
         int32_t              max_ext) {
     constexpr int32_t n_key    = 8;
     constexpr int32_t step     = 4;
-    constexpr int64_t n_window = 4096; // history tokens to search
+    constexpr int64_t n_window = 409600; // history tokens to search
 
     const int32_t cur_len = (int32_t) result.size();
     const int32_t room    = std::min(max_ext, max_total - cur_len);
@@ -3105,6 +3401,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:      return "ngram-mod";
         case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:    return "ngram-cache";
+        case COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX:   return "ngram-suffix";
         default:                                     return "unknown";
     }
 }
@@ -3208,6 +3505,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
                 n_max = std::max(n_max, (int32_t) 8);
+                break;
+            case COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX:
+                n_max = std::max(n_max, std::max(0, spec->ngram_suffix.n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_NONE:
             case COMMON_SPECULATIVE_TYPE_COUNT:
@@ -3415,6 +3715,10 @@ common_speculative_init_result::common_speculative_init_result(
     //       the extra memory for small models is likely negligible?
     cparams.n_rs_seq  = 0;
     cparams.ctx_other = ctx_tgt;
+    if (has_draft && params.speculative.types.end() != std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)) {
+        const uint32_t max_dft_out = std::max<uint32_t>(16u, (uint32_t) (std::max(1, params.speculative.draft.n_max) + 1) * std::max<uint32_t>(1u, cparams.n_seq_max));
+        cparams.n_outputs_max = std::min(cparams.n_batch, std::max<uint32_t>(max_dft_out, 32u));
+    }
 
     std::string model_path;
     if (has_draft) {
@@ -3499,10 +3803,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
@@ -3614,6 +3919,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 impls.push_back(create_state_ngram_cache(config, n_seq));
                 break;
             }
+            case COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX: {
+                impls.push_back(std::make_unique<common_speculative_impl_ngram_suffix>(config.params, n_seq));
+                break;
+            }
             default:
                 break;
         }
@@ -3633,6 +3942,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
             case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX:
                 return false;
             default:
                 return true;
