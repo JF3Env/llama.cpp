@@ -4,6 +4,8 @@ This is the project's running record of defects, hardware/OS/toolchain constrain
 It uses a one-file-per-entry ledger layout (`docs/DEFECTS.md` index + one file per entry at `docs/defects/DEF-<NNN>.md`, with no non-entry files inside `docs/defects/`).
 Entries are never deleted. A status changes only with measured evidence.
 
+This ledger covers the CUDA work only. Results and failed attempts of the SYCL backend on the Intel Arc Pro B70 are in [bibliography/STATUS.md](bibliography/STATUS.md), and the lessons of both are in [PLAYBOOK.md](PLAYBOOK.md).
+
 Status values:
 
 - `OPEN`: found, not fixed.
