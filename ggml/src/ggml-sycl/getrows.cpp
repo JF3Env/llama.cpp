@@ -18,7 +18,7 @@
 #include <algorithm>
 #include <limits>
 
-template<int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
+template<int qk, int qr, dequantize_kernel_float2_t dequantize_kernel, typename dst_t>
 static void k_get_rows(
             const void * src0, const int32_t * src1, dst_t * dst,
             int64_t ne00, /*int64_t ne01, int64_t ne02, int64_t ne03,*/
@@ -55,7 +55,7 @@ static void k_get_rows(
     const int y_offset = qr == 1 ? 1 : qk/2;
 
     // dequantize
-    dfloat2 v;
+    sycl::float2 v;
     dequantize_kernel(src0_row, ib, iqs, v);
 
     dst_row[iybs + iqs + 0] = v.x();
@@ -138,7 +138,7 @@ static void k_get_rows_float(
 }
 
 // src0 is in reorder layout: all qs of the tensor, then all d
-template<int qk, int qr, dequantize_kernel_t_reorder dequantize_kernel, typename dst_t>
+template<int qk, int qr, dequantize_kernel_float2_t_reorder dequantize_kernel, typename dst_t>
 static void k_get_rows_reorder(
             const void * src0_qs, const void * src0_d, const int32_t * src1, dst_t * dst,
             int64_t ne00, int64_t ne12,
@@ -171,7 +171,7 @@ static void k_get_rows_reorder(
     const int iybs = i00 - i00%qk;
     const int y_offset = qr == 1 ? 1 : qk/2;
 
-    dfloat2 v;
+    sycl::float2 v;
     dequantize_kernel(src0_d, ib, src0_qs, ib*(qk/qr) + iqs, v);
 
     dst_row[iybs + iqs + 0] = v.x();
@@ -189,7 +189,7 @@ static void get_rows_launch_chunked(int64_t ne1112, int64_t ne10, int64_t block_
     }
 }
 
-template <int qk, int qr, dequantize_kernel_t dq>
+template <int qk, int qr, dequantize_kernel_float2_t dq>
 static void get_rows_sycl(ggml_backend_sycl_context & ctx, const ggml_tensor *src0, const ggml_tensor *src1,
                           ggml_tensor *dst, const void *src0_dd,
                           const int32_t *src1_dd, float *dst_dd,
@@ -226,7 +226,7 @@ static void get_rows_sycl(ggml_backend_sycl_context & ctx, const ggml_tensor *sr
     GGML_UNUSED(ctx);
 }
 
-template <int qk, int qr, dequantize_kernel_t_reorder dq>
+template <int qk, int qr, dequantize_kernel_float2_t_reorder dq>
 static void get_rows_sycl_reorder(const ggml_tensor *src0, const ggml_tensor *src1,
                                   ggml_tensor *dst, const void *src0_dd,
                                   const int32_t *src1_dd, float *dst_dd,
