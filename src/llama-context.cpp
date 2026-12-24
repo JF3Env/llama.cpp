@@ -1633,8 +1633,7 @@ float * llama_context::get_sampled_logits_ith(int32_t idx) {
         if ((size_t) row >= sampling.logits_count.size() || sampling.logits_count[row] == 0) {
             return nullptr;
         }
-        const size_t stride = sampling.top_k_stride > 0 ? sampling.top_k_stride : (size_t) model.vocab.n_tokens();
-        return sampling.logits.data + row*stride;
+        return sampling.logits.data + row*model.vocab.n_tokens();
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: invalid backend sampled logits id %d, reason: %s\n", __func__, idx, err.what());
         return nullptr;
@@ -1649,8 +1648,7 @@ const llama_token * llama_context::get_sampled_candidates_ith(int32_t idx) {
         if (sampling.candidates.has_data() &&
             (size_t) row < sampling.candidates_count.size() &&
             sampling.candidates_count[row] > 0) {
-            const size_t stride = sampling.top_k_stride > 0 ? sampling.top_k_stride : (size_t) model.vocab.n_tokens();
-            return sampling.candidates.data + row*stride;
+            return sampling.candidates.data + row*model.vocab.n_tokens();
         }
     } catch (const std::exception & err) {
         // fallback to full vocab list
@@ -2573,6 +2571,27 @@ static void copy_tensor_async_rows(
     }
 }
 
+// copy the rows of a 2D tensor to the rows of dst, which are stride elements apart
+template<typename T>
+static void copy_tensor_async_2d(
+    ggml_tensor * tensor,
+    const buffer_view<T> & dst,
+    size_t stride,
+    uint32_t row_offset,
+    ggml_backend_sched_t sched,
+    std::vector<uint32_t> & counts) {
+    const size_t n_elements = tensor->ne[0];
+    const size_t n_rows     = tensor->ne[1];
+    GGML_ASSERT(ggml_is_contiguous(tensor) && ggml_is_matrix(tensor));
+    GGML_ASSERT(n_elements <= stride && (row_offset + n_rows) * stride <= dst.size);
+    GGML_ASSERT(row_offset + n_rows <= counts.size());
+
+    ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched, tensor);
+    ggml_backend_tensor_get_2d_async(backend, tensor, dst.data + row_offset * stride, 0,
+            n_elements * sizeof(T), n_rows, tensor->nb[1], stride * sizeof(T));
+    std::fill_n(counts.begin() + row_offset, n_rows, (uint32_t) n_elements);
+}
+
 static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_seq_id, llama_sampler *> & samplers) {
     for (uint32_t i = 0; i < ubatch.n_tokens; i++) {
         if (!ubatch.output[i]) {
@@ -2833,8 +2852,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
-    sampling.top_k_stride = 0;
-
     do {
         const auto & ubatch = mctx->get_ubatch();
 
@@ -3019,37 +3036,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         if (has_samplers) {
-            if (res->t_sampled_2d != nullptr && n_outputs > 0) {
-                ggml_backend_t backend_2d = ggml_backend_sched_get_tensor_backend(get_active_sched(), res->t_sampled_2d);
-                GGML_ASSERT(backend_2d != nullptr);
+            const auto stride = n_vocab;
+
+            // async copy the sampling data from the backend to the host
+            if (res->t_sampled_2d) {
+                GGML_ASSERT(ggml_nelements(res->t_sampled_2d) == n_outputs);
                 GGML_ASSERT((size_t) (n_outputs_prev + n_outputs) <= sampling.sampled.size);
-                ggml_backend_tensor_get_async(backend_2d, res->t_sampled_2d, sampling.sampled.data + n_outputs_prev, 0, (size_t) n_outputs * sizeof(llama_token));
-            } else if (res->t_top_k_logits != nullptr && res->t_top_k_ids != nullptr && n_outputs > 0) {
-                const size_t k = (size_t) res->t_top_k_logits->ne[0];
-                GGML_ASSERT(res->t_top_k_logits->ne[1] == n_outputs);
-                GGML_ASSERT(res->t_top_k_ids->ne[0] == (int64_t) k && res->t_top_k_ids->ne[1] == n_outputs);
-                if (sampling.top_k_stride == 0) {
-                    sampling.top_k_stride = k;
-                }
-                GGML_ASSERT(sampling.top_k_stride == k);
-                GGML_ASSERT((size_t) (n_outputs_prev + n_outputs) * k <= sampling.logits.size);
-                GGML_ASSERT((size_t) (n_outputs_prev + n_outputs) * k <= sampling.candidates.size);
-
-                ggml_backend_t backend_vals = ggml_backend_sched_get_tensor_backend(get_active_sched(), res->t_top_k_logits);
-                ggml_backend_t backend_ids  = ggml_backend_sched_get_tensor_backend(get_active_sched(), res->t_top_k_ids);
-                GGML_ASSERT(backend_vals != nullptr && backend_ids != nullptr);
-
-                ggml_backend_tensor_get_async(backend_vals, res->t_top_k_logits, sampling.logits.data     + (size_t) n_outputs_prev * k, 0, (size_t) n_outputs * k * sizeof(float));
-                ggml_backend_tensor_get_async(backend_ids,  res->t_top_k_ids,    sampling.candidates.data + (size_t) n_outputs_prev * k, 0, (size_t) n_outputs * k * sizeof(llama_token));
-
-                for (int32_t r = 0; r < (int32_t) n_outputs; ++r) {
-                    sampling.logits_count    [n_outputs_prev + r] = (uint32_t) k;
-                    sampling.candidates_count[n_outputs_prev + r] = (uint32_t) k;
-                }
+                ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(get_active_sched(), res->t_sampled_2d);
+                ggml_backend_tensor_get_async(backend_res, res->t_sampled_2d, sampling.sampled.data + n_outputs_prev, 0, n_outputs*sizeof(llama_token));
+            } else if (res->t_top_k_ids) {
+                GGML_ASSERT(res->t_top_k_ids->ne[1] == n_outputs);
+                copy_tensor_async_2d(res->t_top_k_logits, sampling.logits,     stride, n_outputs_prev, get_active_sched(), sampling.logits_count);
+                copy_tensor_async_2d(res->t_top_k_ids,    sampling.candidates, stride, n_outputs_prev, get_active_sched(), sampling.candidates_count);
             } else {
-                const auto stride = n_vocab;
-
-                // async copy the sampling data from the backend to the host
                 copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, get_active_sched());
                 copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, get_active_sched(), &sampling.logits_count);
                 copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, get_active_sched(), &sampling.probs_count);
@@ -3388,21 +3387,14 @@ void llama_context::output_reorder() {
             assert(sampling.probs_count.size() > 0);
             assert(sampling.candidates_count.size() > 0);
 
-            const size_t l_stride = sampling.top_k_stride > 0 ? sampling.top_k_stride : (size_t) n_vocab;
-
-            for (uint64_t k = 0; k < l_stride; ++k) {
-                std::swap(sampling.logits.data[i0*l_stride + k], sampling.logits.data[i1*l_stride + k]);
-            }
-
-            if (sampling.top_k_stride == 0) {
-                for (uint64_t k = 0; k < n_vocab; ++k) {
-                    std::swap(sampling.probs.data[i0*n_vocab + k], sampling.probs.data[i1*n_vocab + k]);
-                }
-            }
-
-            for (uint64_t k = 0; k < l_stride; ++k) {
-                std::swap(sampling.candidates.data[i0*l_stride + k], sampling.candidates.data[i1*l_stride + k]);
-            }
+            // a row holds as many values as the samplers left, often far fewer than the vocabulary
+            auto swap_rows = [&](auto & rows, const std::vector<uint32_t> & counts) {
+                auto * row0 = rows.data + i0*n_vocab;
+                std::swap_ranges(row0, row0 + std::max(counts[i0], counts[i1]), rows.data + i1*n_vocab);
+            };
+            swap_rows(sampling.logits,     sampling.logits_count);
+            swap_rows(sampling.probs,      sampling.probs_count);
+            swap_rows(sampling.candidates, sampling.candidates_count);
 
             std::swap(sampling.sampled.data[i0],     sampling.sampled.data[i1]);
             std::swap(sampling.logits_count[i0],     sampling.logits_count[i1]);

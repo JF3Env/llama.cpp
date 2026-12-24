@@ -1168,6 +1168,10 @@ static struct llama_sampler_i llama_sampler_greedy_i = {
     /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_greedy>,
 };
 
+bool llama_sampler_is_greedy(const struct llama_sampler * sampler) {
+    return sampler && sampler->iface == &llama_sampler_greedy_i;
+}
+
 struct llama_sampler * llama_sampler_init_greedy() {
     return llama_sampler_init(
         /* .iface = */ &llama_sampler_greedy_i,

@@ -37,10 +37,13 @@ struct llama_sampler_chain {
 
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
 void llama_sampler_backend_begin(llama_sampler * sampler);
-int32_t llama_sampler_get_top_k(const llama_sampler * sampler);
 
 // the backend samplers with inputs keep the tensors of the last graph only
 bool llama_sampler_backend_has_inputs(const llama_sampler * sampler);
+
+// the type of a sampler: its name is no help, it changes when the sampler runs on a backend
+bool    llama_sampler_is_greedy(const llama_sampler * sampler);
+int32_t llama_sampler_get_top_k(const llama_sampler * sampler); // -1 for any other sampler
 
 struct llama_sampler * llama_sampler_init_dry_testing(
         float   dry_multiplier,
