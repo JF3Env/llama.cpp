@@ -497,13 +497,23 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
-    struct batch_graph_slot {
+    // The graphs of small batches. Each one has its own scheduler, so it can run again without a new build after other graphs were built.
+    struct decode_graph {
         llm_graph_result_ptr   res;
         ggml_backend_sched_ptr sched;
-        bool                   active = false;
+        bool                   active    = false;
+        int64_t                last_used = 0;
     };
-    static constexpr uint32_t MAX_DECODE_GRAPH_SLOTS = 8;
-    std::array<batch_graph_slot, MAX_DECODE_GRAPH_SLOTS> decode_graph_slots;
+    static constexpr uint32_t MAX_DECODE_GRAPH_TOKENS = 8;
+    static constexpr size_t   MAX_DECODE_GRAPHS       = 32;
+    std::vector<decode_graph> decode_graphs;
+    int64_t                   n_decode_graph_uses = 0;
+
+    // the graph that fits, or else a place for a new one
+    decode_graph & get_decode_graph(const llm_graph_params & gparams);
+
+    void reset_decode_graphs();
+
     ggml_backend_sched * sched_active = nullptr;
 
     // host buffer for the model output (logits and embeddings)

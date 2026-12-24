@@ -865,11 +865,7 @@ void llama_context::sched_new(const sched_params & params) {
                 backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload);
 
     sched.reset(sched_next);
-    for (auto & s : decode_graph_slots) {
-        s.sched.reset();
-        s.res.reset();
-        s.active = false;
-    }
+    decode_graphs.clear();
     sched_active = nullptr;
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
@@ -1018,12 +1014,7 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
     gf_res_prev_active = nullptr;
-    for (auto & s : decode_graph_slots) {
-        if (s.res) {
-            s.res->reset();
-        }
-        s.active = false;
-    }
+    reset_decode_graphs();
     sched_active = nullptr;
 
     gf_res_reserve->set_max_nodes(max_nodes);
@@ -1364,12 +1355,7 @@ bool llama_context::memory_update(bool optimize) {
             res->reset();
         }
         gf_res_prev_active = nullptr;
-        for (auto & s : decode_graph_slots) {
-            if (s.res) {
-                s.res->reset();
-            }
-            s.active = false;
-        }
+        reset_decode_graphs();
         sched_active = nullptr;
 
         // the memory update graphs use the compute buffer without the MoE cache banks
@@ -2185,6 +2171,46 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+void llama_context::reset_decode_graphs() {
+    for (auto & g : decode_graphs) {
+        g.res->reset();
+        g.active = false;
+    }
+}
+
+llama_context::decode_graph & llama_context::get_decode_graph(const llm_graph_params & gparams) {
+    const int64_t now = ++n_decode_graph_uses;
+
+    for (auto & g : decode_graphs) {
+        if (g.active && g.res->can_reuse(gparams) && ggml_backend_sched_can_reuse(g.sched.get())) {
+            g.last_used = now;
+            return g;
+        }
+    }
+
+    // an inactive graph comes before the one that has not run for the longest time
+    auto it = std::min_element(decode_graphs.begin(), decode_graphs.end(), [](const decode_graph & a, const decode_graph & b) {
+        return a.active != b.active ? b.active : a.last_used < b.last_used;
+    });
+
+    if (it == decode_graphs.end() || (it->active && decode_graphs.size() < MAX_DECODE_GRAPHS)) {
+        const size_t max_nodes = graph_max_nodes();
+
+        decode_graph g;
+        g.res = std::make_unique<llm_graph_result>(max_nodes);
+        g.sched.reset(ggml_backend_sched_new_child(
+                    sched.get(), backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, cparams.pipeline_parallel, cparams.op_offload));
+        ggml_backend_sched_set_copy_callback(g.sched.get(), sched_copy_experts, this);
+        ggml_backend_sched_set_realloc_callback(g.sched.get(), sched_graph_realloc, this);
+
+        it = decode_graphs.insert(decode_graphs.end(), std::move(g));
+    }
+
+    it->last_used = now;
+
+    return *it;
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
@@ -2192,53 +2218,34 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    // a graph in a slot runs again after other graphs were built, and then its sampler inputs would be stale
+    // a decode graph runs again after other graphs were built, and then its sampler inputs would be stale
     const bool sampler_inputs = std::any_of(sampling.samplers.begin(), sampling.samplers.end(), [](const auto & entry) {
         return llama_sampler_backend_has_inputs(entry.second);
     });
 
-    const bool use_decode_slot =
+    const bool use_decode_graph =
         !cparams.training &&
         !moe_cache &&
         !sampler_inputs &&
         sched != nullptr &&
         ubatch.n_tokens >= 1 &&
-        ubatch.n_tokens <= MAX_DECODE_GRAPH_SLOTS &&
-        (uint32_t) n_outputs == ubatch.n_tokens &&
+        ubatch.n_tokens <= MAX_DECODE_GRAPH_TOKENS &&
         gtype != LLM_GRAPH_TYPE_ENCODER;
-
-    llm_graph_result *   res       = nullptr;
-    ggml_backend_sched * cur_sched = sched.get();
-    bool                 reuse_ok  = false;
-    batch_graph_slot *   dslot     = nullptr;
-
-    if (use_decode_slot) {
-        dslot = &decode_graph_slots[ubatch.n_tokens - 1];
-        if (!dslot->sched) {
-            const size_t slot_max_nodes = this->graph_max_nodes();
-            dslot->res = std::make_unique<llm_graph_result>(slot_max_nodes);
-            dslot->sched.reset(ggml_backend_sched_new_child(
-                sched.get(),
-                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
-                slot_max_nodes, cparams.pipeline_parallel, cparams.op_offload));
-            ggml_backend_sched_set_copy_callback(dslot->sched.get(), sched_copy_experts, this);
-            ggml_backend_sched_set_realloc_callback(dslot->sched.get(), sched_graph_realloc, this);
-            dslot->active = false;
-        }
-        res       = dslot->res.get();
-        cur_sched = dslot->sched.get();
-    } else {
-        res = get_gf_res_prev();
-    }
-
-    auto * gf = res->get_gf();
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
+    auto gparams = graph_params(nullptr, ubatch, mctx, gtype);
 
-    reuse_ok = !graph_reuse_disable &&
-               (use_decode_slot ? dslot->active : (gf_res_prev_active == res)) &&
+    decode_graph *       dgraph    = use_decode_graph ? &get_decode_graph(gparams) : nullptr;
+    llm_graph_result *   res       = dgraph ? dgraph->res.get() : get_gf_res_prev();
+    ggml_backend_sched * cur_sched = dgraph ? dgraph->sched.get() : sched.get();
+
+    gparams.res = res;
+
+    auto * gf = res->get_gf();
+
+    const bool reuse_ok = !graph_reuse_disable &&
+               (dgraph ? dgraph->active : gf_res_prev_active == res) &&
                res->can_reuse(gparams) &&
                ggml_backend_sched_can_reuse(cur_sched);
 
@@ -2248,8 +2255,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         n_reused++;
     } else {
-        if (use_decode_slot) {
-            dslot->active = false;
+        if (dgraph) {
+            dgraph->active = false;
         } else {
             gf_res_prev_active = nullptr;
         }
@@ -2285,8 +2292,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        if (use_decode_slot) {
-            dslot->active = true;
+        if (dgraph) {
+            dgraph->active = true;
         } else {
             gf_res_prev_active = res;
         }
@@ -3529,12 +3536,7 @@ ggml_cgraph * llama_context::graph_reserve(
         res->reset();
     }
     gf_res_prev_active = nullptr;
-    for (auto & s : decode_graph_slots) {
-        if (s.res) {
-            s.res->reset();
-        }
-        s.active = false;
-    }
+    reset_decode_graphs();
     sched_active = nullptr;
 
     // store the n_outputs as it is, and restore it afterwards

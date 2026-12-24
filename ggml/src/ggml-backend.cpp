@@ -2208,8 +2208,12 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
         }
     }
 
+    // a scheduler that shares its buffers plans each new graph in buffers sized for the graphs of all its users
+    // a plan of its own also gives equal graphs equal addresses, so a backend can run its recording of the graph again
+    const bool shared = ggml_gallocr_buf_pool_shared(sched->galloc);
+
     // allocate graph
-    if (backend_ids_changed || !ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
+    if (shared || backend_ids_changed || !ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: failed to allocate graph, reserving (backend_ids_changed = %d)\n", __func__, backend_ids_changed);
 #endif
@@ -2217,9 +2221,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
         // a reallocation with an unchanged graph size means that the previous reservation was not sufficient
         const bool graph_size_changed = sched->prev_graph_size != sched->graph_size;
 
-        // a scheduler that shares its buffers plans each new graph in buffers sized for the graphs of all its users,
-        // so only a growth of the buffers is a reallocation
-        const bool shared = ggml_gallocr_buf_pool_shared(sched->galloc);
+        // for shared buffers only a growth is a reallocation
         if (!shared) {
             ggml_backend_sched_on_realloc(sched, backend_ids_changed, graph_size_changed);
         }
