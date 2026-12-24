@@ -576,7 +576,10 @@ static bool ggml_sycl_match_conv_window_replay(const ggml_cgraph * cgraph, int n
 
     const ggml_tensor * x_base = conv_window_base(xt);
     const ggml_tensor * w_base = conv_window_base(weights);
-    if (hist_base == cache || win_base == cache || x_base == cache || w_base == cache) {
+    // a history that is stored over itself: one item does all rows of a channel and reads the old ones first
+    const ggml_tensor * hist_dst = r.cpy[0]->src[1];
+    const bool          in_place = hist->view_offs == hist_dst->view_offs && hist->nb[1] == hist_dst->nb[1] && (n_seqs == 1 || hist->nb[2] == hist_dst->nb[2]);
+    if ((hist_base == cache && !in_place) || win_base == cache || x_base == cache || w_base == cache) {
         return false;
     }
 
