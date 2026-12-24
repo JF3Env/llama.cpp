@@ -1140,22 +1140,37 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
     const int64_t kpool   = inp_kpool->kpool;
     const int64_t n_pool  = pooled->ne[2];
 
-    ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
-    q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
-    q = build_norm(q, model.layers[il].index_q_norm, nullptr, LLM_NORM_RMS, il);
-    q = build_rope(q, inp_pos, il);
-    cb(q, "indexer_q", il);
+    const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
 
-    // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
-    // which is the lightning indexer with every head weight set to that scale
-    if (!qsa_idx_weights || qsa_idx_weights->ne[0] != n_idx_h || qsa_idx_weights->ne[1] != n_tokens) {
-        qsa_idx_weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+    // so few blocks are all selected if they are visible, whatever their scores
+    const bool all_pools = n_top_pool == n_pool;
+    if (all_pools && qsa_all_sel) {
+        if (qsa_all_rows) {
+            *sel_rows = qsa_all_rows;
+        }
+        return qsa_all_sel;
     }
-    ggml_tensor * weights = qsa_idx_weights;
-    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+
+    ggml_tensor * score = nullptr; // [n_pool, n_tokens]
+    if (all_pools) {
+        // 0 for a visible block, -inf for the others
+        score = ggml_cast(ctx0, inp_kpool->pool_mask, GGML_TYPE_F32);
+    } else {
+        ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
+        q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
+        q = build_norm(q, model.layers[il].index_q_norm, nullptr, LLM_NORM_RMS, il);
+        q = build_rope(q, inp_pos, il);
+        cb(q, "indexer_q", il);
+
+        // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
+        // which is the lightning indexer with every head weight set to that scale
+        if (!qsa_idx_weights || qsa_idx_weights->ne[0] != n_idx_h || qsa_idx_weights->ne[1] != n_tokens) {
+            qsa_idx_weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+        }
+        score = ggml_lightning_indexer(ctx0, q, pooled, qsa_idx_weights, inp_kpool->pool_mask);
+    }
     cb(score, "indexer_score", il);
 
-    const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
     ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
     cb(top_k, "indexer_top_k", il);
 
@@ -1183,6 +1198,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, *sel_rows, il});
         res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, sel,       il});
 
+        if (all_pools) {
+            qsa_all_sel  = sel;
+            qsa_all_rows = *sel_rows;
+        }
+
         return sel;
     }
 
@@ -1193,6 +1213,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
         res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
         cb(sel, "indexer_sel", il);
+
+        if (all_pools) {
+            qsa_all_sel = sel;
+        }
 
         return sel;
     }

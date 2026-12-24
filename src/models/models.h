@@ -3334,6 +3334,10 @@ struct llama_model_qwen4exp : public llama_model_base {
         std::map<ggml_tensor *, ggml_tensor *> rs_rows;
         ggml_tensor *                          qsa_idx_weights = nullptr;
 
+        // the selection of all visible blocks and its row lists, the same ones for every QSA layer
+        ggml_tensor * qsa_all_sel  = nullptr;
+        ggml_tensor * qsa_all_rows = nullptr;
+
         // one conv history per cache tensor: delta-net and PLE each have their own
         ggml_tensor * build_conv_state_at(
              llm_graph_input_rs * inp,
