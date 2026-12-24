@@ -288,6 +288,12 @@ llama_kv_cache::llama_kv_cache(
                 (float)(memory_size_k + memory_size_v) / (1024.0f * 1024.0f), kv_size, (int) layers.size(), n_seq_max, n_stream,
                 ggml_type_name(type_k), (float)memory_size_k / (1024.0f * 1024.0f),
                 ggml_type_name(type_v), (float)memory_size_v / (1024.0f * 1024.0f));
+
+        // a larger step means fewer different graphs, but the attention also reads the unused cells: allow 8 MiB of them
+        const size_t size_cell = (memory_size_k + memory_size_v)/kv_size;
+        while (n_pad < kv_size && 2*n_pad*size_cell <= 8*1024*1024) {
+            n_pad *= 2;
+        }
     }
 
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
@@ -1313,13 +1319,19 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
     return seq_to_stream[seq_id];
 }
 
+void llama_kv_cache::set_n_kv_full(bool full) {
+    n_kv_full = full;
+}
+
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
+    if (n_kv_full) {
+        return get_size();
+    }
+
     uint32_t result = 0;
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
-    const uint32_t n_pad = 256;
-
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
 

@@ -382,10 +382,10 @@ struct llama_memory_hybrid_idx_context::kpool_state {
 
 namespace {
 
+// Large steps, so that the graph keeps its shape for thousands of tokens: a new shape costs far more than the scan of the unused pools.
 // The last padded pool is always unused.
 uint32_t kpool_pad(uint32_t n_pool) {
-    const uint32_t step = n_pool >= 16384u ? 1024u : (n_pool >= 1024u ? 256u : 64u);
-    return std::max<uint32_t>(64u, GGML_PAD(n_pool + 1, step));
+    return n_pool < 512u ? 512u : GGML_PAD(n_pool + 1, 2048u);
 }
 
 // Rank of (pos, cell) in a sequence's cells sorted by position then cell, or -1 when absent.
@@ -543,6 +543,13 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
     }
 
     return lay;
+}
+
+void llama_memory_hybrid_idx::set_kv_rows(bool kv_rows) {
+    if (mem_idx && get_kpool() > 0) {
+        get_mem_attn()->set_n_kv_full(kv_rows);
+        mem_idx->set_n_kv_full(kv_rows);
+    }
 }
 
 uint32_t llama_memory_hybrid_idx::kpool_n_max() const {

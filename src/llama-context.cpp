@@ -1113,6 +1113,14 @@ void llama_context::sched_reserve() {
         n_input_tensors_pp = this->n_input_tensors;
 
         graph_has_logits = get_gf_res_reserve()->get_logits() != nullptr;
+
+        if (memory) {
+            const auto & nodes = get_gf_res_reserve()->get_fused_nodes();
+            const auto   has   = [&nodes](llm_fused_op op) {
+                return std::any_of(nodes.begin(), nodes.end(), [op](const auto & node) { return node.op == op; });
+            };
+            memory->set_kv_rows(has(LLM_FUSED_OP_FLASH_ATTN_KV_ROWS) && !has(LLM_FUSED_OP_FLASH_ATTN));
+        }
     }
 
     // the margin covers the small graphs that need more than the measured one, and the alignment and padding of the banks
