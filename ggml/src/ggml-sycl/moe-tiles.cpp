@@ -47,6 +47,8 @@ static void make_tiles(ggml_backend_sycl_context & ctx, const ggml_tensor * w) {
     if (ggml_sycl_is_in_tiles(w)) {
         return;
     }
+    // a recording would convert the weight again at each replay
+    GGML_ASSERT(ctx.stream()->ext_oneapi_get_state() != sycl::ext::oneapi::experimental::queue_state::recording);
     const auto convert = [&](auto tag) {
         using block_q_t = typename decltype(tag)::block_t;
         launch_to_tiles(*ctx.stream(), static_cast<block_q_t *>(w->data), ggml_nrows(w) / ROWS, w->ne[0]);
@@ -57,6 +59,7 @@ static void make_tiles(ggml_backend_sycl_context & ctx, const ggml_tensor * w) {
         with_tile_type(w->type, convert);
     }
     static_cast<ggml_tensor_extra_gpu *>(w->extra)->optimized_feature.tiles = true;
+    ++g_ggml_sycl_layout_changes;
 }
 
 struct expert_nodes {

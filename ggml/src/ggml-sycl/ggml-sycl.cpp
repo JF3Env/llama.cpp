@@ -130,6 +130,7 @@ int g_ggml_sycl_fuse_conv_window = 1;
 int g_ggml_sycl_enable_esimd = 1;
 int g_ggml_sycl_mmid_esimd = 1;
 int g_ggml_sycl_moe_tiles = 1;
+std::atomic<uint64_t> g_ggml_sycl_layout_changes{ 0 };
 int g_ggml_sycl_dense_fp32 = 1;
 int g_ggml_sycl_output_search = 1;
 int g_ggml_sycl_mmvq_wide = 1;
@@ -802,6 +803,7 @@ struct ggml_backend_sycl_buffer_context {
     std::string name;
     optimize_feature opt_feature;
     std::vector<ggml_tensor_extra_gpu *> tensor_extras;
+    const uint64_t id = next_id++;  // another buffer can get the address of a freed one, but not its id
     host_staging staging;
     // pinned block for get_tensor, one slot per download worker
     char * download_staging = nullptr;
@@ -849,6 +851,9 @@ struct ggml_backend_sycl_buffer_context {
         }
 
     }
+
+private:
+    static inline std::atomic<uint64_t> next_id{ 1 };
 };
 
 static const char * ggml_backend_sycl_buffer_type_get_name(ggml_backend_buffer_type_t buft);
@@ -5665,6 +5670,14 @@ static bool reorder_qw(const ggml_tensor * src0, dpct::queue_ptr stream) {
     }
 }
 
+// Changes the layout of a weight in place, but not in a recording: each replay would do it again.
+static void reorder_weight(ggml_backend_sycl_context & ctx, const ggml_tensor * w) {
+    if (ctx.stream()->ext_oneapi_get_state() != sycl_ex::queue_state::recording && reorder_qw(w, ctx.stream())) {
+        static_cast<ggml_tensor_extra_gpu *>(w->extra)->optimized_feature.reorder = true;
+        ++g_ggml_sycl_layout_changes;
+    }
+}
+
 static bool should_reorder_tensor(ggml_backend_sycl_context& ctx, const ggml_tensor * dst) {
     return g_ggml_sycl_enable_optimize && //allow optimize, controlled by $GGML_SYCL_ENABLE_OPT
            ctx.opt_feature.reorder &&      //allow this device due to good perf, skip the devices with bad perf.
@@ -5703,9 +5716,7 @@ static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor *
             break;
     }
 
-    if (reorder_qw(src0, ctx->stream())) {
-        extra->optimized_feature.reorder = true;  // Used to decode/dequan in next steps and avoid re-reordering
-    }
+    reorder_weight(*ctx, src0);
 }
 
 void ggml_sycl_opt_for_reorder_dmmv(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
@@ -5760,9 +5771,7 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
     if (!extra || extra->optimized_feature.reorder || extra->optimized_feature.tiles) {
         return;
     }
-    if (reorder_qw(src0, ctx->stream())) {
-        extra->optimized_feature.reorder = true;
-    }
+    reorder_weight(*ctx, src0);
 }
 
 
@@ -7505,6 +7514,7 @@ static const char * ggml_backend_sycl_get_name(ggml_backend_t backend) {
 static void ggml_backend_sycl_free(ggml_backend_t backend) {
     ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *)backend->context;
 
+    sycl_ctx->stream()->wait();
     delete sycl_ctx;
     delete backend;
 }
@@ -8209,6 +8219,10 @@ static ggml_sycl_graph_hash ggml_sycl_hash_graph(const ggml_cgraph * cgraph) {
             mix(hash.shapes, t->nb[i]);
         }
         mix(hash.addresses, (uintptr_t) t->data);
+        const ggml_backend_buffer_t buffer = t->view_src ? t->view_src->buffer : t->buffer;
+        if (buffer && ggml_backend_buffer_is_sycl(buffer)) {
+            mix(hash.addresses, static_cast<const ggml_backend_sycl_buffer_context *>(buffer->context)->id);
+        }
     };
 
     for (int i = 0; i < cgraph->n_nodes; ++i) {
@@ -8440,6 +8454,14 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
     return true;
 }
 
+// The runtime frees a recording at once, also if the device still runs it.
+static void ggml_sycl_free_recording(ggml_backend_sycl_context & ctx, ggml_sycl_graph & graph) {
+    if (graph.exec_graph) {
+        ctx.stream()->wait();
+        graph.exec_graph.reset();
+    }
+}
+
 // Frees the recordings that have not run for GGML_SYCL_GRAPH_EVICTION_TIMEOUT, and the oldest one if there is no place for another.
 static void ggml_sycl_evict_graphs(ggml_backend_sycl_context & ctx, int64_t time_now) {
     auto &        graphs     = ctx.sycl_graphs;
@@ -8447,14 +8469,19 @@ static void ggml_sycl_evict_graphs(ggml_backend_sycl_context & ctx, int64_t time
 
     if (time_now - ctx.last_graph_eviction_sweep >= timeout_us / 2) {
         ctx.last_graph_eviction_sweep = time_now;
-        graphs.erase(std::remove_if(graphs.begin(), graphs.end(), [&](const ggml_sycl_graph & graph) {
-            return time_now - graph.last_used_time >= timeout_us;
-        }), graphs.end());
+        for (size_t i = graphs.size(); i-- > 0;) {
+            if (time_now - graphs[i].last_used_time >= timeout_us) {
+                ggml_sycl_free_recording(ctx, graphs[i]);
+                graphs.erase(graphs.begin() + i);
+            }
+        }
     }
     if (graphs.size() >= ggml_backend_sycl_context::MAX_SYCL_GRAPHS) {
-        graphs.erase(std::min_element(graphs.begin(), graphs.end(), [](const ggml_sycl_graph & a, const ggml_sycl_graph & b) {
+        const auto oldest = std::min_element(graphs.begin(), graphs.end(), [](const ggml_sycl_graph & a, const ggml_sycl_graph & b) {
             return a.last_used_time < b.last_used_time;
-        }));
+        });
+        ggml_sycl_free_recording(ctx, *oldest);
+        graphs.erase(oldest);
     }
 }
 
@@ -8464,11 +8491,11 @@ static ggml_sycl_graph & ggml_sycl_get_graph(ggml_backend_sycl_context & ctx, gg
 
     // The nodes of a cgraph do not change while its uid does not. A uid of 0 means it is not set.
     auto graph = std::find_if(graphs.begin(), graphs.end(), [&](const ggml_sycl_graph & g) {
-        return cgraph->uid != 0 && g.uid == cgraph->uid;
+        return cgraph->uid != 0 && g.uid == cgraph->uid && g.layouts == g_ggml_sycl_layout_changes;
     });
-    bool same_addresses = graph != graphs.end();
+    bool same_launches = graph != graphs.end();
 
-    if (!same_addresses) {
+    if (!same_launches) {
         const auto hash = ggml_sycl_hash_graph(cgraph);
         graph = std::find_if(graphs.begin(), graphs.end(), [&](const ggml_sycl_graph & g) { return g.shapes == hash.shapes; });
         if (graph == graphs.end()) {
@@ -8476,10 +8503,16 @@ static ggml_sycl_graph & ggml_sycl_get_graph(ggml_backend_sycl_context & ctx, gg
             graph         = graphs.emplace(graphs.end());
             graph->shapes = hash.shapes;
         }
-        same_addresses    = graph->addresses == hash.addresses;
-        graph->addresses  = hash.addresses;
-        graph->uid        = cgraph->uid;
-        graph->compatible = check_graph_compatibility(&ctx, cgraph);
+        graph->compatible = check_graph_compatibility(&ctx, cgraph);  // can change the layout of weights
+
+        const uint64_t layouts = g_ggml_sycl_layout_changes;
+        if (graph->layouts != layouts) {
+            ggml_sycl_free_recording(ctx, *graph);
+        }
+        same_launches    = graph->layouts == layouts && graph->addresses == hash.addresses;
+        graph->layouts   = layouts;
+        graph->addresses = hash.addresses;
+        graph->uid       = cgraph->uid;
 
         if (ctx.graph_compatible != graph->compatible) {
             GGML_LOG_INFO("%s: %s SYCL graphs\n", __func__, graph->compatible ? "enabling" : "disabling");
@@ -8487,7 +8520,7 @@ static ggml_sycl_graph & ggml_sycl_get_graph(ggml_backend_sycl_context & ctx, gg
         }
     }
 
-    graph->stable_calls   = same_addresses ? std::min(graph->stable_calls + 1, g_ggml_sycl_graph_record_threshold) : 0;
+    graph->stable_calls   = same_launches ? std::min(graph->stable_calls + 1, g_ggml_sycl_graph_record_threshold) : 0;
     graph->last_used_time = time_now;
     return *graph;
 }
@@ -8509,6 +8542,7 @@ static void ggml_sycl_record_graph(ggml_backend_sycl_context & ctx, ggml_cgraph 
         } catch (const sycl::exception & e) {
             GGML_SYCL_DEBUG("[SYCL-GRAPH] exception when updating graph, %s\n", e.what());
         }
+        ggml_sycl_free_recording(ctx, graph);
     }
     graph.exec_graph = std::make_unique<sycl_ex::command_graph<sycl_ex::graph_state::executable>>(
         can_update ? commands.finalize(sycl_ex::property::graph::updatable{}) : commands.finalize());
@@ -8535,14 +8569,14 @@ static bool ggml_sycl_replay_graph(ggml_backend_sycl_context & ctx, ggml_cgraph 
         return false;
     }
 
-    const bool new_addresses = graph.stable_calls == 0;
-    if (new_addresses && !device.graph_update_support) {
-        graph.exec_graph.reset();
+    const bool new_launches = graph.stable_calls == 0;
+    if (new_launches && !device.graph_update_support) {
+        ggml_sycl_free_recording(ctx, graph);
     }
     if (!graph.exec_graph && graph.stable_calls < g_ggml_sycl_graph_record_threshold) {
         return false;
     }
-    if (!graph.exec_graph || new_addresses) {
+    if (!graph.exec_graph || new_launches) {
         ggml_sycl_record_graph(ctx, cgraph, graph);
     } else {
         GGML_SYCL_DEBUG("[SYCL-GRAPH] graph id %" PRIu64 " reused\n", cgraph->uid);

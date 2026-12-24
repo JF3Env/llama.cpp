@@ -14,6 +14,7 @@
 #define GGML_SYCL_COMMON_HPP
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <fstream>
 #include <iostream>
@@ -78,6 +79,7 @@ extern int g_ggml_sycl_fuse_conv_window;
 extern int g_ggml_sycl_enable_esimd;
 extern int g_ggml_sycl_mmid_esimd;
 extern int g_ggml_sycl_moe_tiles;
+extern std::atomic<uint64_t> g_ggml_sycl_layout_changes; // of weights, in place: launches recorded before read the old layout
 extern int g_ggml_sycl_dense_fp32;
 extern int g_ggml_sycl_output_search;
 extern int g_ggml_sycl_mmvq_wide;
@@ -511,7 +513,8 @@ struct ggml_sycl_graph {
     uint64_t uid            = 0;      // of the cgraph that ran last
     uint64_t shapes         = 0;      // hash of the operations and the shapes
     uint64_t addresses      = 0;      // hash of the addresses
-    int      stable_calls   = 0;      // calls in a row with the same addresses, capped at GGML_SYCL_GRAPH_RECORD_THRESHOLD
+    uint64_t layouts        = 0;      // g_ggml_sycl_layout_changes when its launches were made
+    int      stable_calls   = 0;      // calls in a row with the same launches, capped at GGML_SYCL_GRAPH_RECORD_THRESHOLD
     int64_t  last_used_time = 0;
     bool     compatible     = false;  // result of check_graph_compatibility()
 };
