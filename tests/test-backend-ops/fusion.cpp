@@ -5594,6 +5594,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     for (int64_t Ts : { 1, 2, 8, 32, 40 }) {
         test_cases.emplace_back(new test_ssm_conv_state(1024, Ts, 1, false, false));
     }
+    // several blocks of tokens, the last one with only 1 or 2 of them
+    for (int64_t Ts : { 9, 17, 34 }) {
+        test_cases.emplace_back(new test_ssm_conv_state(8192, Ts, 1, false, false));
+    }
+    test_cases.emplace_back(new test_ssm_conv_state(8192, 34, 2, false, false));
     test_cases.emplace_back(new test_ssm_conv_state(10240, 1, 1, false, false));
     test_cases.emplace_back(new test_ssm_conv_state(256,   3, 5, false, false));
 

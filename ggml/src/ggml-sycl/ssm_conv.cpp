@@ -873,20 +873,32 @@ static void kernel_ssm_conv_window_1slot(
         }
         const int t1 = sycl::min(t0 + TT, n_t);
 
-        const float * sp = state + s * st_seq + c * st_ch;
-        const float * xp = x + s * x_seq + c * x_ch;
+        const float * sp     = state + s * st_seq + c * st_ch;
+        const float * xp     = x + s * x_seq + c * x_ch;
+        const auto    column = [=](int w) { return w < NC ? sp[w * st_col] : xp[(w - NC) * x_tok]; };
 
         float win[DC];
 #pragma unroll
         for (int k = 0; k < NC; ++k) {
-            const int w = t0 + k;
-            win[k + 1] = w < NC ? sp[w * st_col] : xp[(w - NC) * x_tok];
+            win[k + 1] = column(t0 + k);
+        }
+        if (t0 == 0) {
+            // the slot can be the state itself: only the item that reads the old columns may write the new ones
+            float   tail[NC];
+            float * cd = slot_dst + s * cache_seq + static_cast<size_t>(c) * NC;
+#pragma unroll
+            for (int k = 0; k < NC; ++k) {
+                tail[k] = column(slot_s_idx + k);
+            }
+#pragma unroll
+            for (int k = 0; k < NC; ++k) {
+                cd[k] = tail[k];
+            }
         }
 
         const float * cwp = weights + static_cast<size_t>(c) * DC;
         const float   cw0 = cwp[0], cw1 = cwp[1], cw2 = cwp[2], cw3 = cwp[3];
         const float   b   = bias != nullptr ? bias[c] : 0.0f;
-        float *       cd  = slot_dst + s * cache_seq + static_cast<size_t>(c) * NC;
 
         for (int t = t0; t < t1; ++t) {
             const float w0 = win[1];
@@ -902,15 +914,6 @@ static void kernel_ssm_conv_window_1slot(
                 sumf += b;
             }
             dst[(static_cast<size_t>(s) * n_t + t) * d_inner + c] = op_silu(sumf);
-
-            const int j0 = t + 0 - slot_s_idx;
-            const int j1 = t + 1 - slot_s_idx;
-            const int j2 = t + 2 - slot_s_idx;
-            const int j3 = t + 3 - slot_s_idx;
-            if (j0 >= 0 && j0 < NC && t == 0) { cd[j0] = w0; }
-            if (j1 >= 0 && j1 < NC && t == 0) { cd[j1] = w1; }
-            if (j2 >= 0 && j2 < NC && t == 0) { cd[j2] = w2; }
-            if (j3 >= 0 && j3 < NC)           { cd[j3] = w3; }
         }
     });
 }
