@@ -519,10 +519,11 @@ static void top_k_rows_grouped_sycl(ggml_backend_sycl_context & ctx, ggml_tensor
     const bool    use_compact = !use_slm && blocks != nullptr && (n_group * top_k->ne[0] <= 4096) && (n_pick > 4096);
 
     ggml_sycl_pool_alloc<uint32_t> rows_of_alloc(ctx.pool());
-    uint32_t * rows_of_all = nullptr;
+    uint32_t * zeroed_rows = nullptr;
     if (use_compact) {
-        rows_of_all = ctx.ensure_top_k_rows_buf(stream, static_cast<size_t>(n_groups * n_pick));
+        zeroed_rows = ctx.ensure_top_k_rows_buf(stream, static_cast<size_t>(n_groups * n_pick));
     }
+    uint32_t * rows_of_all = zeroed_rows;
     if (!use_slm && rows_of_all == nullptr) {
         rows_of_alloc.alloc(std::max<int64_t>(1, n_groups * n_pick));
         rows_of_all = rows_of_alloc.get();
@@ -581,7 +582,7 @@ static void top_k_rows_grouped_sycl(ggml_backend_sycl_context & ctx, ggml_tensor
             sd1, sd2, sd3, si1, si2, si3,
             sk0, sk1, sk2, sk3, ss0, ss1, ss2, ss3,
             sb0, sb1, se0, se1, se2, se3, block_size);
-    } else if (use_compact && rows_of_all == ctx.top_k_rows_buf) {
+    } else if (zeroed_rows != nullptr) {
         top_k_rows_grouped_compact_sycl_launch<T, DUAL>(
             stream, rows_of_all,
             top_k_d, score_d, blocks_d, extra_d, dst_d, dst_i_d,

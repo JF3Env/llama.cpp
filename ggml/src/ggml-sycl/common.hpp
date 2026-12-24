@@ -584,13 +584,11 @@ struct ggml_backend_sycl_context {
             }
             q8_1_cache_pool = nullptr;
         }
-        if (top_k_rows_buf != nullptr && top_k_rows_q != nullptr) {
+        for (uint32_t * buf : top_k_rows_bufs) {
             try {
-                sycl::free(top_k_rows_buf, *top_k_rows_q);
+                sycl::free(buf, *top_k_rows_q);
             } catch (...) {
             }
-            top_k_rows_buf = nullptr;
-            top_k_rows_buf_elems = 0;
         }
     }
 
@@ -709,27 +707,21 @@ struct ggml_backend_sycl_context {
         }
     }
 
+    // Zeroed memory for at least elems elements, or nullptr. Each user clears what it has written.
+    // A larger buffer does not replace the earlier ones: launches on their way and recorded graphs still use them.
     uint32_t * ensure_top_k_rows_buf(sycl::queue * q, size_t elems) {
-        if (elems == 0) {
-            return nullptr;
-        }
-        if (top_k_rows_buf == nullptr || top_k_rows_buf_elems < elems) {
-            if (top_k_rows_buf != nullptr && top_k_rows_q != nullptr) {
-                try {
-                    sycl::free(top_k_rows_buf, *top_k_rows_q);
-                } catch (...) {
-                }
-            }
-            top_k_rows_buf = sycl::malloc_device<uint32_t>(elems, *q);
-            if (top_k_rows_buf == nullptr) {
-                top_k_rows_buf_elems = 0;
+        if (elems > top_k_rows_buf_elems) {
+            elems = std::max(elems, 2 * top_k_rows_buf_elems);
+            uint32_t * buf = sycl::malloc_device<uint32_t>(elems, *q);
+            if (buf == nullptr) {
                 return nullptr;
             }
-            q->memset(top_k_rows_buf, 0, elems * sizeof(uint32_t)).wait();
+            q->memset(buf, 0, elems * sizeof(uint32_t)).wait();
+            top_k_rows_bufs.push_back(buf);
             top_k_rows_buf_elems = elems;
             top_k_rows_q         = q;
         }
-        return top_k_rows_buf;
+        return top_k_rows_bufs.empty() ? nullptr : top_k_rows_bufs.back();
     }
 
     // Sizes of the grouped gemm_batch calls, in host memory. oneMKL reads them after the call returned, and a recorded graph
@@ -751,7 +743,7 @@ struct ggml_backend_sycl_context {
     sycl::queue *              moe_dedup_q            = nullptr;
     ggml_sycl_group_counters * group_counters         = nullptr;
     sycl::queue *              group_counters_q       = nullptr;
-    uint32_t *                 top_k_rows_buf         = nullptr;
+    std::vector<uint32_t *>    top_k_rows_bufs;
     size_t                     top_k_rows_buf_elems   = 0;
     sycl::queue *              top_k_rows_q           = nullptr;
     const void *               last_dedup_ids         = nullptr;
