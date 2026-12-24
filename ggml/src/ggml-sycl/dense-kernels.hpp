@@ -20,10 +20,12 @@ static constexpr int MAX_TEAM   = 32;  // threads that share the inputs of a row
 struct q8_0_matrix {
     static constexpr int INPUT_BYTES = 1;
 
-    const int8_t *     quants;
-    const sycl::half * scales;
-    int                n_inputs;
-    int                n_rows;
+    const int8_t *     quants   = nullptr;
+    const sycl::half * scales   = nullptr;
+    int                n_inputs = 0;
+    int                n_rows   = 0;
+
+    q8_0_matrix() = default;
 
     q8_0_matrix(const void * data, int n_inputs, int n_rows)
         : quants(static_cast<const int8_t *>(data)), scales(reinterpret_cast<const sycl::half *>(quants + (size_t) n_inputs * n_rows)), n_inputs(n_inputs), n_rows(n_rows) {}
@@ -43,10 +45,10 @@ template <typename value_t> struct float_matrix {
     float_matrix(const void * data, int n_inputs, int n_rows) : values(static_cast<const value_t *>(data)), n_inputs(n_inputs), n_rows(n_rows) {}
 };
 
-// ROWS rows of a matrix, N inputs from `input` on, in stages of STAGE inputs
-template <typename matrix_t, int N, int STAGE> struct matrix_rows;
+// ROWS rows of a matrix, N inputs from `input` on, in stages of STAGE inputs. The next row is `step` rows behind the one before.
+template <typename matrix_t, int ROWS, int N, int STAGE> struct matrix_rows;
 
-template <int N, int STAGE> struct matrix_rows<q8_0_matrix, N, STAGE> {
+template <int ROWS, int N, int STAGE> struct matrix_rows<q8_0_matrix, ROWS, N, STAGE> {
     static constexpr int PER_ROW   = N / BLOCK;
     static constexpr int PER_STAGE = STAGE / BLOCK;
 
@@ -64,7 +66,7 @@ template <int N, int STAGE> struct matrix_rows<q8_0_matrix, N, STAGE> {
     size_t                           stride;
     simd<sycl::half, ROWS * PER_ROW> scales;
 
-    ESIMD_INLINE matrix_rows(const q8_0_matrix & m, int row, int input) : from(m.quants + (size_t) row * m.n_inputs + input), stride(m.n_inputs) {
+    ESIMD_INLINE matrix_rows(const q8_0_matrix & m, int row, int input, int step = 1) : from(m.quants + (size_t) row * m.n_inputs + input), stride((size_t) step * m.n_inputs) {
         const sycl::half * s = m.scales + ((size_t) row * m.n_inputs + input) / BLOCK;
 #pragma unroll
         for (int r = 0; r < ROWS; ++r) {
@@ -92,7 +94,7 @@ template <int N, int STAGE> struct matrix_rows<q8_0_matrix, N, STAGE> {
     }
 };
 
-template <typename value_t, int N, int STAGE> struct matrix_rows<float_matrix<value_t>, N, STAGE> {
+template <typename value_t, int ROWS, int N, int STAGE> struct matrix_rows<float_matrix<value_t>, ROWS, N, STAGE> {
     static constexpr int WORDS = STAGE * sizeof(value_t) / 4;  // of a row
 
     struct stage {
@@ -114,7 +116,7 @@ template <typename value_t, int N, int STAGE> struct matrix_rows<float_matrix<va
     const value_t * from;
     size_t          stride;
 
-    ESIMD_INLINE matrix_rows(const float_matrix<value_t> & m, int row, int input) : from(m.values + (size_t) row * m.n_inputs + input), stride(m.n_inputs) {}
+    ESIMD_INLINE matrix_rows(const float_matrix<value_t> & m, int row, int input, int step = 1) : from(m.values + (size_t) row * m.n_inputs + input), stride((size_t) step * m.n_inputs) {}
 
     ESIMD_INLINE void read(stage & to, int at) {
 #pragma unroll
@@ -126,36 +128,45 @@ template <typename value_t, int N, int STAGE> struct matrix_rows<float_matrix<va
     ESIMD_INLINE void prepare(stage &, int) {}
 };
 
-// The dot products of ROWS rows with T tokens over N inputs from `input` on, as 16 partial sums each: [row][token][16].
-// The weights of a stage and the inputs of COLUMNS columns are on their way while the ones in front of them are used.
-template <int T, int N, int STAGE, int COLUMNS, typename matrix_t>
-static ESIMD_INLINE void dot_rows(const matrix_t & m, int row, const token_inputs & x, int input, simd<float, ROWS * T * 16> & sums) {
-    using rows_t = matrix_rows<matrix_t, N, STAGE>;
-    static_assert(STAGE / COLUMNS % 2 == 0);
-
-    rows_t                 rows(m, row, input);
-    typename rows_t::stage w[2];
-    simd<float, T * COLUMNS> columns[2];
-
-    // the lanes without a token repeat the last one
+// The inputs of T tokens from `input` on, COLUMNS at a time: [token][column]. The lanes without a token repeat the last one.
+template <int T, int COLUMNS> struct token_columns {
     simd<uint64_t, T> token;
+
+    ESIMD_INLINE token_columns(const token_inputs & x, int input) {
 #pragma unroll
-    for (int t = 0; t < T; ++t) {
-        token[t] = reinterpret_cast<uint64_t>(x.data + (t < x.n_tokens ? t : x.n_tokens - 1) * x.stride + input);
+        for (int t = 0; t < T; ++t) {
+            token[t] = reinterpret_cast<uint64_t>(x.data + (t < x.n_tokens ? t : x.n_tokens - 1) * x.stride + input);
+        }
     }
-    const auto read_columns = [&](simd<float, T * COLUMNS> & to, int at) SYCL_ESIMD_FUNCTION {
+
+    ESIMD_INLINE void read(simd<float, T * COLUMNS> & to, int at) {
 #pragma unroll
         for (int t = 0; t < T; ++t) {
             to.template select<COLUMNS, 1>(t * COLUMNS) = block_load<float, COLUMNS>(reinterpret_cast<const float *>((uint64_t) token[t]) + at);
         }
-    };
+    }
+
+    // before the first use of the columns
+    ESIMD_INLINE void prepare(simd<float, T * COLUMNS> &) {}
+};
+
+// The dot products of ROWS rows with T tokens over N inputs, as 16 partial sums each: [row][token][16].
+// The weights of a stage and the inputs of COLUMNS columns are on their way while the ones in front of them are used.
+template <int ROWS, int T, int N, int STAGE, int COLUMNS, typename rows_t, typename columns_t>
+static ESIMD_INLINE void dot_rows(rows_t & rows, columns_t & x, simd<float, ROWS * T * 16> & sums) {
+    static_assert(STAGE / COLUMNS % 2 == 0);
+
+    typename rows_t::stage   w[2];
+    simd<float, T * COLUMNS> columns[2];
+
     const auto use = [&](typename rows_t::stage & stage, int at) SYCL_ESIMD_FUNCTION {
         rows.prepare(stage, at);
         repeat<STAGE / COLUMNS>([&](auto value) SYCL_ESIMD_FUNCTION {
             constexpr int P = value;
             if (at + (P + 1) * COLUMNS < N) {
-                read_columns(columns[(P + 1) % 2], at + (P + 1) * COLUMNS);
+                x.read(columns[(P + 1) % 2], at + (P + 1) * COLUMNS);
             }
+            x.prepare(columns[P % 2]);
             repeat<COLUMNS / 16>([&](auto value) SYCL_ESIMD_FUNCTION {
                 constexpr int I = value * 16;
                 repeat<ROWS>([&](auto value) SYCL_ESIMD_FUNCTION {
@@ -171,7 +182,7 @@ static ESIMD_INLINE void dot_rows(const matrix_t & m, int row, const token_input
     };
 
     rows.read(w[0], 0);
-    read_columns(columns[0], 0);
+    x.read(columns[0], 0);
 #pragma unroll 1
     for (int at = 0; at < N; at += 2 * STAGE) {
         if (at + STAGE < N) {
@@ -185,14 +196,6 @@ static ESIMD_INLINE void dot_rows(const matrix_t & m, int row, const token_input
             use(w[1], at + STAGE);
         }
     }
-}
-
-// the sums over 16 neighbours
-template <int COUNT> static ESIMD_INLINE simd<float, COUNT> reduce16(simd<float, COUNT * 16> v) {
-    simd<float, COUNT * 8> a = v.template select<COUNT * 8, 2>(0) + v.template select<COUNT * 8, 2>(1);
-    simd<float, COUNT * 4> b = a.template select<COUNT * 4, 2>(0) + a.template select<COUNT * 4, 2>(1);
-    simd<float, COUNT * 2> c = b.template select<COUNT * 2, 2>(0) + b.template select<COUNT * 2, 2>(1);
-    return c.template select<COUNT, 2>(0) + c.template select<COUNT, 2>(1);
 }
 
 // adds up v over a team, returns true in the thread that has the sum
@@ -223,10 +226,12 @@ template <int T, int N, typename matrix_t> static sycl::event launch_mul_mat(syc
     const uint32_t team        = m.n_inputs / N;
     return launch<STAGE_BYTES>(q, sycl::nd_range<1>((size_t) m.n_rows / ROWS * team, team), [=](sycl::nd_item<1> it) SYCL_ESIMD_FUNCTION {
         slm_init<MAX_TEAM * ROWS * T * sizeof(float)>();
-        const int                  row  = it.get_group(0) * ROWS;
-        simd<float, ROWS * T * 16> sums = 0.0f;
-        dot_rows<T, N, STAGE, COLUMNS>(m, row, x, it.get_local_id(0) * N, sums);
-        simd<float, ROWS * T> y = reduce16<ROWS * T>(sums);  // [row][token]
+        const int                             row = it.get_group(0) * ROWS, input = it.get_local_id(0) * N;
+        matrix_rows<matrix_t, ROWS, N, STAGE> rows(m, row, input);
+        token_columns<T, COLUMNS>             columns(x, input);
+        simd<float, ROWS * T * 16>            sums = 0.0f;
+        dot_rows<ROWS, T, N, STAGE, COLUMNS>(rows, columns, sums);
+        simd<float, ROWS * T> y = sum_neighbours<ROWS * T, 16>(sums);  // [row][token]
         if (team_sum(it, y)) {
 #pragma unroll
             for (int t = 0; t < T; ++t) {

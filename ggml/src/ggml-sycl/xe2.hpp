@@ -22,21 +22,23 @@ template <int N, typename F> static ESIMD_INLINE void repeat(F && f) {
     repeat(f, std::make_integer_sequence<int, N>{});
 }
 
-// N values from an address with 8-byte alignment, in messages of up to 512 bytes
-template <typename T, int N, typename Props> static ESIMD_INLINE simd<T, N> load(const void * from, Props props) {
-    constexpr int         WORDS = N * sizeof(T) / 4;
-    constexpr int         BIG   = WORDS / 128;
-    constexpr int         REST  = WORDS % 128;
-    const uint32_t *      p     = static_cast<const uint32_t *>(from);
-    simd<uint32_t, WORDS> v;
-    repeat<BIG>([&](auto value) SYCL_ESIMD_FUNCTION {
-        constexpr int I = value;
-        simd<uint64_t, 64> part           = block_load<uint64_t, 64>(reinterpret_cast<const uint64_t *>(p + I * 128), props);
-        v.template select<128, 1>(I * 128) = part.template bit_cast_view<uint32_t>();
-    });
-    if constexpr (REST > 0) {
-        v.template select<REST, 1>(BIG * 128) = block_load<uint32_t, REST>(p + BIG * 128, props);
+// WORDS 4-byte words for v, from word `at` on. Messages of up to 512 bytes, the big ones need 8-byte alignment.
+template <int WORDS, int N, typename Props> static ESIMD_INLINE void load_words(simd<uint32_t, N> & v, int at, const void * from, Props props) {
+    const uint32_t * p = static_cast<const uint32_t *>(from);
+    if constexpr (WORDS >= 128) {
+        simd<uint64_t, 64> part         = block_load<uint64_t, 64>(reinterpret_cast<const uint64_t *>(p), props);
+        v.template select<128, 1>(at) = part.template bit_cast_view<uint32_t>();
+        load_words<WORDS - 128>(v, at + 128, p + 128, props);
+    } else if constexpr (WORDS > 0) {
+        constexpr int SIZE = WORDS >= 64 ? 64 : WORDS >= 32 ? 32 : WORDS >= 16 ? 16 : WORDS >= 8 ? 8 : WORDS >= 4 ? 4 : WORDS;
+        v.template select<SIZE, 1>(at) = block_load<uint32_t, SIZE>(p, props);
+        load_words<WORDS - SIZE>(v, at + SIZE, p + SIZE, props);
     }
+}
+
+template <typename T, int N, typename Props> static ESIMD_INLINE simd<T, N> load(const void * from, Props props) {
+    simd<uint32_t, N * sizeof(T) / 4> v;
+    load_words<N * sizeof(T) / 4>(v, 0, from, props);
     return v.template bit_cast_view<T>();
 }
 
@@ -47,6 +49,64 @@ template <typename T, int N> static ESIMD_INLINE simd<T, N> load(const void * fr
 // weights are used once, they stay out of L1
 template <int WORDS> static ESIMD_INLINE simd<uint32_t, WORDS> load_weights(const void * from) {
     return load<uint32_t, WORDS>(from, properties{ cache_hint_L1<cache_hint::uncached>, cache_hint_L2<cache_hint::cached>, alignment<8> });
+}
+
+// N values of 4 bytes from the local memory, `at` values behind its start
+template <int N, typename T = float> static ESIMD_INLINE simd<T, N> load_slm(int at) {
+    simd<T, N> v;
+    repeat<N / 64>([&](auto value) SYCL_ESIMD_FUNCTION {
+        constexpr int I = value;
+        v.template select<64, 1>(I * 64) = slm_block_load<T, 64>((at + I * 64) * sizeof(T));
+    });
+    if constexpr (N % 64 != 0) {
+        v.template select<N % 64, 1>(N / 64 * 64) = slm_block_load<T, N % 64>((at + N / 64 * 64) * sizeof(T));
+    }
+    return v;
+}
+
+// the sums over SIZE neighbours, SIZE is a power of 2
+template <int COUNT, int SIZE> static ESIMD_INLINE simd<float, COUNT> sum_neighbours(simd<float, COUNT * SIZE> v) {
+    if constexpr (SIZE == 1) {
+        return v;
+    } else if constexpr (COUNT * SIZE == 2) {
+        return v.template select<1, 1>(0) + v.template select<1, 1>(1);
+    } else {
+        constexpr int HALF = COUNT * SIZE / 2;
+        return sum_neighbours<COUNT, SIZE / 2>(simd<float, HALF>(v.template select<HALF, 2>(0) + v.template select<HALF, 2>(1)));
+    }
+}
+
+// the sum of COUNT rows of N values, COUNT is a power of 2
+template <int COUNT, int N> static ESIMD_INLINE simd<float, N> sum_rows(simd<float, COUNT * N> v) {
+    if constexpr (COUNT == 1) {
+        return v;
+    } else {
+        constexpr int HALF = COUNT * N / 2;
+        return sum_rows<COUNT / 2, N>(simd<float, HALF>(v.template select<HALF, 1>(0) + v.template select<HALF, 1>(HALF)));
+    }
+}
+
+// the maxima of COUNT rows of N values, COUNT is a power of 2
+template <int COUNT, int N> static ESIMD_INLINE simd<float, N> max_rows(simd<float, COUNT * N> v) {
+    if constexpr (COUNT == 1) {
+        return v;
+    } else {
+        constexpr int HALF = COUNT * N / 2;
+        return max_rows<COUNT / 2, N>(max<float>(simd<float, HALF>(v.template select<HALF, 1>(0)), simd<float, HALF>(v.template select<HALF, 1>(HALF))));
+    }
+}
+
+static constexpr float LOG2_E = 1.44269504088896341f;
+static constexpr float LN_2   = 0.693147180559945309f;
+
+template <int N> static ESIMD_INLINE simd<float, N> sigmoid(simd<float, N> x) {
+    return 1.0f / (1.0f + exp2(simd<float, N>(x * -LOG2_E)));
+}
+
+// log(1 + exp(x))
+template <int N> static ESIMD_INLINE simd<float, N> softplus(simd<float, N> x) {
+    simd<float, N> small = log2(simd<float, N>(1.0f + exp2(simd<float, N>(abs<float>(x) * -LOG2_E)))) * LN_2;
+    return small + max<float>(x, simd<float, N>(0.0f));
 }
 
 // rows [n_inputs, n_tokens]
