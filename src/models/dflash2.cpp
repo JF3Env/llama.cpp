@@ -110,6 +110,8 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
     ggml_tensor * unary       = ggml_reshape_2d(ctx0,
             ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
+    // right behind the logits, so that a backend can fuse the search for the candidates
+    ggml_build_forward_expand(g.gf, unary);
     if (res->t_logits->ne[0] < (int64_t) model.vocab.n_tokens()) {
         GGML_ASSERT(g.cparams.ctx_other != nullptr);
         const auto * model_other = llama_get_model(g.cparams.ctx_other);

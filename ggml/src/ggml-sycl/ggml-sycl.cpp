@@ -67,6 +67,7 @@
 #include "ggml-sycl/binbcast.hpp"
 #include "ggml-sycl/common.hpp"
 #include "ggml-sycl/dense.hpp"
+#include "ggml-sycl/output-search.hpp"
 #include "ggml-sycl/element_wise.hpp"
 #include "ggml-sycl/fusion.hpp"
 #include "ggml-sycl/fwht.hpp"
@@ -128,6 +129,7 @@ int g_ggml_sycl_enable_esimd = 1;
 int g_ggml_sycl_mmid_esimd = 1;
 int g_ggml_sycl_moe_tiles = 1;
 int g_ggml_sycl_dense_fp32 = 1;
+int g_ggml_sycl_output_search = 1;
 int g_ggml_sycl_mmvq_wide = 1;
 int g_ggml_sycl_enable_xmx_esimd = 1;
 int g_ggml_sycl_xmx_max_cols = GGML_SYCL_XMX_MAX_COLS_DEFAULT;
@@ -474,6 +476,7 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_mmid_esimd = ggml_sycl_get_env("GGML_SYCL_MMID_ESIMD", 1);
         g_ggml_sycl_moe_tiles = ggml_sycl_get_env("GGML_SYCL_MOE_TILES", 1);
         g_ggml_sycl_dense_fp32 = ggml_sycl_get_env("GGML_SYCL_DENSE_FP32", 1);
+        g_ggml_sycl_output_search = ggml_sycl_get_env("GGML_SYCL_OUTPUT_SEARCH", 1);
         g_ggml_sycl_mmvq_wide = ggml_sycl_get_env("GGML_SYCL_MMVQ_WIDE", 1);
         g_ggml_sycl_enable_xmx_esimd = ggml_sycl_get_env("GGML_SYCL_ENABLE_XMX_ESIMD", 1);
         g_ggml_sycl_xmx_max_cols = std::max(0, ggml_sycl_get_env("GGML_SYCL_XMX_MAX_COLS", GGML_SYCL_XMX_MAX_COLS_DEFAULT));
@@ -633,6 +636,7 @@ static void ggml_check_sycl() try {
         GGML_LOG_INFO("  GGML_SYCL_MMID_ESIMD: %d\n", g_ggml_sycl_mmid_esimd);
         GGML_LOG_INFO("  GGML_SYCL_MOE_TILES: %d\n", g_ggml_sycl_moe_tiles);
         GGML_LOG_INFO("  GGML_SYCL_DENSE_FP32: %d\n", g_ggml_sycl_dense_fp32);
+        GGML_LOG_INFO("  GGML_SYCL_OUTPUT_SEARCH: %d\n", g_ggml_sycl_output_search);
         GGML_LOG_INFO("  GGML_SYCL_XMX_GATHER_SHAPES: %d\n", g_ggml_sycl_xmx_gather_shapes);
         GGML_LOG_INFO("  GGML_SYCL_XMX_EMULATED_HW: %d\n", g_ggml_sycl_xmx_emulated_hw);
         GGML_LOG_INFO("  GGML_SYCL_DYNAMIC_PRECISION: %s\n",
@@ -836,6 +840,7 @@ struct ggml_backend_sycl_buffer_context {
 
         //release extra used by tensors
         for (ggml_tensor_extra_gpu * extra : tensor_extras) {
+            ggml_sycl_free_device(extra->sketch, *stream);
             release_extra_gpu(extra);
         }
 
@@ -8086,6 +8091,12 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 idx++;
                 return;
             }
+            if (cur_node->op == GGML_OP_MUL_MAT) {
+                if (const int n = ggml_sycl_try_fuse_output_search(*sycl_ctx, cgraph, idx)) {
+                    idx += n - 1;
+                    return;
+                }
+            }
             if (cur_node->op == GGML_OP_MUL_MAT && ggml_sycl_mul_mat_glu_fused(*sycl_ctx, cgraph, idx)) {
                 idx += 2;
                 return;
@@ -8491,6 +8502,7 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
                         opt_for_reorder(ctx, node->src[0], node->src[1], node, mul_mat_algo::MMVQ);
                     }
                 }
+                ggml_sycl_prepare_output_search(*ctx, cgraph, i);
                 break;
             case GGML_OP_OUT_PROD:
             case GGML_OP_CONV_3D:
@@ -8731,6 +8743,11 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 i += moe_red.node_count - 1;
                 continue;
             }
+        }
+        if (const int n = ggml_sycl_match_output_search(ctx, cgraph, i)) {
+            add_alloc_deps(i, i + n - 1);
+            i += n - 1;
+            continue;
         }
         if (const int n = ggml_sycl_match_moe_tiles(ctx, cgraph, i)) {
             moe_end = i + n;

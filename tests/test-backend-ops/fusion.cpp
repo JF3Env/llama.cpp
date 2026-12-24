@@ -3768,6 +3768,109 @@ struct test_moe_ffn : public test_case {
     }
 };
 
+// the best tokens of an output matrix: {MUL_MAT, ARGMAX} or {MUL_MAT, TOP_K, RESHAPE, GET_ROWS}
+struct test_output_search : public test_case {
+    const ggml_type type;
+    const int64_t n_vocab;
+    const int64_t n;       // rows of logits
+    const int k;           // 0 for argmax
+    const bool flat;       // the best logits are not far above the other ones
+    const int64_t n_embd = 2048;
+    std::vector<ggml_tensor *> outputs;
+
+    test_output_search(ggml_type type, int64_t n_vocab, int64_t n, int k, bool flat = false)
+        : type(type), n_vocab(n_vocab), n(n), k(k), flat(flat) {}
+
+    std::string vars() override {
+        return VARS_TO_STR5(type, n_vocab, n, k, flat);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "OUTPUT_SEARCH";
+    }
+
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return outputs; }
+
+    // the tokens of a row can have any order, but they must be the same ones
+    double err(const float * a, const float * b, size_t size) override {
+        std::vector<float> va(a, a + size);
+        std::vector<float> vb(b, b + size);
+        for (size_t i = 0; i < size; i += std::max(k, 1)) {
+            std::sort(va.begin() + i, va.begin() + i + std::max(k, 1));
+            std::sort(vb.begin() + i, vb.begin() + i + std::max(k, 1));
+        }
+        const bool is_ids = std::all_of(va.begin(), va.end(), [](float v) { return v == std::floor(v); });
+        return is_ids ? (va == vb ? 0.0 : 1.0) : nmse(va.data(), vb.data(), size);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w      = ggml_new_tensor_2d(ctx, type, n_embd, n_vocab);
+        ggml_tensor * x      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n);
+        ggml_tensor * logits = ggml_mul_mat(ctx, w, x);
+        ggml_set_name(w, "w");
+        ggml_set_name(x, "x");
+        if (k == 0) {
+            outputs = { ggml_argmax(ctx, logits) };
+        } else {
+            ggml_tensor * ids = ggml_top_k(ctx, logits, k);
+            outputs = { ids, ggml_get_rows(ctx, ggml_reshape_3d(ctx, logits, 1, n_vocab, n), ids) };
+        }
+        if (mode == MODE_TEST) {
+            for (ggml_tensor * t : outputs) {
+                ggml_build_forward_expand(gf, t);
+            }
+        }
+        return outputs.back();
+    }
+
+    // Every row of logits gets a ladder of good tokens with equal steps between their logits. The steps are larger than the rounding errors, so all backends must find the same tokens.
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(1234);
+        std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+
+        std::vector<float> x(n_embd * n);
+        std::vector<float> w(n_embd * n_vocab);
+        std::generate(x.begin(), x.end(), [&] { return uniform(rng); });
+        std::generate(w.begin(), w.end(), [&] { return uniform(rng); });
+
+        const auto set_logit = [&](int64_t i, int64_t token, float logit) {
+            const float * xi   = x.data() + i * n_embd;
+            float *       row  = w.data() + token * n_embd;
+            const float   gain = (logit - std::inner_product(xi, xi + n_embd, row, 0.0f)) / std::inner_product(xi, xi + n_embd, xi, 0.0f);
+            for (int64_t c = 0; c < n_embd; ++c) {
+                row[c] += gain * xi[c];
+            }
+        };
+        std::vector<int64_t> tokens(n_vocab);
+        std::iota(tokens.begin(), tokens.end(), 0);
+        std::shuffle(tokens.begin(), tokens.end(), rng);
+        const int n_steps = 4 * std::max(k, 1);
+        for (int64_t i = 0; flat && i < n; ++i) {
+            for (int64_t token = 0; token < n_vocab; ++token) {
+                set_logit(i, token, 0.0f);
+            }
+        }
+        for (int64_t i = 0; i < n; ++i) {
+            for (int j = 0; j < n_steps; ++j) {
+                set_logit(i, tokens[i * n_steps + j], flat ? 10.0f + j : 300.0f + 3.0f * j);
+            }
+        }
+
+        std::vector<uint8_t> data(ggml_row_size(type, n_embd) * n_vocab);
+        ggml_quantize_chunk(type, w.data(), data.data(), 0, n_vocab, n_embd, nullptr);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "w") == 0) {
+                ggml_backend_tensor_set(t, data.data(), 0, data.size());
+            } else if (strcmp(t->name, "x") == 0) {
+                ggml_backend_tensor_set(t, x.data(), 0, ggml_nbytes(t));
+            }
+        }
+    }
+};
+
 enum mul_mat_add_mode {
     MUL_MAT_ADD_MM_RES,     // mm + res
     MUL_MAT_ADD_RES_MM,     // res + mm
@@ -5581,6 +5684,19 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_moe_ffn(type, type, 4));
     }
     test_cases.emplace_back(new test_moe_ffn(GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, 4));
+
+    for (int k : { 0, 1, 16, 40, 64 }) {
+        test_cases.emplace_back(new test_output_search(GGML_TYPE_Q6_K, 8192, 8, k));
+    }
+    for (int64_t n : { 1, 3, 12, 17 }) {
+        test_cases.emplace_back(new test_output_search(GGML_TYPE_Q6_K, 8384, n, 0));
+        test_cases.emplace_back(new test_output_search(GGML_TYPE_Q6_K, 8384, n, 20));
+    }
+    test_cases.emplace_back(new test_output_search(GGML_TYPE_Q6_K, 50048, 8, 20));
+    test_cases.emplace_back(new test_output_search(GGML_TYPE_Q6_K, 50048, 2, 0, true));
+    test_cases.emplace_back(new test_output_search(GGML_TYPE_Q6_K, 50048, 2, 4, true));
+    test_cases.emplace_back(new test_output_search(GGML_TYPE_Q6_K, 8200, 2, 20));
+    test_cases.emplace_back(new test_output_search(GGML_TYPE_Q8_0, 8192, 2, 20));
 
     // conv state + store + ssm_conv + silu fusion; with 40 tokens it is not fused
     for (bool keep : { true, false }) {

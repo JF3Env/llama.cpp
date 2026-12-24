@@ -887,6 +887,9 @@ using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor
 
 class llm_graph_result;
 
+// true if an output row belongs to a sequence without a sampler, so the host needs its logits
+bool llm_graph_needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_seq_id, llama_sampler *> & samplers);
+
 struct llm_graph_params {
     const llama_model * model = nullptr;
 
@@ -933,6 +936,11 @@ struct llm_graph_params {
     llm_graph_cb cb;
 
     llm_graph_result * res;
+
+    // an encoder graph always returns its logits
+    bool needs_raw_logits() const {
+        return gtype == LLM_GRAPH_TYPE_ENCODER || llm_graph_needs_raw_logits(ubatch, samplers);
+    }
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
@@ -990,6 +998,10 @@ struct llm_graph_params {
                     ubatch.seq_id[i][0] != other.ubatch.seq_id[i][0]) {
                     return false;
                 }
+            }
+
+            if (needs_raw_logits() != other.needs_raw_logits()) {
+                return false;
             }
         }
 
