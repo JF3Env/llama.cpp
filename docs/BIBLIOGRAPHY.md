@@ -55,7 +55,7 @@ Entry `BIB-033` collects numerical verification methods (certified pruning, exac
 | [BIB-032](bibliography/BIB-032.md) | Small-batch GEMM/GEMV decomposition and tuning: Stream-K, crossover points | cuda | web, code, measured | |
 | [BIB-033](bibliography/BIB-033.md) | Numerical verification: certified pruning, exact sums, error budgets | method | ref, code, derived | |
 | [BIB-034](bibliography/BIB-034.md) | Expert streaming and prefetch: page cache, layout, learned eviction | cuda | web, code, measured | |
-| [BIB-035](bibliography/BIB-035.md) | Xe2 (BMG-G31) architecture, memory and the Level Zero execution model | sycl | ref, web, code, measured, derived | |
+| [BIB-035](bibliography/BIB-035.md) | Xe2 (BMG-G31) architecture, memory and the Level Zero execution model | sycl | ref, web, code, measured, derived | read rate and launch cost measured again |
 | [BIB-036](bibliography/BIB-036.md) | Quantized GEMV and MoE MUL_MAT_ID on Xe2: IQ4_XS bit logic, router, fusions | sycl | web, code, measured, derived | |
 | [BIB-037](bibliography/BIB-037.md) | Sparse FlashAttention with K/V row lists, Q8_0 indexer, MTP scaling | sycl | web, code, measured, derived | |
 | [BIB-038](bibliography/BIB-038.md) | LSC cache hints, scale locality, dp4a against FP32 loops for Q8_0 and Q5_K | sycl | web, code, measured, derived | |
@@ -75,7 +75,7 @@ Entry `BIB-033` collects numerical verification methods (certified pruning, exac
 | [BIB-052](bibliography/BIB-052.md) | Plans for fused hc_pre, the row-list attention PRs and dual top_k_rows | sycl | web, code, measured, derived | |
 | [BIB-053](bibliography/BIB-053.md) | Multi-column XMX output head and K-quant scale loads, TLB reach | sycl+ | ref, web, code, measured, derived | |
 | [BIB-054](bibliography/BIB-054.md) | Prefill: dense ESIMD GEMM (PR 32750), chunked GDN (PR 35005), graph edge cases | sycl | web, code, measured, derived | |
-| [BIB-055](bibliography/BIB-055.md) | Barrier cost on Xe2, persistent kernels, out-of-order graphs | sycl+ | ref, web, code, measured, derived | |
+| [BIB-055](bibliography/BIB-055.md) | Barrier cost on Xe2, persistent kernels, out-of-order graphs | sycl+ | ref, web, code, measured, derived | persistent kernel measured and rejected |
 | [BIB-056](bibliography/BIB-056.md) | MTP draft cost (88% output head) and the FR-Spec vocabulary shortlist | spec | web, code, measured, derived | shortlist coverage overstated, see STATUS |
 | [BIB-057](bibliography/BIB-057.md) | DPAS rounding and subnormals, GDDR6 error handling | sycl+ | ref, web, code, derived | |
 | [BIB-058](bibliography/BIB-058.md) | 4-layer slices mislead: cache hints and a 7.9% loss at 40 layers | sycl | web, code, measured, derived | |
@@ -118,7 +118,7 @@ Entry `BIB-033` collects numerical verification methods (certified pruning, exac
 | [BIB-095](bibliography/BIB-095.md) | Bit allocation between dense and expert tensors | quant+ | ref, web, derived | |
 | [BIB-096](bibliography/BIB-096.md) | Dequantization of a Q8_0 KV in PR 33487 at 400k context; tile attention SLM | sycl | web, code, derived | |
 | [BIB-097](bibliography/BIB-097.md) | MLA against the hybrid GDN and sparse attention KV size; PCIe generations | model+ | ref, web, derived | |
-| [BIB-098](bibliography/BIB-098.md) | Trace of combiner_w07 stage 1; BF16 GEMV that is safe in graphs | sycl | code, measured, derived | |
+| [BIB-098](bibliography/BIB-098.md) | Trace of combiner_w07 stage 1; BF16 GEMV that is safe in graphs | sycl | code, measured, derived | V2 adapter advice refuted |
 | [BIB-099](bibliography/BIB-099.md) | MoE Q4_K and IQ4_XS MMVQ: one-thread work-groups, rows per sub-group | sycl | code, measured, derived | |
 | [BIB-100](bibliography/BIB-100.md) | Adaptive acceptance model with two Markov states | spec+ | ref, web, derived | |
 | [BIB-101](bibliography/BIB-101.md) | Trace of w04 pass 12b: BF16 GEMV, top-8 before softmax, small batches | sycl | code, measured, derived | |
@@ -131,7 +131,7 @@ Entry `BIB-033` collects numerical verification methods (certified pruning, exac
 | [BIB-108](bibliography/BIB-108.md) | Split-KV count and striped attention | kv+ | ref, web, derived | |
 | [BIB-109](bibliography/BIB-109.md) | top-k-mask fill on one core, concat 32-bit offsets, device manager lock | sycl | code, measured, derived | |
 | [BIB-110](bibliography/BIB-110.md) | DFlash block drafting against sequential drafting | spec+ | ref, web, derived | |
-| [BIB-111](bibliography/BIB-111.md) | Trace of combiner_w07 stage 2: IQ4_XS/Q4_K experts, topk_moe sub-group size | sycl | code, measured, derived | |
+| [BIB-111](bibliography/BIB-111.md) | Trace of combiner_w07 stage 2: IQ4_XS/Q4_K experts, topk_moe sub-group size | sycl | code, measured, derived | rates above 608 GB/s are wrong |
 | [BIB-112](bibliography/BIB-112.md) | TurboQuant and QJL: 1-bit inner-product estimators | kv+ | ref, web, derived | |
 | [BIB-113](bibliography/BIB-113.md) | Selection and rotation kernels in stage 2B: top_k_rows, radix top-k, fwht | sycl | code, measured, derived | |
 | [BIB-114](bibliography/BIB-114.md) | Micro-scaling 4-bit floats (MXFP4, NVFP4) against IQ4_XS | quant+ | ref, web, code, derived | |
@@ -201,7 +201,7 @@ Entry `BIB-033` collects numerical verification methods (certified pruning, exac
 | [BIB-178](bibliography/BIB-178.md) | Complexity of GPU top-k selection | method+ | ref, web, derived | |
 | [BIB-179](bibliography/BIB-179.md) | Graph recording and replay: warm-up reset, pointer comparison, handle map | sycl | code, derived | |
 | [BIB-180](bibliography/BIB-180.md) | Exact products from INT8 units (Ozaki scheme) | method+ | ref, web, derived | |
-| [BIB-181](bibliography/BIB-181.md) | fwht rounding and barriers, memory pools, small kernels | sycl | code, derived | |
+| [BIB-181](bibliography/BIB-181.md) | fwht rounding and barriers, memory pools, small kernels | sycl | code, derived | host pool was removed |
 | [BIB-182](bibliography/BIB-182.md) | Scalable softmax and long-context selection | model+ | ref, web, derived | |
 | [BIB-183](bibliography/BIB-183.md) | Rejection sampling cost; sparse attention and other remaining kernels | sycl | code, derived | |
 | [BIB-184](bibliography/BIB-184.md) | Error propagation through hybrid layers | quant+ | ref, web, derived | |
@@ -275,9 +275,9 @@ Entry `BIB-033` collects numerical verification methods (certified pruning, exac
 | [BIB-252](bibliography/BIB-252.md) | Routing balance and expert overlap between consecutive tokens | model+ | ref, web, derived | |
 | [BIB-253](bibliography/BIB-253.md) | oneDNN primitive rebuilt per call, locks and allocations in topk_moe | sycl | code, derived | |
 | [BIB-254](bibliography/BIB-254.md) | Optimal stopping for draft length | spec+ | ref, web, measured, derived | |
-| [BIB-255](bibliography/BIB-255.md) | Memory, allocator and queue code; huge pages; compute-runtime issues | sycl | web, code, derived | repositories of the numbers named |
+| [BIB-255](bibliography/BIB-255.md) | Memory, allocator and queue code; huge pages; compute-runtime issues | sycl | web, code, derived | repositories of the numbers named; host pool was removed |
 | [BIB-256](bibliography/BIB-256.md) | QK-norm and massive activations | model+ | ref, web, derived | |
-| [BIB-257](bibliography/BIB-257.md) | Trace of combiner_w07 stage 4 at depth 4096, time per kernel | sycl | code, measured, derived | |
+| [BIB-257](bibliography/BIB-257.md) | Trace of combiner_w07 stage 4 at depth 4096, time per kernel | sycl | code, measured, derived | host pool was removed; rates above 608 GB/s are wrong |
 | [BIB-258](bibliography/BIB-258.md) | Register use of the MoE kernels and compiler presets | sycl | code, derived | |
 | [BIB-259](bibliography/BIB-259.md) | FP8, INT8 and 4-bit formats: range and SQNR | quant+ | ref, web, derived | |
 | [BIB-260](bibliography/BIB-260.md) | Spill and private-memory report of the BMG binary; stopping patch | sycl | code, measured, derived | |
@@ -306,7 +306,7 @@ Entry `BIB-033` collects numerical verification methods (certified pruning, exac
 | [BIB-283](bibliography/BIB-283.md) | Traffic of speculation against context depth | spec+ | ref, web, derived | |
 | [BIB-284](bibliography/BIB-284.md) | Host events, variable draft length and graph reuse, pooled input upload | spec | code, measured, derived | |
 | [BIB-285](bibliography/BIB-285.md) | Optimal stopping when acceptance comes in bursts | spec+ | ref, web, derived | |
-| [BIB-286](bibliography/BIB-286.md) | Server and scheduler audit; server settings | spec | code, derived | |
+| [BIB-286](bibliography/BIB-286.md) | Server and scheduler audit; server settings | spec | code, derived | V2 adapter advice refuted |
 | [BIB-287](bibliography/BIB-287.md) | Bounds for sampling on the GPU | method+ | ref, web, derived | |
 | [BIB-288](bibliography/BIB-288.md) | Audit of the allocator, llama-bench and perplexity before validation | method | code, derived | |
 | [BIB-289](bibliography/BIB-289.md) | How many tokens a KLD or PPL comparison needs | method+ | ref, web, derived | |
@@ -354,7 +354,7 @@ Entry `BIB-033` collects numerical verification methods (certified pruning, exac
 | [BIB-331](bibliography/BIB-331.md) | Host memory of llama-perplexity at 400k context (378.91 GiB) | method+ | ref, web, derived | |
 | [BIB-332](bibliography/BIB-332.md) | Edge cases of FR-Spec and stopping with several slots | spec | code, derived | |
 | [BIB-333](bibliography/BIB-333.md) | Draft confidence inflation by top_k(10); memory channel strides | spec+ | ref, web, code, measured, derived | |
-| [BIB-334](bibliography/BIB-334.md) | Trace of stage 5 at depth 4096: GPU and other time | sycl | code, measured, derived | |
+| [BIB-334](bibliography/BIB-334.md) | Trace of stage 5 at depth 4096: GPU and other time | sycl | code, measured, derived | rates above 608 GB/s are wrong |
 | [BIB-335](bibliography/BIB-335.md) | Sparse attention scaling with depth; idle cores at the end of a kernel | sycl | ref, web, measured, derived | |
 | [BIB-336](bibliography/BIB-336.md) | DPAS attention splits with row lists; vectorized unary conversion | sycl | code, measured, derived | |
 | [BIB-337](bibliography/BIB-337.md) | SLM bank conflicts and compute-to-memory ratio of the attention kernel | sycl | ref, web, code, measured, derived | |
@@ -370,11 +370,11 @@ Entry `BIB-033` collects numerical verification methods (certified pruning, exac
 | [BIB-347](bibliography/BIB-347.md) | Dequantize-plus-GEMM traffic for 1 to 8 columns; draft length by cost slope | spec | ref, web, measured, derived | |
 | [BIB-348](bibliography/BIB-348.md) | Loads without L2 caching: 130.04 to 91.38 tok/s | sycl | web, code, measured, derived | |
 | [BIB-349](bibliography/BIB-349.md) | Why uncached L2 loads lose bandwidth on Xe2 | sycl | ref, web, measured, derived | |
-| [BIB-350](bibliography/BIB-350.md) | Time outside the GPU: page faults of the per-layer embeddings, input copies | sycl | web, code, measured, derived | cause confirmed, fix incomplete, see STATUS |
-| [BIB-351](bibliography/BIB-351.md) | PCIe copies, in-order command lists and graph replay | sycl | ref, web, code, measured, derived | |
-| [BIB-352](bibliography/BIB-352.md) | Trace at 138.17 tok/s; input scatter (CAND-669) and embedding preload (CAND-670) | sycl | web, code, measured, derived | embedding preload does not hold, see STATUS |
-| [BIB-353](bibliography/BIB-353.md) | Barriers, clocks, work-group slots and page-cache read amplification | sycl | ref, web, measured, derived | embedding preload does not hold, see STATUS |
-| [BIB-354](bibliography/BIB-354.md) | Edge cases of input scatter, embedding preload and expert deduplication | sycl | web, code, derived | |
+| [BIB-350](bibliography/BIB-350.md) | Time outside the GPU: page faults of the per-layer embeddings, input copies | sycl | web, code, measured, derived | cause confirmed, preload replaced, see BIB-479 |
+| [BIB-351](bibliography/BIB-351.md) | PCIe copies, in-order command lists and graph replay | sycl | ref, web, code, measured, derived | V2 test done, V2 is faster |
+| [BIB-352](bibliography/BIB-352.md) | Trace at 138.17 tok/s; input scatter (CAND-669) and embedding preload (CAND-670) | sycl | web, code, measured, derived | embedding preload replaced, see BIB-479 |
+| [BIB-353](bibliography/BIB-353.md) | Barriers, clocks, work-group slots and page-cache read amplification | sycl | ref, web, measured, derived | embedding preload replaced, see BIB-479 |
+| [BIB-354](bibliography/BIB-354.md) | Edge cases of input scatter, embedding preload and expert deduplication | sycl | web, code, derived | embedding preload replaced, see BIB-479 |
 | [BIB-355](bibliography/BIB-355.md) | Compute scatter against copy engine; read-ahead window | sycl | ref, web, code, measured, derived | |
 | [BIB-356](bibliography/BIB-356.md) | Edge cases of the c008 kernels | sycl | code, derived | |
 | [BIB-357](bibliography/BIB-357.md) | Local memory limits of DPAS attention; atomic order | sycl | ref, web, code, derived | |
@@ -385,7 +385,7 @@ Entry `BIB-033` collects numerical verification methods (certified pruning, exac
 | [BIB-362](bibliography/BIB-362.md) | Trace of c008 (137.42 tok/s) compared with earlier stages | sycl | code, measured, derived | |
 | [BIB-363](bibliography/BIB-363.md) | Time budget of c008; tracing cost of 9.7 us per launch | sycl | ref, measured, derived | |
 | [BIB-364](bibliography/BIB-364.md) | Server flags and memory headroom (32579 MiB VRAM, 64 GiB RAM) | spec | code, measured, derived | |
-| [BIB-365](bibliography/BIB-365.md) | One or two slots with a unified KV; page cache use | kv | ref, code, measured, derived | embedding preload does not hold, see STATUS |
+| [BIB-365](bibliography/BIB-365.md) | One or two slots with a unified KV; page cache use | kv | ref, code, measured, derived | embedding preload replaced, see BIB-479 |
 | [BIB-366](bibliography/BIB-366.md) | Why the server was slow: 113.7 tok/s short, 35.4 at 9k tokens, prefill 211 | spec | code, measured, derived | |
 | [BIB-367](bibliography/BIB-367.md) | Prefill fallback of the sparse selection; cost of graph finalize | sycl | ref, code, measured, derived | |
 | [BIB-368](bibliography/BIB-368.md) | After the fix: 124.7 tok/s at long context, 145.5 short; upstream PRs | spec | web, code, measured, derived | |
@@ -395,7 +395,7 @@ Entry `BIB-033` collects numerical verification methods (certified pruning, exac
 | [BIB-372](bibliography/BIB-372.md) | Copies inside recorded graphs; more graph keys than the limit of 16 | sycl | web, code, measured, derived | |
 | [BIB-373](bibliography/BIB-373.md) | Memory access pattern of selected Q8_0 KV rows and expert reads | sycl | ref, web, code, derived | |
 | [BIB-374](bibliography/BIB-374.md) | 192.7 tok/s at 6.9k context with backend sampling; p_min setting; GDN replay | spec | web, code, measured, derived | |
-| [BIB-375](bibliography/BIB-375.md) | Submission path of the xe driver against graph replay | sycl+ | web, code, measured, derived | |
+| [BIB-375](bibliography/BIB-375.md) | Submission path of the xe driver against graph replay | sycl+ | web, code, measured, derived | cost of a launch too low |
 | [BIB-376](bibliography/BIB-376.md) | PRs 35256, 35005, 32750, 34070; conv-window fusion that did not run | sycl | web, code, measured, derived | |
 | [BIB-377](bibliography/BIB-377.md) | DPAS against dp4a for 1 to 8 columns by type | sycl | web, code, measured, derived | |
 | [BIB-378](bibliography/BIB-378.md) | Indexer bypass (PR 33873), concat packing (PR 35253), Q8_0 indexer without XMX | sycl | web, code, derived | |
@@ -406,7 +406,7 @@ Entry `BIB-033` collects numerical verification methods (certified pruning, exac
 | [BIB-383](bibliography/BIB-383.md) | PCIe Gen4 x8: pinned against pageable copies to the host | sycl | web, code, measured, derived | |
 | [BIB-384](bibliography/BIB-384.md) | Best draft depth after FR-Spec; Q6_K output head | spec | web, code, measured, derived | |
 | [BIB-385](bibliography/BIB-385.md) | Clock, power and memory temperature sensors | sycl+ | web, measured, derived | |
-| [BIB-386](bibliography/BIB-386.md) | IQ4_XS decoded again for each column; activation loads | sycl | web, code, measured, derived | |
+| [BIB-386](bibliography/BIB-386.md) | IQ4_XS decoded again for each column; activation loads | sycl | web, code, measured, derived | point 4 refuted |
 | [BIB-387](bibliography/BIB-387.md) | IQ4_NL value table as three-input boolean functions | sycl | web, code, derived | |
 | [BIB-388](bibliography/BIB-388.md) | Repeated decode in multi-column kernels (Q6_K, Q5_K); upstream PRs | sycl | web, code, derived | |
 | [BIB-389](bibliography/BIB-389.md) | F16 GDN state stalls after about 1400 tokens; attention rounding | model | web, code, derived | |
@@ -425,13 +425,13 @@ Entry `BIB-033` collects numerical verification methods (certified pruning, exac
 | [BIB-402](bibliography/BIB-402.md) | Suffix automaton memory; draft confidence of DFlash-2; compensated F16 GDN state | spec | web, code, derived | |
 | [BIB-403](bibliography/BIB-403.md) | Shard 2 is the same file in both quantizations; compiler float control | sycl | web, code, measured, derived | |
 | [BIB-404](bibliography/BIB-404.md) | VRAM savings for UD-Q4_K_XL; GDN state must be F32 | quant | web, code, derived | |
-| [BIB-405](bibliography/BIB-405.md) | Serial loop for 9 to 16 columns on Q8_0 tensors; ESIMD load width | sycl | web, code, measured, derived | |
+| [BIB-405](bibliography/BIB-405.md) | Serial loop for 9 to 16 columns on Q8_0 tensors; ESIMD load width | sycl | web, code, measured, derived | cost of a launch too low |
 | [BIB-406](bibliography/BIB-406.md) | hc_pre Q8_0 not fused on UD-Q4_K_XL; router for 9 to 16 tokens | sycl | code, measured, derived | |
 | [BIB-407](bibliography/BIB-407.md) | Which cache hints the compiler accepts; load_2d limits | sycl | code, measured, derived | |
 | [BIB-408](bibliography/BIB-408.md) | Token ids of the shortlist selector in DFlash-2; drafter window at 400k context | spec | code, measured, derived | |
 | [BIB-409](bibliography/BIB-409.md) | K-quant expert deduplication for 1 to 4 tokens; activation precision | sycl | code, derived | |
 | [BIB-410](bibliography/BIB-410.md) | Suffix automaton with cache hits and context shift; chunked GDN fusion conflict | spec | web, code, derived | |
-| [BIB-411](bibliography/BIB-411.md) | Grouped top-k scan on one core at 400k context; fused DFlash-2 conv | sycl | code, measured, derived | |
+| [BIB-411](bibliography/BIB-411.md) | Grouped top-k scan on one core at 400k context; fused DFlash-2 conv | sycl | code, measured, derived | cost of a launch too low |
 | [BIB-412](bibliography/BIB-412.md) | Load balance of DPAS attention splits; radix top-k; validation scripts | sycl | web, code, derived | |
 | [BIB-413](bibliography/BIB-413.md) | VRAM of recorded graphs; graph churn with kpool_pad 64 | sycl | web, code, measured, derived | |
 | [BIB-414](bibliography/BIB-414.md) | Streaming parser cost; DFlash-2 with several slots | spec | web, code, derived | |
@@ -443,17 +443,17 @@ Entry `BIB-033` collects numerical verification methods (certified pruning, exac
 | [BIB-420](bibliography/BIB-420.md) | Choice of p_min, n_max and suffix settings for UD-Q4_K_XL | spec | web, code, derived | |
 | [BIB-421](bibliography/BIB-421.md) | Deterministic oneDNN GEMM (PR 35259); primitive cache cost | method | web, code, derived | |
 | [BIB-422](bibliography/BIB-422.md) | DFlash-2 graph: splits, CPU fallbacks, replay as one graph | spec | web, code, measured | |
-| [BIB-423](bibliography/BIB-423.md) | DFlash-2 as one graph: selector GEMM, token embedding on the card | spec | code, measured, derived | |
+| [BIB-423](bibliography/BIB-423.md) | DFlash-2 as one graph: selector GEMM, token embedding on the card | spec | code, measured, derived | type of the embedding corrected |
 | [BIB-424](bibliography/BIB-424.md) | Memory cost of token_embd on the card | sycl | code, measured, derived | |
 | [BIB-425](bibliography/BIB-425.md) | Test plan: passkey, needles, KLD, PPL and speculative output (not run) | method | web, code, derived | |
 | [BIB-426](bibliography/BIB-426.md) | Edge cases: 395k prefill and 8 to 16 tokens; pooled index memory | sycl | code, derived | |
 | [BIB-427](bibliography/BIB-427.md) | Suffix drafting before DFlash-2: state, replay size, p_min | spec | code, derived | |
-| [BIB-428](bibliography/BIB-428.md) | Service settings and HTTP library settings | spec | code, measured, derived | |
+| [BIB-428](bibliography/BIB-428.md) | Service settings and HTTP library settings | spec | code, measured, derived | V2 adapter and locked memory corrected |
 | [BIB-429](bibliography/BIB-429.md) | DFlash-2 kernels: conv launches, SwiGLU column limit | spec | code, measured, derived | |
 | [BIB-430](bibliography/BIB-430.md) | Guards for the DFlash-2 shortlist head; operator test edge cases | spec | code, derived | |
 | [BIB-431](bibliography/BIB-431.md) | softmax on full logits, Q8_0 clamp in set_rows and rope | sycl | code, derived | |
 | [BIB-432](bibliography/BIB-432.md) | Grouped GEMM and get_rows for 8 to 16 tokens | sycl | code, derived | |
-| [BIB-433](bibliography/BIB-433.md) | Checklist for the final 400 tok/s run (plan) | method | code, measured, derived | |
+| [BIB-433](bibliography/BIB-433.md) | Checklist for the final 400 tok/s run (plan) | method | code, measured, derived | V2 adapter advice refuted |
 | [BIB-434](bibliography/BIB-434.md) | Alignment and register limits of expert deduplication for K-quants | sycl | code, derived | |
 | [BIB-435](bibliography/BIB-435.md) | Half-size drafter features (PR 35373); decision tree for traces | method | web, code, measured, derived | |
 | [BIB-436](bibliography/BIB-436.md) | PRs 33537, 34368, 35503; SAM Decoding | spec | web, derived | |
@@ -466,7 +466,7 @@ Entry `BIB-033` collects numerical verification methods (certified pruning, exac
 | [BIB-443](bibliography/BIB-443.md) | Register bank conflicts; chained drafters (renewal model) | spec+ | ref, web, measured, derived | |
 | [BIB-444](bibliography/BIB-444.md) | Six places where 1 and more tokens use different arithmetic | method | code, derived | |
 | [BIB-445](bibliography/BIB-445.md) | Compiler flags for ESIMD bank conflicts; F32 GEMV width (offline) | sycl | code, measured, derived | compiler output only |
-| [BIB-446](bibliography/BIB-446.md) | Gap between verify time and the byte floor; non-deterministic paths | spec | code, measured, derived | savings not measured |
+| [BIB-446](bibliography/BIB-446.md) | Gap between verify time and the byte floor; non-deterministic paths | spec | code, measured, derived | savings not measured; V2 adapter advice refuted |
 | [BIB-447](bibliography/BIB-447.md) | DFlash-2 against MTP on prose (prediction); KLD gate | spec | code, derived | prediction refuted |
 | [BIB-448](bibliography/BIB-448.md) | Determinism of sparse attention scan and radix top-k | method | code, derived | |
 | [BIB-449](bibliography/BIB-449.md) | Grouped GEMM with BN=16: registers and loads (offline) | sycl | code, measured, derived | compiler output only |
@@ -477,17 +477,17 @@ Entry `BIB-033` collects numerical verification methods (certified pruning, exac
 | [BIB-454](bibliography/BIB-454.md) | Plan: F32 expert deduplication for 2 to 8 tokens, multi-token GDN fusion | sycl | code, measured, derived | one tag corrected |
 | [BIB-455](bibliography/BIB-455.md) | Plan: one top-k over 8 rows, PR 35371, graph pool, out-of-order graph | spec | web, code, measured, derived | |
 | [BIB-456](bibliography/BIB-456.md) | Traps of recorded graphs with DFlash-2, replay and deduplication | sycl | web, code, derived | |
-| [BIB-457](bibliography/BIB-457.md) | KLD protocol for llama-perplexity in 32 GB; next bottlenecks | method | code, measured, derived | |
+| [BIB-457](bibliography/BIB-457.md) | KLD protocol for llama-perplexity in 32 GB; next bottlenecks | method | code, measured, derived | reference is not exact, see BIB-480 |
 | [BIB-458](bibliography/BIB-458.md) | hc_pre in ESIMD for Q8_0 and Q5_K (offline) | sycl | web, code, measured, derived | compiler output only |
 | [BIB-459](bibliography/BIB-459.md) | Output head for 8 to 16 tokens, token_embd placement, top-k pitfalls | sycl | code, measured, derived | |
-| [BIB-460](bibliography/BIB-460.md) | Out-of-order recorded graph: hazards | sycl | code, measured, derived | |
+| [BIB-460](bibliography/BIB-460.md) | Out-of-order recorded graph: hazards | sycl | code, measured, derived | cost of a barrier corrected |
 | [BIB-461](bibliography/BIB-461.md) | DFlash-2 with several slots on UD-Q4_K_XL | spec | code, measured, derived | |
 | [BIB-462](bibliography/BIB-462.md) | BF16 against F16 for multi-column conversions: overflow of SwiGLU outliers | sycl | code, measured, derived | |
 | [BIB-463](bibliography/BIB-463.md) | Prefill at 400k context, multi-turn reuse, needle tests (plan) | sycl | code, measured, derived | |
 | [BIB-464](bibliography/BIB-464.md) | Fused pooled gather and indexer (offline); mask compression | sycl | web, code, measured, derived | compiler output only |
 | [BIB-465](bibliography/BIB-465.md) | DFlash-2 draft pass: fused conv, matrix type; flat suffix automaton | spec | web, code, measured, derived | |
-| [BIB-466](bibliography/BIB-466.md) | Suspected causes of a slower single 2D argmax or top-k | sycl | code, measured, derived | one cause refuted, regression unproven |
-| [BIB-467](bibliography/BIB-467.md) | Plan for the final certification runs | method | code, measured, derived | |
+| [BIB-466](bibliography/BIB-466.md) | Suspected causes of a slower single 2D argmax or top-k | sycl | code, measured, derived | one cause refuted, regression unproven, old speed confirmed |
+| [BIB-467](bibliography/BIB-467.md) | Plan for the final certification runs | method | code, measured, derived | reference is not exact, see BIB-480 |
 | [BIB-468](bibliography/BIB-468.md) | DPAS attention for 8 to 32 tokens: local memory and split balance | sycl | web, code, measured, derived | |
 | [BIB-469](bibliography/BIB-469.md) | Hash compaction for grouped top-k (offline) | sycl | web, code, measured, derived | compiler output only |
 | [BIB-470](bibliography/BIB-470.md) | Two-pass radix top-k (offline) | sycl | web, code, measured, derived | compiler output only |
@@ -495,7 +495,19 @@ Entry `BIB-033` collects numerical verification methods (certified pruning, exac
 | [BIB-472](bibliography/BIB-472.md) | Upstream PRs 34985, 35005, 33586, 34417 and driver releases | method | web, code, derived | wording on an open PR corrected |
 | [BIB-473](bibliography/BIB-473.md) | GDN kernels for 8 to 32 tokens; F32 state over 409600 steps | model | web, code, measured, derived | |
 | [BIB-474](bibliography/BIB-474.md) | Choosing a path through the candidate lattice of a parallel drafter | spec | web, code, derived | |
-| [BIB-475](bibliography/BIB-475.md) | DFlash-2 drafters for Qwen4: public files compared, and fine-tuning on one card | spec | web, code, derived | |
+| [BIB-475](bibliography/BIB-475.md) | DFlash-2 drafters for Qwen4: public files compared, and fine-tuning on one card | spec | web, code, measured, derived | |
+| [BIB-476](bibliography/BIB-476.md) | Read bandwidth, launch cost and instruction rates of the B70 | sycl | measured, derived | |
+| [BIB-477](bibliography/BIB-477.md) | Expert weights in tiles of 16 rows, 16-bit activations on the systolic array | sycl | code, measured, derived | |
+| [BIB-478](bibliography/BIB-478.md) | Dense matrices times up to 8 tokens in FP32 vector arithmetic | sycl | measured, derived | |
+| [BIB-479](bibliography/BIB-479.md) | Host memory of the xe driver is not pinned; the per-layer embedding table | sycl | code, measured | |
+| [BIB-480](bibliography/BIB-480.md) | Numerical error of a backend against the same weights in FP32 | method | code, measured, derived | |
+| [BIB-481](bibliography/BIB-481.md) | Lifetime of memory: fused kernels, recorded graphs and the pool | sycl | code, measured | |
+| [BIB-482](bibliography/BIB-482.md) | Draft vocabulary: ranked token lists, coverage, two-stage heads for a drafter | spec | web, code, derived | |
+| [BIB-483](bibliography/BIB-483.md) | More accepted tokens without training: reuse, lookup, second pass, draft length | spec | web, code, derived | |
+| [BIB-484](bibliography/BIB-484.md) | Exact ways to read fewer bytes in a verify round of a mixture of experts | spec | web, code, derived | |
+| [BIB-485](bibliography/BIB-485.md) | Strata: another SYCL engine with the same model files on the same card | sycl | web, code, derived | |
+| [BIB-486](bibliography/BIB-486.md) | Two-stage output head: a 2-bit sketch, exact finalists, and a certificate | spec | measured, derived, web | |
+| [BIB-487](bibliography/BIB-487.md) | Arcane and arc-engine: cost of a verified token, draft trees, kernels on Intel cards | sycl | web, derived | |
 
 ## Candidate techniques ranked for this machine
 
@@ -1029,6 +1041,19 @@ Tier 1 (B70 SYCL): lossless, highest leverage on current `8.78 ms/tok` PTI hot b
 462. `CAND-916` **WAVE 220 Post-Step-7a Upstream Queue: `PR #34417` (`BF16` Batched `MUL_MAT` GEMM), `PR #35253` (Short-Row `CONCAT`), & `PR #33586` (`-bs` Backend-Graph Speculative Verify A/B for `temp > 0`) + Intel `compute-runtime`/IGC Xe2 VMM Guardrails** (`BIB-472`): eliminates serial per-batch `oneDNN` on `BF16` batched matmul, packs short QSA/DFlash2 `CONCAT` rows, and tracks backend rejection sampling while validating VMM-pinned graph slots.
 463. `CAND-917` **WAVE 220 `30`-Layer `GDN` Multi-Token `COLS = 2 / 4` ESIMD (`L1UC_L2C` Load + `L1UC_L2WB` Store + `REPLAY` + Double-Buffered `1 KiB` SLM `FUSE_NORM_GATE`, `4/4` `bmg_g31` AOT `128-GRF`, `0 B` Spill, `-0.35..-0.95 ms/verify`) + `ssm_conv.cpp:326` `n_t <= 31` Fix** (`BIB-473`): solves `esimd/common.hpp:601` LSC store hint (`L1UC_L2WB`), stops `125.8-503.3 MB` GDN state from evicting shared `q/k/pk` out of L1, cuts `q/k/prologue` transcendentals `2x` (`-np 1`) / `4x` (`-np 2..4`), and fuses `30` `rms_norm_mul_gate` launches.
 464. `CAND-918` **WAVE 220 `409,600`-Step `FP64`-Reference GDN Stability Proof (`FP32` `esimd::exp2 == exp` = `3.96e-5` vs `FP16 RNE` `336x` & `BF16 RNE` `4,823x` Worse, `arXiv:2612.29580`) Permanently Locking `LLAMA_GDN_STATE_TYPE=f32`** (`BIB-473`): derives exact RNE stall horizons ($\tau_{\text{stall}} = 2^{p+1}$: `256` `BF16`, `2,048` `FP16`, `16.78M` `FP32`), proves zero `esimd::exp2` drift at `409.6k`, and proves `FP32` GDN state costs only `60 MiB/slot` (`< 0.76%` of 32 GiB at `-np 4`).
+465. `CAND-919` Draft vocabulary from a ranked list of token ids: the list of basalt, filled with low ids to 65536 entries (`BIB-482`).
+466. `CAND-920` Two-stage head over all tokens for the drafter: a copy in 2 bits, exact scores for the best 32 to 1024 per position (`BIB-482`). Replaced by `CAND-928`.
+467. `CAND-921` Draft length for each round from the acceptance of each position and the measured time for each length (`BIB-483`).
+468. `CAND-922` Looked-up text behind a full drafted block, only after a match of at least 8 tokens (`BIB-483`).
+469. `CAND-923` No selection in the sparse attention while all blocks fit (`BIB-484`).
+470. `CAND-924` Output head in tiles, then a bounded two-stage head for greedy requests (`BIB-484`). Replaced by `CAND-927`.
+471. `CAND-925` Router matrix in BF16, bit-exact for both target files (`BIB-484`).
+472. `CAND-926` Next dense matrix loaded into the L2 cache by kernels that leave the memory bus idle (`BIB-485`).
+473. `CAND-927` Output head of the target in two stages with a certificate, for greedy requests and top-k (`BIB-486`).
+474. `CAND-928` The same sketch for the drafter over all tokens, with the 16 strongest inputs multiplied exactly and no certificate (`BIB-486`).
+475. `CAND-929` Exact sampling without a top-k limit in two stages, with noise that depends only on seed, position and token (`BIB-486`).
+476. `CAND-930` Tree of drafts with the same number of rows as the chain, stored depth first, states of the delta net saved inside the kernel (`BIB-487`).
+477. `CAND-931` Neighboring kernels with the same number of registers per thread (`BIB-487`).
 
 Tier 2 (B70 SYCL): lossless, medium effort, MoE fusion and Level Zero / IGC polish.
 1. `CAND-46` Add `if constexpr (replay)` support to `launch_gated_delta_net_esimd` (`gated_delta_net.cpp:695`) so `K=1` GDN Replay (PR `#32944` / `ReplaySSM` arXiv:2610.13778) stays on ESIMD during `draft-mtp` verify, saving `94.5 MB` (`~0.19 ms`) of state snapshot writes per 4-token verify step (`BIB-040`).
