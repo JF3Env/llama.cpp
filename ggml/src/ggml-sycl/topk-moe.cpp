@@ -861,7 +861,7 @@ static int ggml_sycl_fuse_router_topk_moe(ggml_backend_sycl_context & ctx, ggml_
     queue_ptr   stream    = ctx.stream();
     ggml_sycl_set_device(ctx.device);
     ggml_sycl_mul_mat_vec_f32_topk_moe_esimd(
-        ctx.get_router_done_cnt_buf(stream), (const float *) W->data, (const float *) act->data,
+        ctx.get_group_counters(stream)->router_done, (const float *) W->data, (const float *) act->data,
         (float *) logits->data, (float *) weights->data, (int32_t *) ids->data,
         (int) W->ne[0], (int) W->ne[1], scale_val, stream);
     return n_ops - 1;

@@ -2,6 +2,7 @@
 #define GGML_SYCL_FUSION_HPP
 
 #include <initializer_list>
+#include <vector>
 
 #include "common.hpp"
 
@@ -19,6 +20,22 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
 // fusion also checks that its outputs and the nodes in between do not overwrite an input.
 // Tensors without memory count as disjoint: graph_optimize runs before the allocation.
 bool ggml_sycl_spans_disjoint(const ggml_tensor * a, const ggml_tensor * b);
+
+// the tensor that owns the memory of t
+const ggml_tensor * ggml_sycl_view_root(const ggml_tensor * t);
+
+// true if the backend has nothing to do for the node
+bool ggml_sycl_is_idle(const ggml_tensor * node);
+
+struct ggml_backend_graph_optimize_params;
+
+// A launch can compute nodes that are not neighbors. graph_optimize moves them into one run, with the views of their results, and the launch is found again at the first node of the run.
+// `nodes` has all nodes that the launch computes. The rest of the graph reads only the result of the last one and what the nodes store into other tensors.
+//
+// ggml_sycl_gather_run() returns the index of the last node, -1 if the nodes cannot be moved.
+// ggml_sycl_match_run() returns the number of nodes in the run that starts at node i, 0 if these are not the nodes or the last result overwrites an input.
+int ggml_sycl_gather_run(ggml_cgraph * cgraph, const std::vector<const ggml_tensor *> & nodes, ggml_backend_graph_optimize_params * params);
+int ggml_sycl_match_run(const ggml_cgraph * cgraph, int i, const std::vector<const ggml_tensor *> & nodes);
 
 struct ggml_sycl_moe_weighted_reduction_match {
     const ggml_tensor * experts      = nullptr;
@@ -43,7 +60,6 @@ int  ggml_sycl_try_fuse_hc_post_rms_mul(ggml_backend_sycl_context & ctx, ggml_cg
 int  ggml_sycl_try_fuse_shexp_hc_post(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i);
 int  ggml_sycl_try_fuse_moe_hc_post(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i);
 
-struct ggml_backend_graph_optimize_params;
 // moves the weighted sum of the experts right in front of the hc_post at post_idx, unless it is before node `first`
 void ggml_sycl_gather_moe_hc_post(ggml_cgraph * cgraph, int first, int post_idx, ggml_backend_graph_optimize_params * params);
 struct ggml_sycl_gated_delta_net_fused_cache;

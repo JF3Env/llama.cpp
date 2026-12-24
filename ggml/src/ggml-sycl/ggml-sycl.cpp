@@ -66,6 +66,7 @@
 #include "ggml-sycl/backend.hpp"
 #include "ggml-sycl/binbcast.hpp"
 #include "ggml-sycl/common.hpp"
+#include "ggml-sycl/delta-net.hpp"
 #include "ggml-sycl/dense.hpp"
 #include "ggml-sycl/output-search.hpp"
 #include "ggml-sycl/element_wise.hpp"
@@ -7720,11 +7721,6 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
-static bool ggml_sycl_is_view_or_noop(const ggml_tensor * t) {
-    return ggml_is_empty(t) || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_TRANSPOSE ||
-           t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_NONE;
-}
-
 // match gated_delta_net + the strided cpy that scatters its state snapshots into the cache
 // (slot i -> rollback group i, slot 0 newest), so the kernel can write them and skip the cpy.
 // returns the number of following nodes to skip (0 = no fusion)
@@ -7761,7 +7757,7 @@ int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_idx,
     int                 skip = 0;
     for (int j = node_idx + 1; j < cgraph->n_nodes && cpy == nullptr; ++j) {
         const ggml_tensor * n = cgraph->nodes[j];
-        if (ggml_sycl_is_view_or_noop(n) || (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        if (ggml_sycl_is_idle(n)) {
             continue;
         }
         if (n->op != GGML_OP_CPY || (n->flags & GGML_TENSOR_FLAG_OUTPUT)) {
@@ -7819,7 +7815,7 @@ int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_idx,
         int     n_in    = 0;
         for (int j = node_idx + skip + 1; n_in < 4 && j < cgraph->n_nodes; ++j) {
             const ggml_tensor * n = cgraph->nodes[j];
-            if (ggml_sycl_is_view_or_noop(n) || (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            if (ggml_sycl_is_idle(n)) {
                 continue;
             }
             const ggml_tensor * in = gdn->src[1 + n_in];
@@ -7885,13 +7881,36 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         }
     } q8_cache_guard(sycl_ctx);
 
+    // the caches must forget what these nodes have overwritten
+    const auto forget_written = [&](int first, int last) {
+        for (int k = first; k <= last; ++k) {
+            const ggml_tensor * written = cgraph->nodes[k];
+            if (ggml_sycl_is_idle(written)) {
+                continue;
+            }
+            if (written->data != nullptr) {
+                const size_t wspan = ggml_sycl_tensor_write_span(written);
+                sycl_ctx->q8_1_cache_invalidate(written->data, wspan);
+                sycl_ctx->moe_dedup_invalidate(written->data, wspan);
+            }
+            if (written->op == GGML_OP_CPY && written->src[1] != nullptr && written->src[1]->data != nullptr) {
+                const size_t wspan1 = ggml_sycl_tensor_write_span(written->src[1]);
+                sycl_ctx->q8_1_cache_invalidate(written->src[1]->data, wspan1);
+                sycl_ctx->moe_dedup_invalidate(written->src[1]->data, wspan1);
+            }
+        }
+    };
+
     ggml_sycl_conv_window_match conv_window;
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
-        if (ggml_sycl_is_view_or_noop(node)) {
+        if (ggml_sycl_is_idle(node)) {
             continue;
         }
-        if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+
+        if (const int n = ggml_sycl_try_fuse_delta_net(*sycl_ctx, cgraph, i)) {
+            forget_written(i, i + n - 1);
+            i += n - 1;
             continue;
         }
 
@@ -8163,22 +8182,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         };
 
         dispatch_step(i);
-        for (int k = step_start; k <= i; ++k) {
-            const ggml_tensor * written = cgraph->nodes[k];
-            if (ggml_sycl_is_view_or_noop(written) || (written->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
-                continue;
-            }
-            if (written->data != nullptr) {
-                const size_t wspan = ggml_sycl_tensor_write_span(written);
-                sycl_ctx->q8_1_cache_invalidate(written->data, wspan);
-                sycl_ctx->moe_dedup_invalidate(written->data, wspan);
-            }
-            if (written->op == GGML_OP_CPY && written->src[1] != nullptr && written->src[1]->data != nullptr) {
-                const size_t wspan1 = ggml_sycl_tensor_write_span(written->src[1]);
-                sycl_ctx->q8_1_cache_invalidate(written->src[1]->data, wspan1);
-                sycl_ctx->moe_dedup_invalidate(written->src[1]->data, wspan1);
-            }
-        }
+        forget_written(step_start, i);
     }
 }
 
@@ -8434,7 +8438,7 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
         ggml_tensor * node = cgraph->nodes[i];
 
         // skip the nodes that ggml_backend_sycl_graph_compute_impl() does not run
-        if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_sycl_is_view_or_noop(node)) {
+        if (ggml_sycl_is_idle(node)) {
             continue;
         }
 
@@ -8533,7 +8537,7 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
     ggml_sycl_set_main_device(sycl_ctx->device);
     flush_pending_host_inputs(sycl_ctx);
     sycl_ctx->get_moe_dedup_buf(sycl_ctx->stream());
-    sycl_ctx->get_router_done_cnt_buf(sycl_ctx->stream());
+    sycl_ctx->get_group_counters(sycl_ctx->stream());
     sycl_ctx->ensure_q8_1_cache(sycl_ctx->stream());
 
 #ifdef GGML_SYCL_GRAPH
@@ -8702,6 +8706,13 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
     };
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        i = std::max(i, ggml_sycl_gather_delta_net(ctx, cgraph, i, params));
+    }
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (const int n = ggml_sycl_match_delta_net(ctx, cgraph, i)) {
+            i += n - 1;
+            continue;
+        }
         if (cgraph->nodes[i]->op == GGML_OP_CONCAT || cgraph->nodes[i]->op == GGML_OP_GET_ROWS) {
             ggml_sycl_conv_window_match match;
             if (ggml_sycl_match_conv_window(cgraph, i, match)) {
@@ -8759,7 +8770,7 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
         if (const int n = ggml_sycl_match_moe_tiles(ctx, cgraph, i)) {
             moe_end = i + n;
-            i += 3;
+            i += n - 1;
             continue;
         }
         if (ggml_sycl_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, {}) ||

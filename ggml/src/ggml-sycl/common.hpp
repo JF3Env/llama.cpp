@@ -547,6 +547,12 @@ struct sdpa_partition {
 };
 #endif
 
+// Counters in device memory for the work groups of a launch. They start at 0 and keep their values from launch to launch.
+struct ggml_sycl_group_counters {
+    uint32_t router_done[16];
+    uint32_t delta_net_readers[32];  // see delta-net-kernels.hpp
+};
+
 struct ggml_backend_sycl_context {
     int device;
     std::string name;
@@ -583,12 +589,12 @@ struct ggml_backend_sycl_context {
             }
             moe_dedup_buf = nullptr;
         }
-        if (router_done_cnt_buf != nullptr && router_done_cnt_q != nullptr) {
+        if (group_counters != nullptr && group_counters_q != nullptr) {
             try {
-                sycl::free(router_done_cnt_buf, *router_done_cnt_q);
+                sycl::free(group_counters, *group_counters_q);
             } catch (...) {
             }
-            router_done_cnt_buf = nullptr;
+            group_counters = nullptr;
         }
         if (q8_1_cache_pool != nullptr && q8_1_cache_q != nullptr) {
             try {
@@ -698,13 +704,13 @@ struct ggml_backend_sycl_context {
         return moe_dedup_buf;
     }
 
-    uint32_t * get_router_done_cnt_buf(sycl::queue * q) {
-        if (router_done_cnt_buf == nullptr) {
-            router_done_cnt_buf = sycl::malloc_device<uint32_t>(16, *q);
-            q->memset(router_done_cnt_buf, 0, 16 * sizeof(uint32_t)).wait();
-            router_done_cnt_q = q;
+    ggml_sycl_group_counters * get_group_counters(sycl::queue * q) {
+        if (group_counters == nullptr) {
+            group_counters = sycl::malloc_device<ggml_sycl_group_counters>(1, *q);
+            q->memset(group_counters, 0, sizeof(*group_counters)).wait();
+            group_counters_q = q;
         }
-        return router_done_cnt_buf;
+        return group_counters;
     }
 
     void moe_dedup_invalidate(const void * dst_ptr, size_t dst_bytes) {
@@ -762,8 +768,8 @@ struct ggml_backend_sycl_context {
 
     void *                     moe_dedup_buf          = nullptr;
     sycl::queue *              moe_dedup_q            = nullptr;
-    uint32_t *                 router_done_cnt_buf    = nullptr;
-    sycl::queue *              router_done_cnt_q      = nullptr;
+    ggml_sycl_group_counters * group_counters         = nullptr;
+    sycl::queue *              group_counters_q       = nullptr;
     uint32_t *                 top_k_rows_buf         = nullptr;
     size_t                     top_k_rows_buf_elems   = 0;
     sycl::queue *              top_k_rows_q           = nullptr;
