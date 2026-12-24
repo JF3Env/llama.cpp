@@ -21,6 +21,7 @@
 #include "fattn-onednn.hpp"
 #include "fattn-sparse.hpp"
 #include "fattn-dpas.hpp"
+#include "fattn-few.hpp"
 
 #define FATTN_VEC_CASE(D, type_K, type_V)                                                                        \
     {                                                                                                            \
@@ -98,6 +99,7 @@ static void ggml_sycl_flash_attn_ext_vec(ggml_backend_sycl_context & ctx, ggml_t
 enum best_fattn_kernel {
     BEST_FATTN_KERNEL_NONE     =   0,
     BEST_FATTN_KERNEL_VEC      = 100,
+    BEST_FATTN_KERNEL_FEW      = 110, // f16 / q8_0 K/V, up to 8 tokens on Xe2 XMX
     BEST_FATTN_KERNEL_DPAS     = 120, // q4_0 / q8_0 K/V decode on Xe2 XMX
     BEST_FATTN_KERNEL_ONEDNN   = 150, // oneDNN SDPA: native F16 (PR #25222)
     BEST_FATTN_KERNEL_TILE     = 200,
@@ -140,6 +142,10 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
     const bool bias_indexed = ggml_flash_attn_ext_bias_is_indexed(dst);
+
+    if (ggml_sycl_flash_attn_ext_few_supported(device, dst)) {
+        return BEST_FATTN_KERNEL_FEW;
+    }
 
     if (dst->src[5] != nullptr) {
         return ggml_sycl_flash_attn_ext_dpas_supported(device, dst) ? BEST_FATTN_KERNEL_DPAS : BEST_FATTN_KERNEL_NONE;
@@ -363,6 +369,7 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
         if (k == BEST_FATTN_KERNEL_ONEDNN)  kname = "ONEDNN";
         if (k == BEST_FATTN_KERNEL_VEC)  kname = "VEC";
         if (k == BEST_FATTN_KERNEL_DPAS) kname = "DPAS";
+        if (k == BEST_FATTN_KERNEL_FEW)  kname = "FEW";
         int64_t delta = 0;
         if (Dk == 256) {
             delta = cur_nkv - last_nkv_d256;
@@ -395,6 +402,9 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
         case BEST_FATTN_KERNEL_VEC:
             ggml_sycl_flash_attn_ext_vec(ctx, dst);
             break;
+        case BEST_FATTN_KERNEL_FEW:
+            ggml_sycl_flash_attn_ext_few(ctx, dst);
+            break;
         case BEST_FATTN_KERNEL_DPAS:
             ggml_sycl_flash_attn_ext_dpas(ctx, dst);
             break;
@@ -426,6 +436,7 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
             if (kb == BEST_FATTN_KERNEL_TILE) kname = "TILE";
             if (kb == BEST_FATTN_KERNEL_VEC) kname = "VEC";
             if (kb == BEST_FATTN_KERNEL_DPAS) kname = "DPAS";
+            if (kb == BEST_FATTN_KERNEL_FEW) kname = "FEW";
             GGML_LOG_INFO("[FA-DIAG] #%d %s D=%d n_kv=%lld n_q=%lld "
                     "n_qh=%lld n_kvh=%lld K=%s V=%s "
                     "nb1=%zu nb2=%zu first 64 floats:\n",

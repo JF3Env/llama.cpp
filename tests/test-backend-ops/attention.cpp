@@ -1818,6 +1818,16 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 4, 5000, 512, 2, n_slices, type_KV));
         }
     }
+    // few tokens: the live cells are a small part of the list, or every token has its own list and one is empty
+    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        for (int64_t hs : {64, 128, 256}) {
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(hs, 2, 8, 200, 2048, 8, 1, type_KV));
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(hs, 2, 4, 3000, 576, 1, 5, type_KV, true));
+            for (int64_t nb : {1, 5, 8}) {
+                test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {8, 1}, 1088, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}));
+            }
+        }
+    }
     // QSA prefill: a few tokens per slice over their group's cells
     for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
         for (int64_t nb : {2, 7, 8}) {
