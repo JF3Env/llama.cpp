@@ -37,32 +37,6 @@
 #include <string>
 #include <vector>
 
-#ifdef __linux__
-#include <cstdio>
-#include <sys/mman.h>
-#include <unistd.h>
-
-static size_t llama_linux_mem_available_bytes() {
-    FILE * f = std::fopen("/proc/meminfo", "r");
-    if (!f) {
-        return 0;
-    }
-    char   line[256];
-    size_t avail_kb = 0;
-    while (std::fgets(line, sizeof(line), f)) {
-        if (std::strncmp(line, "MemAvailable:", 13) == 0) {
-            unsigned long long kb = 0;
-            if (std::sscanf(line + 13, "%llu", &kb) == 1) {
-                avail_kb = (size_t) kb;
-            }
-            break;
-        }
-    }
-    std::fclose(f);
-    return avail_kb * 1024ull;
-}
-#endif
-
 static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
     switch (arch) {
         case LLM_ARCH_CLIP:
@@ -2004,10 +1978,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         return {dev, &pimpl->gpu_buft_list.at(dev)};
     };
 
-    // assign the input layer
-    // there is very little benefit to offloading the input layer, so always keep it on the CPU
-    pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
-
     // assign the repeating layers to the devices according to the splits
     pimpl->dev_layer.resize(n_layer_all);
     for (int il = 0; il < n_layer_all; ++il) {
@@ -2016,6 +1986,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // assign the output layer
     pimpl->dev_output = get_layer_buft_list(n_layer_all);
+
+    // assign the input layer
+    // the CPU is fast enough for it, but with all the other layers offloaded this would be the only part of the graph on the CPU
+    pimpl->dev_input = act_gpu_layers > n_layer_all ? pimpl->dev_layer[0] : llama_model::impl::layer_dev { cpu_dev, &pimpl->cpu_buft_list };
 
     const auto TENSOR_NOT_REQUIRED = llama_model_loader::TENSOR_NOT_REQUIRED;
 
@@ -2053,25 +2027,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     ml.done_getting_tensors();
 
-    bool preload_lazy = false;
     if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
-#ifdef __linux__
-        const char * env_preload   = std::getenv("LLAMA_LAZY_PRELOAD");
-        const bool   allow_preload = !env_preload || std::atoi(env_preload) != 0;
-        const size_t lazy_bytes    = ml.lazy.n_bytes();
-        const size_t avail_bytes   = (ml.use_mmap && !ml.no_alloc && !use_mlock) ? llama_linux_mem_available_bytes() : 0;
-        if (!ml.no_alloc && allow_preload && ml.lazy.mode == LLAMA_LAZY_MODE_AUTO &&
-            lazy_bytes > 0 && avail_bytes > 0 && lazy_bytes <= avail_bytes / 2) {
-            preload_lazy = true;
-            LLAMA_LOG_INFO("%s: preloading '%s' (%zu MiB) into pageable page cache (MemAvailable=%zu MiB)\n",
-                    __func__, per_layer_tok_embd->name, lazy_bytes / (1024 * 1024), avail_bytes / (1024 * 1024));
-        } else
-#endif
-        {
-            LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, per_layer_tok_embd->name);
+        LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, per_layer_tok_embd->name);
 
-            can_prefetch.insert(per_layer_tok_embd);
-        }
+        can_prefetch.insert(per_layer_tok_embd);
     }
 
     // populate tensors_by_name
@@ -2094,44 +2053,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
     ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
-
-#ifdef __linux__
-    if (preload_lazy && ml.mappings.size() == ml.files.size()) {
-        const size_t     page_size   = (size_t) sysconf(_SC_PAGESIZE);
-        constexpr size_t chunk_bytes = 4ull * 1024 * 1024;
-        volatile uint8_t touch       = 0;
-        for (uint32_t idx = 0; idx < ml.files.size(); ++idx) {
-            const auto & lazy_r = ml.lazy.for_file(idx);
-            if (lazy_r.empty()) {
-                continue;
-            }
-            const uint8_t * base  = (const uint8_t *) ml.mappings.at(idx)->addr();
-            const size_t    fsize = ml.mappings.at(idx)->size();
-            for (const auto & r : lazy_r) {
-                const size_t beg = r.first & ~(page_size - 1);
-                const size_t end = std::min((r.second + page_size - 1) & ~(page_size - 1), fsize);
-                if (beg >= end) {
-                    continue;
-                }
-                posix_madvise(const_cast<uint8_t *>(base + beg), end - beg, POSIX_MADV_SEQUENTIAL);
-                for (size_t pos = beg; pos < end; pos += chunk_bytes) {
-                    const size_t next = pos + chunk_bytes;
-                    if (next < end) {
-                        posix_madvise(const_cast<uint8_t *>(base + next), std::min(chunk_bytes, end - next), POSIX_MADV_WILLNEED);
-                    }
-                    const size_t cur_end = std::min(pos + chunk_bytes, end);
-                    uint8_t sum = 0;
-                    for (size_t off = pos; off < cur_end; off += page_size) {
-                        sum ^= base[off];
-                    }
-                    touch = (uint8_t) (touch ^ sum);
-                }
-                posix_madvise(const_cast<uint8_t *>(base + beg), end - beg, POSIX_MADV_RANDOM);
-            }
-        }
-        (void) touch;
-    }
-#endif
 
     // create the backend buffers
     // note: the buffers are owned by pimpl->ctxs_bufs, this is a raw-pointer view used to load the data

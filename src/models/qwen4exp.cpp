@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cstring>
+#include <numeric>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -1643,7 +1644,8 @@ public:
         return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
     }
 
-    ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
+    ggml_tensor * rows  = nullptr; // I32 [ple_n_heads * n_tokens]
+    ggml_tensor * table = nullptr; // [ple_head_dim, ple_n_heads * n_tokens], copy of the rows of a table in host memory, or nullptr
 
     const llama_model & model;
 
@@ -1652,6 +1654,7 @@ public:
 
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
+    std::vector<uint8_t>     row_data;
 };
 
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
@@ -1727,13 +1730,19 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         }
     }
 
-    {
-        ggml_tensor * ple = model.per_layer_tok_embd;
+    const ggml_tensor * ple = model.per_layer_tok_embd;
 
-        const bool prefetch = model.can_prefetch.count(ple);
-        if (prefetch) {
-            llama_prefetch_rows(ple, idx.data(), idx.size());
+    if (model.can_prefetch.count(ple)) {
+        llama_prefetch_rows(ple, idx.data(), idx.size());
+    }
+
+    if (table) {
+        row_data.resize(ggml_nbytes(table));
+        for (size_t i = 0; i < idx.size(); ++i) {
+            memcpy(row_data.data() + i*table->nb[1], (const uint8_t *) ple->data + idx[i]*ple->nb[1], table->nb[1]);
         }
+        ggml_backend_tensor_set(table, row_data.data(), 0, row_data.size());
+        std::iota(idx.begin(), idx.end(), 0);
     }
 
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
@@ -1789,11 +1798,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
 
     ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
     ggml_set_input(ple_inp->rows);
-    ggml_tensor * rows = ple_inp->rows;
+    ggml_tensor * rows  = ple_inp->rows;
+    ggml_tensor * table = model.per_layer_tok_embd;
+
+    // the table has GiBs in host memory and a graph reads only a few KiB of it: copy these rows, then the graph can run on the device
+    if (table->buffer == nullptr || ggml_backend_buffer_is_host(table->buffer)) {
+        table = ggml_new_tensor_2d(ctx0, table->type, table->ne[0], n_heads * n_tokens);
+        ggml_set_input(table);
+        ple_inp->table = table;
+    }
     res->add_input(std::move(ple_inp));
 
     // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
-    ggml_tensor * emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
+    ggml_tensor * emb = ggml_get_rows(ctx0, table, rows);
     if (model.per_layer_tok_embd_s) {
         emb = ggml_scale(ctx0, emb, model.per_layer_tok_embd_scale);
     }
