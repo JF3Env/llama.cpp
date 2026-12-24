@@ -7,17 +7,13 @@
 //
 // An activation becomes a 16-bit integer: value = scale * (256 * high + low), both bytes signed. The dot products of integers are exact, so the result of a row does not depend on the rows that are computed together with it.
 
-#include "xmx-compat.hpp"
+#include "xe2.hpp"
 
 #include "ggml-common.h"
 
-#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
-
-#include <utility>
-
 namespace ggml_sycl_tiles {
 
-using namespace sycl::ext::intel::esimd;
+using namespace ggml_sycl_xe2;
 namespace xmx = ggml_sycl_xmx::esimd;
 
 static constexpr int ROWS     = 16;              // of a tile
@@ -44,42 +40,6 @@ struct packed_halves {
 };
 
 static_assert(sizeof(packed_block) == 576 && sizeof(packed_halves) == 1152);
-
-template <typename F, int... I> static ESIMD_INLINE void repeat(F && f, std::integer_sequence<int, I...>) {
-    (f(std::integral_constant<int, I>{}), ...);
-}
-
-// f(0) ... f(N - 1) with integral constants: an index that picks registers must be known at compile time
-template <int N, typename F> static ESIMD_INLINE void repeat(F && f) {
-    repeat(f, std::make_integer_sequence<int, N>{});
-}
-
-// N values from an address with 8-byte alignment, in messages of up to 512 bytes
-template <typename T, int N, typename Props> static ESIMD_INLINE simd<T, N> load(const void * from, Props props) {
-    constexpr int         WORDS = N * sizeof(T) / 4;
-    constexpr int         BIG   = WORDS / 128;
-    constexpr int         REST  = WORDS % 128;
-    const uint32_t *      p     = static_cast<const uint32_t *>(from);
-    simd<uint32_t, WORDS> v;
-    repeat<BIG>([&](auto value) SYCL_ESIMD_FUNCTION {
-        constexpr int I = value;
-        simd<uint64_t, 64> part                 = block_load<uint64_t, 64>(reinterpret_cast<const uint64_t *>(p + I * 128), props);
-        v.template select<128, 1>(I * 128) = part.template bit_cast_view<uint32_t>();
-    });
-    if constexpr (REST > 0) {
-        v.template select<REST, 1>(BIG * 128) = block_load<uint32_t, REST>(p + BIG * 128, props);
-    }
-    return v.template bit_cast_view<T>();
-}
-
-template <typename T, int N> static ESIMD_INLINE simd<T, N> load(const void * from) {
-    return load<T, N>(from, properties{ alignment<8> });
-}
-
-// weights are used once, they stay out of L1
-template <int WORDS> static ESIMD_INLINE simd<uint32_t, WORDS> load_weights(const void * from) {
-    return load<uint32_t, WORDS>(from, properties{ cache_hint_L1<cache_hint::uncached>, cache_hint_L2<cache_hint::cached>, alignment<8> });
-}
 
 // every byte of v shifted right by SHIFT, or left if it is negative; the caller masks the bits of the next byte
 template <int SHIFT> static ESIMD_INLINE simd<uint32_t, 128> shifted(simd<uint32_t, 128> v) {
@@ -396,30 +356,6 @@ template <typename block_q_t> struct tile_of {
     using block_t = block_q_t;
     using type    = std::conditional_t<std::is_same_v<block_q_t, block_q6_K>, tile_q6_k, tile_q45_k<block_q_t>>;
 };
-
-// An ESIMD kernel with GRF registers for each thread
-template <int GRF, int DIMS, typename F> struct esimd_kernel {
-    F body;
-
-    void operator()(sycl::nd_item<DIMS> it) const SYCL_ESIMD_KERNEL { body(it); }
-
-    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
-        return sycl::ext::oneapi::experimental::properties{ sycl::ext::intel::experimental::grf_size<GRF> };
-    }
-};
-
-template <int GRF, int DIMS, typename F> static sycl::event launch(sycl::queue & q, const sycl::nd_range<DIMS> & range, const F & body) {
-    return q.parallel_for(range, esimd_kernel<GRF, DIMS, F>{ body });
-}
-
-// one thread for each index
-template <int GRF, int DIMS, typename F> static sycl::event launch(sycl::queue & q, const sycl::range<DIMS> & range, const F & body) {
-    sycl::range<DIMS> one = range;
-    for (int i = 0; i < DIMS; ++i) {
-        one[i] = 1;
-    }
-    return launch<GRF>(q, sycl::nd_range<DIMS>(range, one), body);
-}
 
 // Moves a weight in the GGUF layout into tiles, in place. n_blocks is the length of a row.
 template <typename block_q_t> static void launch_to_tiles(sycl::queue & q, block_q_t * data, size_t n_tiles, int n_blocks) {

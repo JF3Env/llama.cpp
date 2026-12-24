@@ -1,0 +1,244 @@
+#ifndef GGML_SYCL_DENSE_KERNELS_HPP
+#define GGML_SYCL_DENSE_KERNELS_HPP
+
+// Dense weights times the inputs of up to 8 tokens, in FP32 arithmetic.
+//
+// For so few tokens the memory of the GPU is the limit. The vector units have the time to turn each weight into a float and to multiply it with the inputs of all tokens, so the inputs need no conversion and no launch for it.
+
+#include "xe2.hpp"
+
+namespace ggml_sycl_dense {
+
+using namespace ggml_sycl_xe2;
+
+static constexpr int MAX_TOKENS = 8;
+static constexpr int ROWS       = 4;   // of a thread
+static constexpr int BLOCK      = 32;  // inputs with one scale in Q8_0
+static constexpr int MAX_TEAM   = 32;  // threads that share the inputs of a row
+
+// Q8_0 in the reordered layout: the quants of all rows, then the scales of all rows
+struct q8_0_matrix {
+    static constexpr int INPUT_BYTES = 1;
+
+    const int8_t *     quants;
+    const sycl::half * scales;
+    int                n_inputs;
+    int                n_rows;
+
+    q8_0_matrix(const void * data, int n_inputs, int n_rows)
+        : quants(static_cast<const int8_t *>(data)), scales(reinterpret_cast<const sycl::half *>(quants + (size_t) n_inputs * n_rows)), n_inputs(n_inputs), n_rows(n_rows) {}
+};
+
+struct bf16_bits {
+    uint16_t bits;
+};
+
+template <typename value_t> struct float_matrix {
+    static constexpr int INPUT_BYTES = sizeof(value_t);
+
+    const value_t * values;
+    int             n_inputs;
+    int             n_rows;
+
+    float_matrix(const void * data, int n_inputs, int n_rows) : values(static_cast<const value_t *>(data)), n_inputs(n_inputs), n_rows(n_rows) {}
+};
+
+// ROWS rows of a matrix, N inputs from `input` on, in stages of STAGE inputs
+template <typename matrix_t, int N, int STAGE> struct matrix_rows;
+
+template <int N, int STAGE> struct matrix_rows<q8_0_matrix, N, STAGE> {
+    static constexpr int PER_ROW   = N / BLOCK;
+    static constexpr int PER_STAGE = STAGE / BLOCK;
+
+    struct stage {
+        simd<int8_t, ROWS * STAGE>    quants;
+        simd<float, ROWS * PER_STAGE> scales;
+
+        template <int R, int I> ESIMD_INLINE simd<float, 16> weights() {
+            simd<float, 16> q = convert<float>(simd<int8_t, 16>(quants.template select<16, 1>(R * STAGE + I)));
+            return q * (float) scales[R * PER_STAGE + I / BLOCK];
+        }
+    };
+
+    const int8_t *                   from;
+    size_t                           stride;
+    simd<sycl::half, ROWS * PER_ROW> scales;
+
+    ESIMD_INLINE matrix_rows(const q8_0_matrix & m, int row, int input) : from(m.quants + (size_t) row * m.n_inputs + input), stride(m.n_inputs) {
+        const sycl::half * s = m.scales + ((size_t) row * m.n_inputs + input) / BLOCK;
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            simd<uint32_t, PER_ROW / 2> part                = load_weights<PER_ROW / 2>(s + r * (stride / BLOCK));
+            scales.template select<PER_ROW, 1>(r * PER_ROW) = part.template bit_cast_view<sycl::half>();
+        }
+    }
+
+    ESIMD_INLINE void read(stage & to, int at) {
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            simd<uint32_t, STAGE / 4> part                 = load_weights<STAGE / 4>(from + r * stride + at);
+            to.quants.template select<STAGE, 1>(r * STAGE) = part.template bit_cast_view<int8_t>();
+        }
+    }
+
+    // before the first use of a stage
+    ESIMD_INLINE void prepare(stage & to, int at) {
+        simd<sycl::half, ROWS * PER_STAGE> s;
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            s.template select<PER_STAGE, 1>(r * PER_STAGE) = scales.template select<PER_STAGE, 1>(r * PER_ROW + at / BLOCK);
+        }
+        to.scales = convert<float>(s);
+    }
+};
+
+template <typename value_t, int N, int STAGE> struct matrix_rows<float_matrix<value_t>, N, STAGE> {
+    static constexpr int WORDS = STAGE * sizeof(value_t) / 4;  // of a row
+
+    struct stage {
+        simd<uint32_t, ROWS * WORDS> data;
+
+        template <int R, int I> ESIMD_INLINE simd<float, 16> weights() {
+            if constexpr (std::is_same_v<value_t, float>) {
+                return data.template bit_cast_view<float>().template select<16, 1>(R * STAGE + I);
+            } else if constexpr (std::is_same_v<value_t, sycl::half>) {
+                return convert<float>(simd<sycl::half, 16>(data.template bit_cast_view<sycl::half>().template select<16, 1>(R * STAGE + I)));
+            } else {
+                simd<uint32_t, 16> bits = data.template bit_cast_view<uint16_t>().template select<16, 1>(R * STAGE + I);
+                bits <<= 16;
+                return bits.template bit_cast_view<float>();
+            }
+        }
+    };
+
+    const value_t * from;
+    size_t          stride;
+
+    ESIMD_INLINE matrix_rows(const float_matrix<value_t> & m, int row, int input) : from(m.values + (size_t) row * m.n_inputs + input), stride(m.n_inputs) {}
+
+    ESIMD_INLINE void read(stage & to, int at) {
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            to.data.template select<WORDS, 1>(r * WORDS) = load_weights<WORDS>(from + r * stride + at);
+        }
+    }
+
+    ESIMD_INLINE void prepare(stage &, int) {}
+};
+
+// The dot products of ROWS rows with T tokens over N inputs from `input` on, as 16 partial sums each: [row][token][16].
+// The weights of a stage and the inputs of COLUMNS columns are on their way while the ones in front of them are used.
+template <int T, int N, int STAGE, int COLUMNS, typename matrix_t>
+static ESIMD_INLINE void dot_rows(const matrix_t & m, int row, const token_inputs & x, int input, simd<float, ROWS * T * 16> & sums) {
+    using rows_t = matrix_rows<matrix_t, N, STAGE>;
+    static_assert(STAGE / COLUMNS % 2 == 0);
+
+    rows_t                 rows(m, row, input);
+    typename rows_t::stage w[2];
+    simd<float, T * COLUMNS> columns[2];
+
+    // the lanes without a token repeat the last one
+    simd<uint64_t, T> token;
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        token[t] = reinterpret_cast<uint64_t>(x.data + (t < x.n_tokens ? t : x.n_tokens - 1) * x.stride + input);
+    }
+    const auto read_columns = [&](simd<float, T * COLUMNS> & to, int at) SYCL_ESIMD_FUNCTION {
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            to.template select<COLUMNS, 1>(t * COLUMNS) = block_load<float, COLUMNS>(reinterpret_cast<const float *>((uint64_t) token[t]) + at);
+        }
+    };
+    const auto use = [&](typename rows_t::stage & stage, int at) SYCL_ESIMD_FUNCTION {
+        rows.prepare(stage, at);
+        repeat<STAGE / COLUMNS>([&](auto value) SYCL_ESIMD_FUNCTION {
+            constexpr int P = value;
+            if (at + (P + 1) * COLUMNS < N) {
+                read_columns(columns[(P + 1) % 2], at + (P + 1) * COLUMNS);
+            }
+            repeat<COLUMNS / 16>([&](auto value) SYCL_ESIMD_FUNCTION {
+                constexpr int I = value * 16;
+                repeat<ROWS>([&](auto value) SYCL_ESIMD_FUNCTION {
+                    constexpr int   R       = value;
+                    simd<float, 16> weights = stage.template weights<R, P * COLUMNS + I>();
+#pragma unroll
+                    for (int t = 0; t < T; ++t) {
+                        sums.template select<16, 1>((R * T + t) * 16) += weights * columns[P % 2].template select<16, 1>(t * COLUMNS + I);
+                    }
+                });
+            });
+        });
+    };
+
+    rows.read(w[0], 0);
+    read_columns(columns[0], 0);
+#pragma unroll 1
+    for (int at = 0; at < N; at += 2 * STAGE) {
+        if (at + STAGE < N) {
+            rows.read(w[1], at + STAGE);
+        }
+        use(w[0], at);
+        if (at + STAGE < N) {
+            if (at + 2 * STAGE < N) {
+                rows.read(w[0], at + 2 * STAGE);
+            }
+            use(w[1], at + STAGE);
+        }
+    }
+}
+
+// the sums over 16 neighbours
+template <int COUNT> static ESIMD_INLINE simd<float, COUNT> reduce16(simd<float, COUNT * 16> v) {
+    simd<float, COUNT * 8> a = v.template select<COUNT * 8, 2>(0) + v.template select<COUNT * 8, 2>(1);
+    simd<float, COUNT * 4> b = a.template select<COUNT * 4, 2>(0) + a.template select<COUNT * 4, 2>(1);
+    simd<float, COUNT * 2> c = b.template select<COUNT * 2, 2>(0) + b.template select<COUNT * 2, 2>(1);
+    return c.template select<COUNT, 2>(0) + c.template select<COUNT, 2>(1);
+}
+
+// adds up v over a team, returns true in the thread that has the sum
+template <int COUNT> static ESIMD_INLINE bool team_sum(sycl::nd_item<1> it, simd<float, COUNT> & v) {
+    constexpr int BYTES = COUNT * sizeof(float);
+    const int     team = it.get_local_range(0), member = it.get_local_id(0);
+    if (team == 1) {
+        return true;
+    }
+    if (member != 0) {
+        slm_block_store<float, COUNT>(member * BYTES, v);
+    }
+    barrier();
+    if (member != 0) {
+        return false;
+    }
+    for (int m = 1; m < team; ++m) {
+        v += slm_block_load<float, COUNT>(m * BYTES);
+    }
+    return true;
+}
+
+// out[token][row] = m[row] . x[token]. A team of threads shares the inputs of ROWS rows, N each.
+template <int T, int N, typename matrix_t> static sycl::event launch_mul_mat(sycl::queue & q, const matrix_t & m, const token_inputs & x, float * out, size_t out_stride) {
+    constexpr int  STAGE_BYTES = N * matrix_t::INPUT_BYTES > 256 ? 256 : 128;
+    constexpr int  STAGE       = STAGE_BYTES / matrix_t::INPUT_BYTES;
+    constexpr int  COLUMNS     = STAGE > 64 && matrix_t::INPUT_BYTES == 1 ? STAGE / 4 : STAGE / 2;
+    const uint32_t team        = m.n_inputs / N;
+    return launch<STAGE_BYTES>(q, sycl::nd_range<1>((size_t) m.n_rows / ROWS * team, team), [=](sycl::nd_item<1> it) SYCL_ESIMD_FUNCTION {
+        slm_init<MAX_TEAM * ROWS * T * sizeof(float)>();
+        const int                  row  = it.get_group(0) * ROWS;
+        simd<float, ROWS * T * 16> sums = 0.0f;
+        dot_rows<T, N, STAGE, COLUMNS>(m, row, x, it.get_local_id(0) * N, sums);
+        simd<float, ROWS * T> y = reduce16<ROWS * T>(sums);  // [row][token]
+        if (team_sum(it, y)) {
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                if (t < x.n_tokens) {
+                    simd<float, ROWS> of_token = y.template select<ROWS, T>(t);
+                    block_store<float, ROWS>(out + t * out_stride + row, of_token);
+                }
+            }
+        }
+    });
+}
+
+}  // namespace ggml_sycl_dense
+
+#endif  // GGML_SYCL_DENSE_KERNELS_HPP
