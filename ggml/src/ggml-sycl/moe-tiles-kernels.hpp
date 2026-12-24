@@ -8,6 +8,8 @@
 //   down  down . hidden for each pair, or summed over the experts of a token
 //
 // The memory of the GPU is the limit, so an expert is read once for up to 8 pairs that use it, a chunk.
+//
+// A small batch can have a shared expert: all tokens use it, and its result is scaled by sigmoid(scale . x) of the token. It is one more expert in the launches of the other ones.
 
 #include "tiles.hpp"
 
@@ -15,18 +17,21 @@
 
 namespace ggml_sycl_tiles {
 
-static constexpr int     MAX_CHUNK  = 8;   // pairs
-static constexpr int     MAX_TOKENS = 8;   // of a small batch
-static constexpr int     MAX_PAIRS  = 64;  // of a small batch
-static constexpr uint8_t NO_PAIR    = 0xff;
+static constexpr int     MAX_CHUNK         = 8;   // pairs
+static constexpr int     MAX_TOKENS        = 8;   // of a small batch
+static constexpr int     MAX_PAIRS         = 64;  // of a small batch
+static constexpr int     MAX_SHARED_BLOCKS = 32;  // of the inputs of a shared expert
+static constexpr int     MAX_SHARED_HIDDEN = 4;   // blocks of its hidden activations
+static constexpr uint8_t NO_PAIR           = 0xff;
+static constexpr float   LOG2_E            = 1.44269504088896341f;
 
 // weights [n_blocks * QK_K, n_tiles * ROWS, experts]
 struct expert_tiles {
-    const uint8_t * data;
-    size_t          expert_bytes;
-    size_t          tile_bytes;
-    int             n_tiles;
-    int             n_blocks;
+    const uint8_t * data         = nullptr;
+    size_t          expert_bytes = 0;
+    size_t          tile_bytes   = 0;
+    int             n_tiles      = 0;
+    int             n_blocks     = 0;
 
     const uint8_t * tile(uint32_t expert, int i) const { return data + expert * expert_bytes + i * tile_bytes; }
 };
@@ -62,9 +67,30 @@ struct pair_divisor {
 
 // The chunks of a small batch. Entry i is empty, or it is a chunk that starts with pair i.
 struct chunk_table {
-    uint8_t pair[MAX_PAIRS][MAX_CHUNK];  // NO_PAIR behind the last one
-    int32_t expert[MAX_PAIRS];           // of pair i
-    float   weight[MAX_PAIRS];           // of pair i
+    uint8_t pair[MAX_PAIRS][MAX_CHUNK];            // NO_PAIR behind the last one
+    int32_t expert[MAX_PAIRS];                     // of pair i
+    float   weight[MAX_PAIRS];                     // of pair i
+    float   scale[MAX_SHARED_BLOCKS][MAX_TOKENS];  // of the shared expert: scale . x for each block of x
+};
+
+struct shared_expert {
+    using tile_t = tile_of<block_q8_0>::type;
+
+    expert_tiles        gate;
+    expert_tiles        up;
+    expert_tiles        down;
+    const chunk_table * table    = nullptr;
+    packed_halves *     hidden   = nullptr;
+    int                 n_tokens = 0;  // 0 if there is no shared expert
+
+    ESIMD_INLINE simd<float, MAX_TOKENS> scales() const {
+        simd<float, MAX_TOKENS> sum = 0.0f;
+        for (int b = 0; b < gate.n_blocks; ++b) {
+            sum += block_load<float, MAX_TOKENS>(table->scale[b]);
+        }
+        simd<float, MAX_TOKENS> p = exp2(simd<float, MAX_TOKENS>(sum * -LOG2_E));
+        return 1.0f / (1.0f + p);
+    }
 };
 
 // a chunk in registers
@@ -155,21 +181,49 @@ static ESIMD_INLINE void write_chunk(const expert_ids & ids, pair_divisor token_
     block_store<float, 1>(table->weight + i, weight);
 }
 
-// A thread for each block of the activations. If there is a table, they also write it.
-template <typename packed_t>
-static sycl::event launch_pack(sycl::queue & q, const token_rows & x, int n_blocks, packed_t * packed, const expert_ids & ids, const float * weights = nullptr,
-                               chunk_table * table = nullptr) {
+// a thread for each block of the activations
+template <typename packed_t> static sycl::event launch_pack(sycl::queue & q, const token_rows & x, int n_tokens, int n_blocks, packed_t * packed) {
+    return launch<128>(q, sycl::range<3>(n_tokens, x.n_rows, n_blocks), [=](sycl::nd_item<3> it) SYCL_ESIMD_FUNCTION {
+        const int token = it.get_group(0), row = it.get_group(1), block = it.get_group(2);
+        pack(load_block(x.row(token, row) + block * QK_K), packed + (token * x.n_rows + row) * n_blocks + block);
+    });
+}
+
+// The first launch of a small batch: it packs the activations and writes the table. scale is null if there is no shared expert.
+static sycl::event launch_pack(sycl::queue & q, const token_rows & x, int n_blocks, packed_block * packed, const expert_ids & ids, const float * weights, const float * scale, chunk_table * table) {
     const pair_divisor token_of(ids.n_used);
-    const int          n_columns = table != nullptr ? std::max(n_blocks, ids.n_used) : n_blocks;
-    return launch<128>(q, sycl::range<3>(ids.n_tokens, x.n_rows, n_columns), [=](sycl::nd_item<3> it) SYCL_ESIMD_FUNCTION {
-        const int token = it.get_group(0), row = it.get_group(1), column = it.get_group(2);
-        if (table != nullptr && column < ids.n_used) {
+    return launch<128>(q, sycl::range<2>(ids.n_tokens, std::max(n_blocks, ids.n_used)), [=](sycl::nd_item<2> it) SYCL_ESIMD_FUNCTION {
+        const int token = it.get_group(0), column = it.get_group(1);
+        if (column < ids.n_used) {
             write_chunk(ids, token_of, weights, token * ids.n_used + column, table);
         }
         if (column < n_blocks) {
-            pack(x.row(token, row) + column * QK_K, packed + (token * x.n_rows + row) * n_blocks + column);
+            simd<float, QK_K> v = load_block(x.row(token, 0) + column * QK_K);
+            if (scale != nullptr) {
+                simd<float, QK_K> products = v * load_block(scale + column * QK_K);
+                block_store<float, 1>(&table->scale[column][token], simd<float, 1>(reduce<float>(products, std::plus<>{})));
+            }
+            pack(v, packed + token * n_blocks + column);
         }
     });
+}
+
+template <int N> static ESIMD_INLINE simd<float, N> swiglu(simd<float, N> gate, simd<float, N> up) {
+    simd<float, N> p = exp2(simd<float, N>(gate * -LOG2_E));
+    return gate / (1.0f + p) * up;
+}
+
+// f(T) with the number of lanes for n tokens as an integral constant
+template <typename F> static ESIMD_INLINE void with_lanes(int n, const F & f) {
+    if (n == 1) {
+        f(std::integral_constant<int, 1>{});
+    } else if (n == 2) {
+        f(std::integral_constant<int, 2>{});
+    } else if (n <= 4) {
+        f(std::integral_constant<int, 4>{});
+    } else {
+        f(std::integral_constant<int, 8>{});
+    }
 }
 
 // 16 rows of silu(gate . x) * (up . x) for T tokens. The next block is on its way while one is computed.
@@ -189,34 +243,73 @@ static ESIMD_INLINE void glu_rows(const uint8_t * gate, const uint8_t * up, cons
         }
         tile_u.template add<T>(in, u);
     }
-    simd<float, T * ROWS> p              = exp2(simd<float, T * ROWS>(g * -1.44269504088896341f));
-    y.template select<T * ROWS, 1>(0) = g / (1.0f + p) * u;
+    y.template select<T * ROWS, 1>(0) = swiglu<T * ROWS>(g, u);
 }
 
-// a thread for each tile of each chunk
+// The same rows of the shared expert, from a team of 2 threads that share the inputs: its weights are larger than the ones of the other experts, and no thread should run longer than the others.
+static ESIMD_INLINE void shared_glu_rows(const shared_expert & shared, const packed_block * x, int i, int member) {
+    const int       n_blocks = shared.gate.n_blocks, n_tokens = shared.n_tokens;
+    const uint8_t * gate = shared.gate.tile(0, i);
+    const uint8_t * up   = shared.up.tile(0, i);
+    with_lanes(n_tokens, [&](auto lanes) SYCL_ESIMD_FUNCTION {
+        constexpr int T = lanes;
+        simd<uint32_t, T>     token(0, 1);
+        simd<float, T * ROWS> g = 0.0f, u = 0.0f;
+        token.merge(simd<uint32_t, T>(0u), token >= (uint32_t) n_tokens);
+        for (int b = member * n_blocks / 2; b < (member + 1) * n_blocks / 2; ++b) {
+            shared_expert::tile_t w;
+            block_input<T>        in;
+            w.read(gate, n_blocks, b);
+            in.read(x, token, n_blocks, b);
+            w.template add<T>(in, g);
+            w.read(up, n_blocks, b);
+            w.template add<T>(in, u);
+        }
+        constexpr int BYTES = ROWS * sizeof(float);
+        if (member == 1) {
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                slm_block_store<float, ROWS>(t * BYTES, g.template select<ROWS, 1>(t * ROWS));
+                slm_block_store<float, ROWS>((T + t) * BYTES, u.template select<ROWS, 1>(t * ROWS));
+            }
+        }
+        barrier();
+        if (member == 0) {
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                g.template select<ROWS, 1>(t * ROWS) += slm_block_load<float, ROWS>(t * BYTES);
+                u.template select<ROWS, 1>(t * ROWS) += slm_block_load<float, ROWS>((T + t) * BYTES);
+            }
+            simd<float, T * ROWS>   y     = swiglu<T * ROWS>(g, u);
+            simd<float, MAX_TOKENS> scale = shared.scales();
+            for (int t = 0; t < n_tokens; ++t) {
+                pack_half(y.template select<ROWS, 1>(t * ROWS), i % HALVES, scale[t], shared.hidden + t * shared.down.n_blocks + i / HALVES);
+            }
+        }
+    });
+}
+
+// a thread for each tile of each chunk, behind the threads of the shared expert
 template <typename tile_t, typename batch_t>
-static sycl::event launch_glu(sycl::queue & q, const expert_tiles & gate, const expert_tiles & up, const packed_block * x, const batch_t & batch, packed_halves * hidden) {
-    const int n_blocks = gate.n_blocks, hidden_blocks = gate.n_tiles / HALVES;
-    return launch<256>(q, sycl::range<2>(batch.n_chunks, gate.n_tiles), [=](sycl::nd_item<2> it) SYCL_ESIMD_FUNCTION {
-        const int i = it.get_group(1);
-        chunk     c = batch.read(it.get_group(0));
+static sycl::event launch_glu(sycl::queue & q, const expert_tiles & gate, const expert_tiles & up, const packed_block * x, const batch_t & batch, packed_halves * hidden, const shared_expert & shared = {}) {
+    const int    n_blocks = gate.n_blocks, hidden_blocks = gate.n_tiles / HALVES;
+    const size_t team = shared.n_tokens > 0 ? 2 : 1;
+    const int    n_shared = team == 2 ? 2 * shared.gate.n_tiles / gate.n_tiles : 0;  // rows of the range
+    return launch<256>(q, sycl::nd_range<2>({ (size_t) n_shared + batch.n_chunks, (size_t) gate.n_tiles }, { 1, team }), [=](sycl::nd_item<2> it) SYCL_ESIMD_FUNCTION {
+        slm_init<2 * MAX_TOKENS * ROWS * sizeof(float)>();
+        const int row = it.get_global_id(0), i = it.get_global_id(1);
+        if (row < n_shared) {
+            shared_glu_rows(shared, x, row * (gate.n_tiles / 2) + i / 2, i % 2);
+            return;
+        }
+        chunk c = batch.read(row - n_shared);
         if (c.n_pairs == 0) {
             return;
         }
         // the lanes without a pair repeat the first token
         c.token.merge(simd<uint32_t, MAX_CHUNK>((uint32_t) c.token[0]), simd<int, MAX_CHUNK>(0, 1) >= c.n_pairs);
-        const uint8_t *               g = gate.tile(c.expert, i);
-        const uint8_t *               u = up.tile(c.expert, i);
         simd<float, MAX_CHUNK * ROWS> y;
-        if (c.n_pairs == 1) {
-            glu_rows<tile_t, 1>(g, u, x, c.token, n_blocks, y);
-        } else if (c.n_pairs == 2) {
-            glu_rows<tile_t, 2>(g, u, x, c.token, n_blocks, y);
-        } else if (c.n_pairs <= 4) {
-            glu_rows<tile_t, 4>(g, u, x, c.token, n_blocks, y);
-        } else {
-            glu_rows<tile_t, 8>(g, u, x, c.token, n_blocks, y);
-        }
+        with_lanes(c.n_pairs, [&](auto lanes) SYCL_ESIMD_FUNCTION { glu_rows<tile_t, lanes>(gate.tile(c.expert, i), up.tile(c.expert, i), x, c.token, n_blocks, y); });
         for (int m = 0; m < c.n_pairs; ++m) {
             packed_halves * to = hidden + (uint32_t) c.pair[m] * hidden_blocks + i / HALVES;
             pack_half(y.template select<ROWS, 1>(m * ROWS), i % HALVES, c.weight[m], to);
@@ -304,23 +397,36 @@ static sycl::event launch_down(sycl::queue & q, const expert_tiles & down, const
     });
 }
 
-// A team of 8 threads computes one tile of the output of all tokens. Each thread takes every 8th chunk, then it adds up the experts of one token in the order of their slots.
+// A team of 8 threads computes one tile of the output of all tokens. Each thread takes every 8th chunk, then it adds up the experts of one token in the order of their slots. The first threads also take a block of the shared expert.
 template <typename tile_t>
-static sycl::event launch_down_sum(sycl::queue & q, const expert_tiles & down, const packed_halves * x, const chunk_table * table, const expert_ids & ids, float * out) {
-    constexpr int TEAM    = MAX_TOKENS;
-    constexpr int SLOT    = ROWS * sizeof(float);  // of the local memory: a result for each pair
-    constexpr int GROUP   = 4;                     // slots in one load
-    const int     n_tiles = down.n_tiles, n_blocks = down.n_blocks, n_used = ids.n_used, n_tokens = ids.n_tokens, n_pairs = ids.n_pairs();
+static sycl::event launch_down_sum(sycl::queue & q, const expert_tiles & down, const packed_halves * x, const chunk_table * table, const expert_ids & ids, float * out, const shared_expert & shared = {}) {
+    constexpr int TEAM     = MAX_TOKENS;
+    constexpr int SLOT     = ROWS * sizeof(float);  // of the local memory: a result for each pair
+    constexpr int GROUP    = 4;                     // slots in one load
+    constexpr int SHARED   = MAX_PAIRS + GROUP;     // the first slot of the shared expert: a result for each block and token
+    const int     n_tiles  = down.n_tiles, n_blocks = down.n_blocks, n_used = ids.n_used, n_tokens = ids.n_tokens, n_pairs = ids.n_pairs();
+    const int     n_shared = shared.n_tokens > 0 ? shared.down.n_blocks : 0;
     return launch<256>(q, sycl::nd_range<1>(n_tiles * TEAM, TEAM), [=](sycl::nd_item<1> it) SYCL_ESIMD_FUNCTION {
-        slm_init<(MAX_PAIRS + GROUP) * SLOT>();
-        const int                            i = it.get_group(0), member = it.get_local_id(0);
+        slm_init<(SHARED + MAX_SHARED_HIDDEN * MAX_TOKENS) * SLOT>();
+        const int i = it.get_group(0), member = it.get_local_id(0);
+        if (member < n_shared) {
+            shared_expert::tile_t          w;
+            simd<uint32_t, MAX_CHUNK>      token(0, 1);
+            simd<float, MAX_TOKENS * ROWS> acc = 0.0f;
+            w.read(shared.down.tile(0, i), n_shared, member);
+            add_rows(w, shared.hidden, token, n_tokens, n_shared, member, acc);
+            for (int t = 0; t < n_tokens; ++t) {
+                slm_block_store<float, ROWS>((SHARED + member * MAX_TOKENS + t) * SLOT, acc.template select<ROWS, 1>(t * ROWS));
+            }
+        }
+
         simd<uint8_t, MAX_PAIRS * MAX_CHUNK> pairs  = load<uint8_t, MAX_PAIRS * MAX_CHUNK>(table->pair);
         simd<int32_t, MAX_PAIRS>             expert = block_load<int32_t, MAX_PAIRS>(table->expert);
         simd<uint8_t, MAX_PAIRS>             first  = pairs.template select<MAX_PAIRS, MAX_CHUNK>(0);
         simd_mask<MAX_PAIRS>                 used   = first != NO_PAIR;
         used &= simd<int, MAX_PAIRS>(0, 1) < n_pairs;
         simd<uint32_t, MAX_PAIRS / TEAM> mine;
-        int                              n_mine = 0, n_chunks = 0;
+        int                              n_mine = 0, n_chunks = n_shared;
         repeat<2>([&](auto value) SYCL_ESIMD_FUNCTION {
             constexpr int H = value;
             for (uint32_t left = pack_mask(simd_mask<32>(used.template select<32, 1>(H * 32))); left != 0; left &= left - 1) {
@@ -368,8 +474,36 @@ static sycl::event launch_down_sum(sycl::queue & q, const expert_tiles & down, c
                     }
                 });
             }
+            for (int b = 0; b < n_shared; ++b) {
+                sum += slm_block_load<float, ROWS>((SHARED + b * MAX_TOKENS + member) * SLOT);
+            }
             block_store<float, ROWS>(out + ((size_t) member * n_tiles + i) * ROWS, sum);
         }
+    });
+}
+
+// Weights without experts: out[token][row]. A thread for each tile and each 8 tokens.
+template <typename tile_t> static sycl::event launch_mul_mat(sycl::queue & q, const expert_tiles & w, const packed_block * x, int n_tokens, const token_rows & out) {
+    const int n_blocks = w.n_blocks;
+    return launch<256>(q, sycl::range<2>((n_tokens + MAX_CHUNK - 1) / MAX_CHUNK, w.n_tiles), [=](sycl::nd_item<2> it) SYCL_ESIMD_FUNCTION {
+        const int first = it.get_group(0) * MAX_CHUNK, i = it.get_group(1);
+        const int n     = n_tokens - first < MAX_CHUNK ? n_tokens - first : MAX_CHUNK;
+        with_lanes(n, [&](auto lanes) SYCL_ESIMD_FUNCTION {
+            constexpr int T = lanes;
+            simd<uint32_t, T>     token(first, 1);
+            simd<float, T * ROWS> y = 0.0f;
+            token.merge(simd<uint32_t, T>((uint32_t) first), token >= (uint32_t) n_tokens);
+            for (int b = 0; b < n_blocks; ++b) {
+                tile_t         tile;
+                block_input<T> in;
+                tile.read(w.tile(0, i), n_blocks, b);
+                in.read(x, token, n_blocks, b);
+                tile.template add<T>(in, y);
+            }
+            for (int t = 0; t < n; ++t) {
+                block_store<float, ROWS>(out.row(first + t, 0) + i * ROWS, y.template select<ROWS, 1>(t * ROWS));
+            }
+        });
     });
 }
 

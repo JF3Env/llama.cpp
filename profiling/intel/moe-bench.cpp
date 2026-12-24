@@ -236,9 +236,9 @@ struct bench {
         gate_q *                  gate_data = to_device(gate_host);
         gate_q *                  up_data   = to_device(up_host);
         down_q *                  down_data = to_device(down_host);
-        launch_to_tiles(q, gate_data, N_EXPERTS * N_FF / ROWS, N_EMBD / QK_K);
-        launch_to_tiles(q, up_data, N_EXPERTS * N_FF / ROWS, N_EMBD / QK_K);
-        launch_to_tiles(q, down_data, N_EXPERTS * N_EMBD / ROWS, N_FF / QK_K);
+        launch_to_tiles(q, gate_data, N_EXPERTS * N_FF / ROWS, N_EMBD);
+        launch_to_tiles(q, up_data, N_EXPERTS * N_FF / ROWS, N_EMBD);
+        launch_to_tiles(q, down_data, N_EXPERTS * N_EMBD / ROWS, N_FF);
         q.wait();
         const size_t       gate_stride = sizeof(gate_q) * gate_host.size() / N_EXPERTS, down_stride = sizeof(down_q) * down_host.size() / N_EXPERTS;
         const auto   tiles       = [](auto * data, size_t bytes, int n_rows, int n_per_row) {
@@ -258,12 +258,13 @@ struct bench {
                 const token_rows x{ reinterpret_cast<uint8_t *>(l.x), N_EMBD * sizeof(float), N_EMBD * sizeof(float), 1 };
                 const token_rows y{ reinterpret_cast<uint8_t *>(l.out), N_EMBD * sizeof(float), N_USED * N_EMBD * sizeof(float), N_USED };
                 const expert_ids ids{ l.ids, N_USED * sizeof(int32_t), N_USED, n_tokens };
-                events.push_back(launch_pack(q, x, N_EMBD / QK_K, l.packed, ids, l.weights, small() ? l.table : nullptr));
                 if (small()) {
+                    events.push_back(launch_pack(q, x, N_EMBD / QK_K, l.packed, ids, l.weights, nullptr, l.table));
                     events.push_back(launch_glu<gate_t>(q, gate, up, l.packed, small_batch{ l.table, ids }, l.hidden));
                     events.push_back(launch_down_sum<down_t>(q, down, l.hidden, l.table, ids, l.out));
                 } else {
                     const large_batch batch{ l.chunks, l.pairs, l.n_chunks, N_USED };
+                    events.push_back(launch_pack(q, x, n_tokens, N_EMBD / QK_K, l.packed));
                     events.push_back(launch_glu<gate_t>(q, gate, up, l.packed, batch, l.hidden));
                     events.push_back(launch_down<down_t>(q, down, l.hidden, N_USED, batch, N_USED, y));
                 }

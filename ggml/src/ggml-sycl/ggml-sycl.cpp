@@ -5677,7 +5677,7 @@ static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor *
     }
 
     ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
-    if (!extra || extra->optimized_feature.reorder) {
+    if (!extra || extra->optimized_feature.reorder || extra->optimized_feature.tiles) {
         return;  // Skip permutations and already reordered tensors
     }
 
@@ -5822,6 +5822,11 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
     // asserts GGML_OP_MUL_MAT for the same reason.
     if (dst->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(dst, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
         ggml_sycl_op_fwht(ctx, src1, dst)) {
+        return;
+    }
+
+    if (ggml_sycl_is_in_tiles(src0)) {
+        ggml_sycl_mul_mat_tiles(ctx, dst);
         return;
     }
 
@@ -6080,6 +6085,9 @@ static bool ggml_sycl_mul_mat_glu_fused(ggml_backend_sycl_context & ctx, ggml_cg
     // this writes glu->data directly rather than the per-device row slices that
     // ggml_sycl_op_mul_mat() stitches back together, so it cannot serve split weights
     if (ggml_backend_buffer_is_sycl_split(wu->buffer) || ggml_backend_buffer_is_sycl_split(wg->buffer)) {
+        return false;
+    }
+    if (ggml_sycl_is_in_tiles(wu) || ggml_sycl_is_in_tiles(wg)) {
         return false;
     }
 
@@ -8311,7 +8319,7 @@ static bool ggml_sycl_graph_update_required(ggml_sycl_graph * graph, ggml_cgraph
 // made before recording started, which SYCL graphs do not allow.
 static bool mul_mat_uses_onednn(const ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
 #if GGML_SYCL_DNNL
-    if (!g_ggml_sycl_enable_dnn || ggml_sycl_can_mul_mat_dense(ctx, dst)) {
+    if (!g_ggml_sycl_enable_dnn || ggml_sycl_is_in_tiles(dst->src[0]) || ggml_sycl_can_mul_mat_dense(ctx, dst)) {
         return false;
     }
 

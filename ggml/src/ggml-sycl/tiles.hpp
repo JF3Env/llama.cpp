@@ -1,9 +1,9 @@
 #ifndef GGML_SYCL_TILES_HPP
 #define GGML_SYCL_TILES_HPP
 
-// K-quant weights in tiles and activations as integers, for dot products on the systolic array (XMX) of Xe2.
+// Quantized weights in tiles and activations as integers, for dot products on the systolic array (XMX) of Xe2.
 //
-// A tile is 16 rows of a weight, the lanes of one dpas. The blocks (256 inputs) of a tile follow each other. A block of a tile holds the 16 GGUF blocks of its rows, transposed as a matrix of 32-bit words: [word][row]. In this order dpas takes the quants as they are, [input / 4][row][input % 4]. The 16-bit scale at the end of a Q6_K block is no whole word: these scales stand behind the last block of the tile, as [block][row]. A tensor keeps its size.
+// A tile is 16 rows of a weight, the lanes of one dpas. The blocks (256 inputs) of a tile follow each other. A block of a tile holds the 16 GGUF blocks of its rows, transposed as a matrix of 32-bit words: [word][row]. In this order dpas takes the quants as they are, [input / 4][row][input % 4]. The 16-bit scale at the end of a Q6_K block is no whole word: these scales stand behind the last block of the tile, as [block][row]. For Q8_0 a block of a tile holds 8 GGUF blocks of each row, first the quants and then the scales, [segment][row]. A tensor keeps its size.
 //
 // An activation becomes a 16-bit integer: value = scale * (256 * high + low), both bytes signed. The dot products of integers are exact. The sums over the blocks are not: the last bits of a row can depend on its place among the rows that are computed together.
 
@@ -75,8 +75,7 @@ static ESIMD_INLINE simd<float, QK_K> load_block(const float * from) {
     return v;
 }
 
-static ESIMD_INLINE void pack(const float * from, packed_block * to) {
-    simd<float, QK_K>      v    = load_block(from);
+static ESIMD_INLINE void pack(simd<float, QK_K> v, packed_block * to) {
     const float            peak = peak_of<QK_K>(v);
     simd<int8_t, 2 * QK_K> bytes;
     simd<int32_t, 16>      side = 0;
@@ -110,8 +109,7 @@ static ESIMD_INLINE void pack_half(simd<float, HALF> v, int half, float factor, 
     block_store<int32_t, 1>(to->sum + half, simd<int32_t, 1>(sum));
 }
 
-static ESIMD_INLINE void pack(const float * from, packed_halves * to) {
-    simd<float, QK_K> v = load_block(from);
+static ESIMD_INLINE void pack(simd<float, QK_K> v, packed_halves * to) {
 #pragma unroll 1
     for (int half = 0; half < HALVES; ++half) {
         pack_half(v.template select<HALF, 1>(half * HALF), half, 1.0f, to);
@@ -352,16 +350,100 @@ struct tile_q6_k {
     }
 };
 
+// Q8_0: words of the quants, 16-bit scales of the segments
+struct tile_q8_0 {
+    static constexpr int WORDS  = SEGMENTS * sizeof(block_q8_0) / 4;
+    static constexpr int SCALES = QK_K / 4;
+
+    simd<uint32_t, WORDS * ROWS> data;
+
+    ESIMD_INLINE void read(const uint8_t * tile, int /*n_blocks*/, int block) { data = load_weights<WORDS * ROWS>(tile + (size_t) block * WORDS * ROWS * 4); }
+
+    template <int S> ESIMD_INLINE simd<int8_t, SEGMENT * ROWS> quants() { return data.template bit_cast_view<int8_t>().template select<SEGMENT * ROWS, 1>(S * SEGMENT * ROWS); }
+
+    template <int S> ESIMD_INLINE simd<float, ROWS> scale() {
+        return convert<float>(simd<sycl::half, ROWS>(data.template bit_cast_view<sycl::half>().template select<ROWS, 1>((SCALES * 2 + S) * ROWS)));
+    }
+
+    template <int T> ESIMD_INLINE void add(block_input<T> & x, simd<float, T * ROWS> & sum) {
+        simd<float, T * ROWS> dots = 0.0f;
+        repeat<SEGMENTS>([&](auto value) SYCL_ESIMD_FUNCTION {
+            constexpr int S = value;
+            simd<int8_t, SEGMENT * ROWS> w = quants<S>();
+            simd<float, ROWS>            s = scale<S>();
+#pragma unroll
+            for (int m = 0; m < T; ++m) {
+                simd<int8_t, 2 * SEGMENT> a   = x.bytes[m].template select<2 * SEGMENT, 1>(S * 2 * SEGMENT);
+                simd<int32_t, 2 * ROWS>   r   = xmx::dpas<8, 2, int32_t>(w, a);
+                simd<int32_t, ROWS>       dot = r.template select<ROWS, 1>(0) * 256 + r.template select<ROWS, 1>(ROWS);
+                dots.template select<ROWS, 1>(m * ROWS) += convert<float>(dot) * s;
+            }
+        });
+#pragma unroll
+        for (int m = 0; m < T; ++m) {
+            sum.template select<ROWS, 1>(m * ROWS) += dots.template select<ROWS, 1>(m * ROWS) * x.scale(m);
+        }
+    }
+
+    template <int T> ESIMD_INLINE void add(halves_input<T> & x, simd<float, T * ROWS> & sum) {
+        repeat<SEGMENTS>([&](auto value) SYCL_ESIMD_FUNCTION {
+            constexpr int S = value;
+            simd<int8_t, SEGMENT * ROWS> w = quants<S>();
+            simd<float, ROWS>            s = scale<S>();
+#pragma unroll
+            for (int m = 0; m < T; ++m) {
+                simd<int8_t, 4 * SEGMENT> a    = x.bytes[m].template select<4 * SEGMENT, 1>(S * 4 * SEGMENT);
+                simd<int32_t, 4 * ROWS>   r    = xmx::dpas<8, 4, int32_t>(w, a);
+                simd<int32_t, ROWS>       dot0 = r.template select<ROWS, 1>(0 * ROWS) * 256 + r.template select<ROWS, 1>(1 * ROWS);
+                simd<int32_t, ROWS>       dot1 = r.template select<ROWS, 1>(2 * ROWS) * 256 + r.template select<ROWS, 1>(3 * ROWS);
+                simd<float, ROWS>         dot  = convert<float>(dot0) * (float) x.scale[m][2 * S] + convert<float>(dot1) * (float) x.scale[m][2 * S + 1];
+                sum.template select<ROWS, 1>(m * ROWS) += dot * s;
+            }
+        });
+    }
+};
+
 template <typename block_q_t> struct tile_of {
     using block_t = block_q_t;
     using type    = std::conditional_t<std::is_same_v<block_q_t, block_q6_K>, tile_q6_k, tile_q45_k<block_q_t>>;
 };
 
-// Moves a weight in the GGUF layout into tiles, in place. n_blocks is the length of a row.
-template <typename block_q_t> static void launch_to_tiles(sycl::queue & q, block_q_t * data, size_t n_tiles, int n_blocks) {
-    constexpr int WORDS = sizeof(block_q_t) / sizeof(uint32_t);
-    constexpr int TEAM  = 256;
-    const int     n     = ROWS * n_blocks;  // blocks of a tile
+template <> struct tile_of<block_q8_0> {
+    using block_t = block_q8_0;
+    using type    = tile_q8_0;
+};
+
+// puts GGUF block i of a row of a tile in its place, a row has n_blocks blocks
+template <typename block_q_t> static void put_block(void * tile, int n_blocks, int row, int i, const block_q_t & block) {
+    constexpr int      WORDS = sizeof(block_q_t) / sizeof(uint32_t);
+    uint32_t *         words = static_cast<uint32_t *>(tile);
+    const sycl::half * from  = reinterpret_cast<const sycl::half *>(&block);
+    for (int w = 0; w < WORDS; ++w) {
+        words[(i * WORDS + w) * ROWS + row] = sycl::bit_cast<uint32_t>(sycl::half2(from[2 * w], from[2 * w + 1]));
+    }
+    if constexpr (sizeof(block_q_t) % sizeof(uint32_t) != 0) {
+        sycl::half * tail    = reinterpret_cast<sycl::half *>(words + n_blocks * WORDS * ROWS);
+        tail[i * ROWS + row] = from[2 * WORDS];
+    }
+}
+
+static void put_block(void * tile, int /*n_blocks*/, int row, int i, const block_q8_0 & block) {
+    constexpr int      WORDS   = SEGMENT / sizeof(uint32_t);
+    const int          segment = i % SEGMENTS;
+    uint32_t *         words   = static_cast<uint32_t *>(tile) + i / SEGMENTS * tile_q8_0::WORDS * ROWS;
+    sycl::half *       scales  = reinterpret_cast<sycl::half *>(words + tile_q8_0::SCALES * ROWS);
+    const sycl::half * from    = reinterpret_cast<const sycl::half *>(block.qs);
+    for (int w = 0; w < WORDS; ++w) {
+        words[(segment * WORDS + w) * ROWS + row] = sycl::bit_cast<uint32_t>(sycl::half2(from[2 * w], from[2 * w + 1]));
+    }
+    scales[segment * ROWS + row] = block.d;
+}
+
+// Moves a weight with rows of n_inputs from the GGUF layout into tiles, in place.
+template <typename block_q_t> static void launch_to_tiles(sycl::queue & q, block_q_t * data, size_t n_tiles, int n_inputs) {
+    constexpr int TEAM     = 256;
+    const int     n_blocks = n_inputs / (std::is_same_v<block_q_t, block_q8_0> ? QK8_0 : QK_K);  // GGUF blocks of a row
+    const int     n        = ROWS * n_blocks;
     q.submit([&](sycl::handler & cgh) {
         sycl::local_accessor<block_q_t, 1> gguf(n, cgh);
         cgh.parallel_for(sycl::nd_range<1>(n_tiles * TEAM, TEAM), [=](sycl::nd_item<1> it) {
@@ -370,17 +452,8 @@ template <typename block_q_t> static void launch_to_tiles(sycl::queue & q, block
                 gguf[i] = tile[i];
             }
             sycl::group_barrier(it.get_group());
-            uint32_t *   words = reinterpret_cast<uint32_t *>(tile);
-            sycl::half * tail  = reinterpret_cast<sycl::half *>(words + n * WORDS);
             for (int i = it.get_local_id(0); i < n; i += TEAM) {
-                const int               row = i / n_blocks, block = i % n_blocks;
-                const sycl::half * from = reinterpret_cast<const sycl::half *>(&gguf[i]);
-                for (int w = 0; w < WORDS; ++w) {
-                    words[(block * WORDS + w) * ROWS + row] = sycl::bit_cast<uint32_t>(sycl::half2(from[2 * w], from[2 * w + 1]));
-                }
-                if constexpr (sizeof(block_q_t) % sizeof(uint32_t) != 0) {
-                    tail[block * ROWS + row] = from[2 * WORDS];
-                }
+                put_block(tile, n_blocks, i / n_blocks, i % n_blocks, gguf[i]);
             }
         });
     });
