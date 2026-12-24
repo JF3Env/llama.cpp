@@ -13,6 +13,11 @@ template <> float __dpct_inline__ t2f32<sycl::half>(sycl::half val) {
       .convert<float, sycl::rounding_mode::automatic>()[0];
 }
 
+// x is relative to the maximum of the row: a masked value (-inf) has to give exactly 0
+static __dpct_inline__ float soft_max_exp(float x) {
+    return x > -80.0f ? sycl::native::exp(x) : 0.0f;
+}
+
 struct soft_max_params {
 
     int64_t nheads;
@@ -125,7 +130,7 @@ static void soft_max_f32(const float *         x,
             break;
         }
 
-        const float val = sycl::native::exp(sycl::max(vals[col] - max_val, -80.0f));
+        const float val = soft_max_exp(vals[col] - max_val);
         tmp += val;
         vals[col] = val;
     }
@@ -145,7 +150,7 @@ static void soft_max_f32(const float *         x,
         tmp = warp_reduce_sum<WARP_SIZE>(tmp);
     }
     if (sinks) {
-        tmp += sycl::native::exp(sycl::max(sinks[i02] - max_val, -80.0f));
+        tmp += soft_max_exp(sinks[i02] - max_val);
     }
     const float inv_sum = 1.0f / tmp;
 
