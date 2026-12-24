@@ -9,6 +9,7 @@ Source the oneAPI environment first: `source /opt/intel/oneapi/setvars.sh`. Resu
 | Tool | Purpose |
 |---|---|
 | `spec_bench.py` | the number that counts: compare `llama-server` variants with speculative decoding, in turns, on prose, code and math prompts |
+| `long_context.py` | before each release: conversations up to a full context, with cancelled requests and several conversations at once, and a check of each answer |
 | `kernel-trace.cpp`, `kernel-trace.py` | record when each kernel and copy runs (`LD_PRELOAD`, Intel PTI) and sum it per round of speculative decoding |
 | `mem-bench.cpp` | how fast the GPU can read its memory, and which load pattern reaches that rate |
 | `submit-bench.cpp` | what one kernel launch costs on the CPU and between two kernels, for each Level Zero adapter |
