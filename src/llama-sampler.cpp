@@ -1499,6 +1499,19 @@ void llama_sampler_backend_begin(llama_sampler * sampler) {
     }
 }
 
+bool llama_sampler_backend_has_inputs(const llama_sampler * sampler) {
+    GGML_ASSERT(sampler != nullptr);
+
+    if (sampler->iface == &llama_sampler_chain_i) {
+        const auto * chain = (const llama_sampler_chain *) sampler->ctx;
+        return std::any_of(chain->samplers.begin(), chain->samplers.end(), [](const auto & entry) {
+            return entry.is_backend && llama_sampler_backend_has_inputs(entry.ptr);
+        });
+    }
+
+    return sampler->iface->backend_reset != nullptr;
+}
+
 // top-k
 
 struct llama_sampler_top_k : public llama_sampler_backend {

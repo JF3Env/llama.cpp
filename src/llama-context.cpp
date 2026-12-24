@@ -2194,9 +2194,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    // a graph in a slot runs again after other graphs were built, and then its sampler inputs would be stale
+    const bool sampler_inputs = std::any_of(sampling.samplers.begin(), sampling.samplers.end(), [](const auto & entry) {
+        return llama_sampler_backend_has_inputs(entry.second);
+    });
+
     const bool use_decode_slot =
         !cparams.training &&
         !moe_cache &&
+        !sampler_inputs &&
         sched != nullptr &&
         ubatch.n_tokens >= 1 &&
         ubatch.n_tokens <= MAX_DECODE_GRAPH_SLOTS &&
