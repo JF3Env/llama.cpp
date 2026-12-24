@@ -2105,7 +2105,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         sum += probs[k];
                     }
                     p_path /= sum;
-                    if (1.0f / sum < params.p_min || p_path < params.p_path) {
+                    if (!(1.0f / sum >= params.p_min && p_path >= params.p_path)) {  // also stops at a NaN
                         break;
                     }
                     for (int32_t k = 0; k < top_k; ++k) {
