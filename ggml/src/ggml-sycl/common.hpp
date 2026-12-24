@@ -503,37 +503,17 @@ struct ggml_sycl_grouped_gemm_tile {
 namespace sycl_ex = sycl::ext::oneapi::experimental;
 
 #ifdef GGML_SYCL_GRAPH
+// The recorded commands of a cgraph. Any cgraph with the same shapes can run them, after an update if its addresses are different.
 struct ggml_sycl_graph {
-    // Store only GPU-visible POD tensor state so host wrapper pointer churn never voids graph capture.
-    struct node_properties {
-        enum ggml_op   op;
-        enum ggml_type type;
-        int32_t        flags;
-        size_t         view_offs;
-        void *         data;
-        int64_t        ne[GGML_MAX_DIMS];
-        size_t         nb[GGML_MAX_DIMS];
-        int32_t        op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t)];
-        enum ggml_type node_src_type[GGML_MAX_SRC];
-        int32_t        node_src_flags[GGML_MAX_SRC];
-        void *         node_src_data_ptrs[GGML_MAX_SRC];
-        int64_t        node_src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
-        size_t         node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
-    };
+    std::unique_ptr<sycl_ex::command_graph<sycl_ex::graph_state::executable>> exec_graph;
 
-    std::unique_ptr<sycl_ex::command_graph<sycl_ex::graph_state::executable>> exec_graph = nullptr;
-    std::vector<node_properties> node_props;
-    bool     warmup_complete = false;
-    int      stable_calls    = 0;   // consecutive calls with unchanged node properties, capped at GGML_SYCL_GRAPH_RECORD_THRESHOLD
-    uint64_t uid             = 0;
-    int64_t  last_used_time  = 0;
-
-    // result of check_graph_compatibility() and the uid it was made for
-    bool     compatible     = false;
-    uint64_t compatible_uid = 0;
+    uint64_t uid            = 0;      // of the cgraph that ran last
+    uint64_t shapes         = 0;      // hash of the operations and the shapes
+    uint64_t addresses      = 0;      // hash of the addresses
+    int      stable_calls   = 0;      // calls in a row with the same addresses, capped at GGML_SYCL_GRAPH_RECORD_THRESHOLD
+    int64_t  last_used_time = 0;
+    bool     compatible     = false;  // result of check_graph_compatibility()
 };
-
-static_assert(std::is_trivial<ggml_sycl_graph::node_properties>::value, "node_properties must be trivial");
 #endif
 
 #if GGML_SYCL_DNNL
@@ -796,8 +776,6 @@ struct ggml_backend_sycl_context {
     set_async_op            set_async_ops[set_async_max_ops];
     sycl::event             set_async_events[set_async_ring_slots];
     bool                    set_async_pending[set_async_ring_slots] = { false };
-    uint64_t                last_graph_uid       = 0;
-    ggml_sycl_graph *       last_graph           = nullptr;
 
     queue_ptr stream(int device, int stream) {
         if (qptrs[device][stream] == nullptr) {
@@ -912,57 +890,10 @@ struct ggml_backend_sycl_context {
     }
 
 #ifdef GGML_SYCL_GRAPH
-    // Map from first node pointer to graph - allows multiple graphs per context when the
-    // computation is split across CPU/GPU (e.g. with --n-cpu-moe)
-    std::unordered_map<const void *, std::unique_ptr<ggml_sycl_graph>> sycl_graphs;
-
-    int64_t last_graph_eviction_sweep = 0;
-    std::optional<bool> graph_compatible;
-
-    ggml_sycl_graph * sycl_graph(const void * first_node_ptr) {
-        const int64_t time_now = ggml_time_us();
-        if (last_graph) {
-            last_graph->last_used_time = time_now;
-        }
-        const int64_t eviction_timeout_us = g_ggml_sycl_graph_eviction_timeout * 1'000'000LL;
-
-        // sweep every half the eviction timeout, evicting graphs unused for >= the eviction timeout
-        if (time_now - last_graph_eviction_sweep >= eviction_timeout_us / 2) {
-            last_graph_eviction_sweep = time_now;
-            for (auto it = sycl_graphs.begin(); it != sycl_graphs.end(); ) {
-                if (time_now - it->second->last_used_time >= eviction_timeout_us) {
-                    if (last_graph == it->second.get()) {
-                        last_graph     = nullptr;
-                        last_graph_uid = 0;
-                    }
-                    it = sycl_graphs.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-        }
-
-        auto it = sycl_graphs.find(first_node_ptr);
-        if (it == sycl_graphs.end()) {
-            constexpr size_t MAX_SYCL_GRAPHS = 64;
-            if (sycl_graphs.size() >= MAX_SYCL_GRAPHS) {
-                auto oldest = sycl_graphs.begin();
-                for (auto cur = std::next(oldest); cur != sycl_graphs.end(); ++cur) {
-                    if (cur->second->last_used_time < oldest->second->last_used_time) {
-                        oldest = cur;
-                    }
-                }
-                if (last_graph == oldest->second.get()) {
-                    last_graph     = nullptr;
-                    last_graph_uid = 0;
-                }
-                sycl_graphs.erase(oldest);
-            }
-            it = sycl_graphs.emplace(first_node_ptr, std::make_unique<ggml_sycl_graph>()).first;
-        }
-        it->second->last_used_time = time_now;
-        return it->second.get();
-    }
+    static constexpr size_t      MAX_SYCL_GRAPHS = 64;
+    std::vector<ggml_sycl_graph> sycl_graphs;
+    int64_t                      last_graph_eviction_sweep = 0;
+    std::optional<bool>          graph_compatible;
 #endif
 };
 

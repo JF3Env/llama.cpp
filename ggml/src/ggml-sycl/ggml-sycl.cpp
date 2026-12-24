@@ -8187,136 +8187,45 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
 }
 
 #ifdef GGML_SYCL_GRAPH
-static const void * ggml_sycl_graph_get_key(ggml_cgraph * cgraph) {
-    static const bool shape_key = ggml_sycl_get_env("GGML_SYCL_GRAPH_SHAPE_KEY", 1) != 0;
-    if (!shape_key) {
-        return cgraph->nodes[0];
-    }
-    uint64_t h = 0xcbf29ce484222325ull;
-    const auto mix = [&h](uint64_t v) {
-        h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+// Two hashes over everything that the recorded commands of a cgraph depend on.
+struct ggml_sycl_graph_hash {
+    uint64_t shapes    = 0;
+    uint64_t addresses = 0;
+};
+
+static ggml_sycl_graph_hash ggml_sycl_hash_graph(const ggml_cgraph * cgraph) {
+    ggml_sycl_graph_hash hash;
+    const auto mix = [](uint64_t & h, uint64_t value) {
+        h = (h ^ value) * 0xff51afd7ed558ccdull;
+        h ^= h >> 32;
     };
-    const auto mix_node = [&](int i) {
-        const ggml_tensor * t = cgraph->nodes[i];
-        mix(((uint64_t) t->op << 16) | (uint64_t) t->type);
-        mix((uint64_t) t->ne[0] ^ ((uint64_t) t->ne[1] << 16) ^ ((uint64_t) t->ne[2] << 32) ^ ((uint64_t) t->ne[3] << 48));
-        mix((uint64_t) t->nb[0] ^ ((uint64_t) t->nb[1] << 16) ^ ((uint64_t) t->nb[2] << 32) ^ ((uint64_t) t->nb[3] << 48));
-        mix((uint64_t) t->view_offs);
-        for (int p = 0; p < 16; ++p) {
-            mix((uint32_t) t->op_params[p]);
+    const auto mix_tensor = [&](const ggml_tensor * t) {
+        mix(hash.shapes, (uint64_t) t->type << 32 | (uint32_t) t->flags);
+        for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+            mix(hash.shapes, t->ne[i]);
+            mix(hash.shapes, t->nb[i]);
         }
-        for (int j = 0; j < 3; ++j) {
-            if (t->src[j]) {
-                const ggml_tensor * s = t->src[j];
-                mix((uint64_t) s->type ^ ((uint64_t) j << 16));
-                mix((uint64_t) s->ne[0] ^ ((uint64_t) s->ne[1] << 16) ^ ((uint64_t) s->ne[2] << 32) ^ ((uint64_t) s->ne[3] << 48));
-                mix((uint64_t) s->nb[0] ^ ((uint64_t) s->nb[1] << 16) ^ ((uint64_t) s->nb[2] << 32) ^ ((uint64_t) s->nb[3] << 48));
-            }
-        }
+        mix(hash.addresses, (uintptr_t) t->data);
     };
-    const int n = cgraph->n_nodes;
-    mix(n);
-    auto mix_sample = [&](int i) {
-        const ggml_tensor * t = cgraph->nodes[i];
-        mix(((uint64_t) t->op << 16) | (uint64_t) t->type);
-        mix((uint64_t) t->ne[0] ^ ((uint64_t) t->ne[1] << 16) ^ ((uint64_t) t->ne[2] << 32) ^ ((uint64_t) t->ne[3] << 48));
-        mix((uint64_t) t->nb[0] ^ ((uint64_t) t->nb[1] << 16) ^ ((uint64_t) t->nb[2] << 32) ^ ((uint64_t) t->nb[3] << 48));
-        if (t->src[0]) {
-            const ggml_tensor * s = t->src[0];
-            mix((uint64_t) s->type ^ ((uint64_t) s->ne[0] << 8) ^ ((uint64_t) s->ne[1] << 24));
-            if ((t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID)) {
-                mix((uint64_t) (uintptr_t) s->data);
-            }
-        }
-        if (t->src[1]) {
-            const ggml_tensor * s = t->src[1];
-            mix((uint64_t) s->type ^ ((uint64_t) s->ne[0] << 8) ^ ((uint64_t) s->ne[1] << 24));
-        }
-        if (t->op == GGML_OP_FLASH_ATTN_EXT) {
-            mix((uint64_t) (uint32_t) t->op_params[4]);
-            if (t->src[5]) {
-                mix((uint64_t) t->src[5]->ne[0] ^ ((uint64_t) t->src[5]->ne[1] << 24));
-            }
-        }
-    };
-    const int head_end = std::min(n, 8);
-    for (int i = 0; i < head_end; ++i) {
-        mix_sample(i);
-        mix_node(i);
-    }
-    const int tail_start = std::max(head_end, n - 4);
-    const int stride     = std::max(1, (tail_start - head_end) / 16);
-    for (int i = head_end; i < tail_start; i += stride) {
-        mix_sample(i);
-    }
-    for (int i = tail_start; i < n; ++i) {
-        mix_sample(i);
-        mix_node(i);
-    }
-    return (const void *) (uintptr_t) h;
-}
 
-static bool ggml_sycl_graph_update_required(ggml_sycl_graph * graph, ggml_cgraph * cgraph, bool * shape_changed) {
-    bool res = false;
-    *shape_changed = false;
-
-    if (cgraph->uid != 0 && cgraph->uid == graph->uid) {
-        GGML_SYCL_DEBUG("[SYCL-GRAPH] graph id %" PRIu64 " reused\n", cgraph->uid);
-        GGML_ASSERT((int) graph->node_props.size() == cgraph->n_nodes);
-        return false;
-    }
-
-    graph->uid = cgraph->uid;
-
-    if ((int) graph->node_props.size() != cgraph->n_nodes) {
-        res = true;
-        *shape_changed = true;
-        graph->node_props.resize(cgraph->n_nodes);
-    }
-
-    for (int i = 0; i < cgraph->n_nodes; i++) {
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * node = cgraph->nodes[i];
-        ggml_sycl_graph::node_properties prop;
-        memset(&prop, 0, sizeof(prop));
-        prop.op        = node->op;
-        prop.type      = node->type;
-        prop.flags     = node->flags;
-        prop.view_offs = node->view_offs;
-        prop.data      = node->data;
-        memcpy(prop.ne,        node->ne,        sizeof(prop.ne));
-        memcpy(prop.nb,        node->nb,        sizeof(prop.nb));
-        memcpy(prop.op_params, node->op_params, sizeof(prop.op_params));
-
+        mix(hash.shapes, (uint64_t) node->op << 32 | (uint32_t) node->flags);
+        if (ggml_sycl_is_idle(node)) {
+            continue;  // the nodes that read it have its shape and address
+        }
+        mix_tensor(node);
+        for (int32_t param : node->op_params) {
+            mix(hash.shapes, (uint32_t) param);
+        }
         for (int j = 0; j < GGML_MAX_SRC; ++j) {
             if (node->src[j]) {
-                prop.node_src_type[j]      = node->src[j]->type;
-                prop.node_src_flags[j]     = node->src[j]->flags;
-                prop.node_src_data_ptrs[j] = node->src[j]->data;
-                memcpy(prop.node_src_ne[j], node->src[j]->ne, sizeof(prop.node_src_ne[j]));
-                memcpy(prop.node_src_nb[j], node->src[j]->nb, sizeof(prop.node_src_nb[j]));
+                mix(hash.shapes, j);
+                mix_tensor(node->src[j]);
             }
-        }
-
-        if (res || memcmp(&graph->node_props[i], &prop, sizeof(prop)) != 0) {
-            if (!*shape_changed) {
-                const auto & prev = graph->node_props[i];
-                if (prev.op != prop.op || prev.type != prop.type || prev.flags != prop.flags ||
-                        memcmp(prev.ne, prop.ne, sizeof(prop.ne)) != 0 ||
-                        memcmp(prev.nb, prop.nb, sizeof(prop.nb)) != 0 ||
-                        memcmp(prev.op_params, prop.op_params, sizeof(prop.op_params)) != 0 ||
-                        memcmp(prev.node_src_type, prop.node_src_type, sizeof(prop.node_src_type)) != 0 ||
-                        memcmp(prev.node_src_flags, prop.node_src_flags, sizeof(prop.node_src_flags)) != 0 ||
-                        memcmp(prev.node_src_ne, prop.node_src_ne, sizeof(prop.node_src_ne)) != 0 ||
-                        memcmp(prev.node_src_nb, prop.node_src_nb, sizeof(prop.node_src_nb)) != 0) {
-                    *shape_changed = true;
-                }
-            }
-            graph->node_props[i] = prop;
-            res = true;
         }
     }
-
-    return res;
+    return hash;
 }
 
 // Reports if ggml_sycl_mul_mat() gives this node to oneDNN. oneDNN chains the submission on events
@@ -8527,6 +8436,117 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
     }
     return true;
 }
+
+// Frees the recordings that have not run for GGML_SYCL_GRAPH_EVICTION_TIMEOUT, and the oldest one if there is no place for another.
+static void ggml_sycl_evict_graphs(ggml_backend_sycl_context & ctx, int64_t time_now) {
+    auto &        graphs     = ctx.sycl_graphs;
+    const int64_t timeout_us = g_ggml_sycl_graph_eviction_timeout * 1'000'000LL;
+
+    if (time_now - ctx.last_graph_eviction_sweep >= timeout_us / 2) {
+        ctx.last_graph_eviction_sweep = time_now;
+        graphs.erase(std::remove_if(graphs.begin(), graphs.end(), [&](const ggml_sycl_graph & graph) {
+            return time_now - graph.last_used_time >= timeout_us;
+        }), graphs.end());
+    }
+    if (graphs.size() >= ggml_backend_sycl_context::MAX_SYCL_GRAPHS) {
+        graphs.erase(std::min_element(graphs.begin(), graphs.end(), [](const ggml_sycl_graph & a, const ggml_sycl_graph & b) {
+            return a.last_used_time < b.last_used_time;
+        }));
+    }
+}
+
+static ggml_sycl_graph & ggml_sycl_get_graph(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph) {
+    auto &        graphs   = ctx.sycl_graphs;
+    const int64_t time_now = ggml_time_us();
+
+    // The nodes of a cgraph do not change while its uid does not. A uid of 0 means it is not set.
+    auto graph = std::find_if(graphs.begin(), graphs.end(), [&](const ggml_sycl_graph & g) {
+        return cgraph->uid != 0 && g.uid == cgraph->uid;
+    });
+    bool same_addresses = graph != graphs.end();
+
+    if (!same_addresses) {
+        const auto hash = ggml_sycl_hash_graph(cgraph);
+        graph = std::find_if(graphs.begin(), graphs.end(), [&](const ggml_sycl_graph & g) { return g.shapes == hash.shapes; });
+        if (graph == graphs.end()) {
+            ggml_sycl_evict_graphs(ctx, time_now);
+            graph         = graphs.emplace(graphs.end());
+            graph->shapes = hash.shapes;
+        }
+        same_addresses    = graph->addresses == hash.addresses;
+        graph->addresses  = hash.addresses;
+        graph->uid        = cgraph->uid;
+        graph->compatible = check_graph_compatibility(&ctx, cgraph);
+
+        if (ctx.graph_compatible != graph->compatible) {
+            GGML_LOG_INFO("%s: %s SYCL graphs\n", __func__, graph->compatible ? "enabling" : "disabling");
+            ctx.graph_compatible = graph->compatible;
+        }
+    }
+
+    graph->stable_calls   = same_addresses ? std::min(graph->stable_calls + 1, g_ggml_sycl_graph_record_threshold) : 0;
+    graph->last_used_time = time_now;
+    return *graph;
+}
+
+static void ggml_sycl_record_graph(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, ggml_sycl_graph & graph) {
+    sycl::queue & queue      = *ctx.stream();
+    const bool    can_update = ggml_sycl_info().devices[ctx.device].graph_update_support;
+
+    sycl_ex::command_graph commands(queue, { sycl_ex::property::graph::assume_buffer_outlives_graph{} });
+    commands.begin_recording(queue);
+    ggml_backend_sycl_graph_compute_impl(&ctx, cgraph);
+    commands.end_recording();
+
+    if (graph.exec_graph) {
+        try {
+            graph.exec_graph->update(commands);
+            GGML_SYCL_DEBUG("[SYCL-GRAPH] updated\n");
+            return;
+        } catch (const sycl::exception & e) {
+            GGML_SYCL_DEBUG("[SYCL-GRAPH] exception when updating graph, %s\n", e.what());
+        }
+    }
+    graph.exec_graph = std::make_unique<sycl_ex::command_graph<sycl_ex::graph_state::executable>>(
+        can_update ? commands.finalize(sycl_ex::property::graph::updatable{}) : commands.finalize());
+    GGML_SYCL_DEBUG("[SYCL-GRAPH] recorded\n");
+}
+
+// Runs the cgraph from its recording. Returns false if it must run launch by launch.
+static bool ggml_sycl_replay_graph(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph) {
+    if (!g_ggml_sycl_enable_graph) {
+        return false;
+    }
+    const auto & device = ggml_sycl_info().devices[ctx.device];
+    if (!device.graph_support) {
+        // the device does not change, so report this once
+        if (ctx.graph_compatible != false) {
+            GGML_LOG_INFO("%s: disabling SYCL graphs due to unsupported graph feature on device\n", __func__);
+            ctx.graph_compatible = false;
+        }
+        return false;
+    }
+
+    ggml_sycl_graph & graph = ggml_sycl_get_graph(ctx, cgraph);
+    if (!graph.compatible) {
+        return false;
+    }
+
+    const bool new_addresses = graph.stable_calls == 0;
+    if (new_addresses && !device.graph_update_support) {
+        graph.exec_graph.reset();
+    }
+    if (!graph.exec_graph && graph.stable_calls < g_ggml_sycl_graph_record_threshold) {
+        return false;
+    }
+    if (!graph.exec_graph || new_addresses) {
+        ggml_sycl_record_graph(ctx, cgraph, graph);
+    } else {
+        GGML_SYCL_DEBUG("[SYCL-GRAPH] graph id %" PRIu64 " reused\n", cgraph->uid);
+    }
+    ctx.stream()->ext_oneapi_graph(*graph.exec_graph);
+    return true;
+}
 #endif
 
 static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
@@ -8541,118 +8561,11 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
     sycl_ctx->ensure_q8_1_cache(sycl_ctx->stream());
 
 #ifdef GGML_SYCL_GRAPH
-    bool              use_sycl_graph = false;
-    ggml_sycl_graph * graph          = nullptr;
-
-    if (g_ggml_sycl_enable_graph) {
-        if (!ggml_sycl_info().devices[sycl_ctx->device].graph_support) {
-            // the device does not change, so report this once
-            if (sycl_ctx->graph_compatible != false) {
-                GGML_LOG_DEBUG("%s: disabling SYCL graphs due to unsupported graph feature on device\n", __func__);
-                GGML_LOG_INFO("%s: disabling SYCL graphs\n", __func__);
-                sycl_ctx->graph_compatible = false;
-            }
-        } else {
-            if (cgraph->uid != 0 && cgraph->uid == sycl_ctx->last_graph_uid && sycl_ctx->last_graph != nullptr) {
-                graph = sycl_ctx->last_graph;
-            } else {
-                graph = sycl_ctx->sycl_graph(ggml_sycl_graph_get_key(cgraph));
-                sycl_ctx->last_graph_uid = cgraph->uid;
-                sycl_ctx->last_graph     = graph;
-            }
-
-            // The nodes of a cgraph do not change while its uid does not, so the compatibility scan
-            // runs again only when the uid changes. A uid of 0 means it is not set.
-            if (cgraph->uid == 0 || cgraph->uid != graph->compatible_uid) {
-                graph->compatible_uid = cgraph->uid;
-                graph->compatible     = check_graph_compatibility(sycl_ctx, cgraph);
-
-                if (sycl_ctx->graph_compatible != graph->compatible) {
-                    if (graph->compatible) {
-                        GGML_LOG_INFO("%s: enabling SYCL graphs\n", __func__);
-                    } else {
-                        GGML_LOG_INFO("%s: disabling SYCL graphs\n", __func__);
-                    }
-                    sycl_ctx->graph_compatible = graph->compatible;
-                }
-            }
-
-            use_sycl_graph = graph->compatible;
-        }
+    if (ggml_sycl_replay_graph(*sycl_ctx, cgraph)) {
+        return GGML_STATUS_SUCCESS;
     }
-    if (use_sycl_graph) {
-        const size_t prev_n_nodes = graph->node_props.size();
-        bool shape_changed = false;
-        const bool properties_changed = ggml_sycl_graph_update_required(graph, cgraph, &shape_changed);
-        bool replay_graph = false;
-        bool sycl_graph_update_required = false;
-
-        graph->stable_calls = properties_changed ? 0 : std::min(graph->stable_calls, g_ggml_sycl_graph_record_threshold - 1) + 1;
-        if (!graph->warmup_complete) {
-            // Warmup: record only after GGML_SYCL_GRAPH_RECORD_THRESHOLD calls in a row with no property change.
-            if (!properties_changed && graph->stable_calls >= g_ggml_sycl_graph_record_threshold) {
-                graph->warmup_complete = true;
-                replay_graph = true;
-                sycl_graph_update_required = true;
-                GGML_SYCL_DEBUG("[SYCL-GRAPH] warmup complete\n");
-            }
-        } else {
-            // Post-warmup: update executable graph in place when only tensor pointers changed, else reset warmup.
-            if (properties_changed) {
-                const bool graph_update_support = ggml_sycl_info().devices[sycl_ctx->device].graph_update_support;
-                if (graph->exec_graph != nullptr && graph_update_support &&
-                        !shape_changed && prev_n_nodes == (size_t) cgraph->n_nodes) {
-                    replay_graph = true;
-                    sycl_graph_update_required = true;
-                } else {
-                    graph->warmup_complete = false;
-                    GGML_SYCL_DEBUG("[SYCL-GRAPH] warmup reset\n");
-                }
-            } else {
-                replay_graph = true;
-                sycl_graph_update_required = graph->exec_graph == nullptr;
-            }
-        }
-
-        if (replay_graph) {
-            if (sycl_graph_update_required) {
-                const bool graph_update_support = ggml_sycl_info().devices[sycl_ctx->device].graph_update_support;
-
-                sycl_ex::command_graph model_sycl_graph(*(sycl_ctx->stream()), {sycl_ex::property::graph::assume_buffer_outlives_graph{}});
-
-                model_sycl_graph.begin_recording(*(sycl_ctx->stream()));
-                ggml_backend_sycl_graph_compute_impl(sycl_ctx, cgraph);
-                model_sycl_graph.end_recording();
-
-                if (!graph->exec_graph || !graph_update_support) {
-                    auto exec_graph = graph_update_support ? model_sycl_graph.finalize(sycl_ex::property::graph::updatable{}) :
-                                                             model_sycl_graph.finalize();
-                    graph->exec_graph = std::make_unique<
-                        sycl_ex::command_graph<sycl_ex::graph_state::executable>>(exec_graph);
-                } else {
-                    try {
-                        graph->exec_graph->update(model_sycl_graph);
-                        GGML_SYCL_DEBUG("[SYCL-GRAPH] update success\n");
-                    } catch (sycl::exception const & e) {
-                        // the executable graph cannot be updated due to violated constraints,
-                        // so finalize the recorded graph again
-                        GGML_SYCL_DEBUG("[SYCL-GRAPH] Exception when updating graph, %s\n", e.what());
-                        auto exec_graph = model_sycl_graph.finalize({sycl_ex::property::graph::updatable{}});
-                        graph->exec_graph = std::make_unique<
-                            sycl_ex::command_graph<sycl_ex::graph_state::executable>>(exec_graph);
-                    }
-                }
-            }
-
-            sycl_ctx->stream()->ext_oneapi_graph(*(graph->exec_graph));
-        } else {
-            ggml_backend_sycl_graph_compute_impl(sycl_ctx, cgraph);
-        }
-    } else
 #endif
-    {
-        ggml_backend_sycl_graph_compute_impl(sycl_ctx, cgraph);
-    }
+    ggml_backend_sycl_graph_compute_impl(sycl_ctx, cgraph);
     return GGML_STATUS_SUCCESS;
 }
 
