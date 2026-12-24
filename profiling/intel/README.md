@@ -12,6 +12,7 @@ Source the oneAPI environment first: `source /opt/intel/oneapi/setvars.sh`. Resu
 | `kernel-trace.cpp`, `kernel-trace.py` | record when each kernel and copy runs (`LD_PRELOAD`, Intel PTI) and sum it per round of speculative decoding |
 | `mem-bench.cpp` | how fast the GPU can read its memory, and which load pattern reaches that rate |
 | `submit-bench.cpp` | what one kernel launch costs on the CPU and between two kernels, for each Level Zero adapter |
+| `moe-bench.cpp` | time the MoE kernels of `moe-tiles-kernels.hpp` alone, on random weights, with a check of the result |
 
 ```sh
 python3 -B profiling/intel/spec_bench.py fetch   # once: the prompts, evaluation license, keep them out of the repository
