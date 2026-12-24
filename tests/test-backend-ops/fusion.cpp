@@ -3681,14 +3681,15 @@ struct test_moe_ffn : public test_case {
     const bool skip;           // some slots have no expert
     const bool sum;            // without it the result of every expert is an output
     const bool alone;          // up and down also run in a MUL_MAT_ID outside of the block
+    const bool twice;          // two equal blocks must give the same bits
     std::vector<ggml_tensor *> outputs;
 
     test_moe_ffn(ggml_type type, ggml_type type_down, int64_t n, int n_mats = 16, int n_used = 8, int64_t n_ff = 256, int64_t n_embd = 512,
-                 bool skip = false, bool sum = true, bool alone = false)
-        : type(type), type_down(type_down), n(n), n_mats(n_mats), n_used(n_used), n_ff(n_ff), n_embd(n_embd), skip(skip), sum(sum), alone(alone) {}
+                 bool skip = false, bool sum = true, bool alone = false, bool twice = false)
+        : type(type), type_down(type_down), n(n), n_mats(n_mats), n_used(n_used), n_ff(n_ff), n_embd(n_embd), skip(skip), sum(sum), alone(alone), twice(twice) {}
 
     std::string vars() override {
-        return VARS_TO_STR10(type, type_down, n, n_mats, n_used, n_ff, n_embd, skip, sum, alone);
+        return VARS_TO_STR11(type, type_down, n, n_mats, n_used, n_ff, n_embd, skip, sum, alone, twice);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -3708,6 +3709,34 @@ struct test_moe_ffn : public test_case {
         return t;
     }
 
+    ggml_tensor * block(ggml_context * ctx, ggml_tensor * w_up, ggml_tensor * w_gate, ggml_tensor * w_down, ggml_tensor * x, ggml_tensor * ids, ggml_tensor * w_sum) {
+        ggml_tensor * up   = ggml_mul_mat_id(ctx, w_up, x, ids);
+        ggml_tensor * gate = ggml_mul_mat_id(ctx, w_gate, x, ids);
+        if (mode == MODE_TEST) {
+            ggml_build_forward_expand(gf, up);
+        }
+        ggml_tensor * out = ggml_mul_mat_id(ctx, w_down, ggml_swiglu_split(ctx, gate, up), ids);
+        if (!w_sum) {
+            return out;
+        }
+        ggml_tensor * experts = ggml_mul(ctx, out, w_sum);
+        std::vector<ggml_tensor *> views(n_used);
+        for (int e = 0; e < n_used; ++e) {
+            views[e] = ggml_view_2d(ctx, experts, n_embd, n, experts->nb[2], e * experts->nb[1]);
+            if (mode == MODE_TEST) {
+                ggml_build_forward_expand(gf, views[e]);
+            }
+        }
+        out = views[0];
+        for (int e = 1; e < n_used; ++e) {
+            out = ggml_add(ctx, out, views[e]);
+            if (mode == MODE_TEST) {
+                ggml_build_forward_expand(gf, out);
+            }
+        }
+        return out;
+    }
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
         outputs.clear();
         ggml_tensor * w_up   = ggml_new_tensor_3d(ctx, type, n_embd, n_ff, n_mats);
@@ -3719,28 +3748,12 @@ struct test_moe_ffn : public test_case {
             ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
         }
 
-        ggml_tensor * up   = ggml_mul_mat_id(ctx, w_up, x, ids);
-        ggml_tensor * gate = ggml_mul_mat_id(ctx, w_gate, x, ids);
-        if (mode == MODE_TEST) {
-            ggml_build_forward_expand(gf, up);
-        }
-        ggml_tensor * out = ggml_mul_mat_id(ctx, w_down, ggml_swiglu_split(ctx, gate, up), ids);
-        if (sum) {
-            ggml_tensor * experts = ggml_mul(ctx, out, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n));
-            std::vector<ggml_tensor *> views(n_used);
-            for (int e = 0; e < n_used; ++e) {
-                views[e] = ggml_view_2d(ctx, experts, n_embd, n, experts->nb[2], e * experts->nb[1]);
-                if (mode == MODE_TEST) {
-                    ggml_build_forward_expand(gf, views[e]);
-                }
-            }
-            out = views[0];
-            for (int e = 1; e < n_used; ++e) {
-                out = ggml_add(ctx, out, views[e]);
-                if (mode == MODE_TEST) {
-                    ggml_build_forward_expand(gf, out);
-                }
-            }
+        ggml_tensor * w_sum = sum ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n) : nullptr;
+
+        ggml_tensor * out = block(ctx, w_up, w_gate, w_down, x, ids, w_sum);
+        if (twice) {
+            ggml_tensor * diff = ggml_sub(ctx, out, block(ctx, w_up, w_gate, w_down, x, ids, w_sum));
+            out = ggml_add(ctx, out, ggml_scale(ctx, diff, 1e9f));
         }
         output(out);
         if (alone) {
@@ -5561,6 +5574,9 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_moe_ffn(GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, n, 16, 5, 256, 256, true, false, true));
     }
     test_cases.emplace_back(new test_moe_ffn(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 8, 32, 8, 512, 2048));
+    test_cases.emplace_back(new test_moe_ffn(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 512, 32, 8, 256, 256, false, true, false, true));
+    test_cases.emplace_back(new test_moe_ffn(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, 512, 32, 8, 256, 256, false, true, false, true));
+    test_cases.emplace_back(new test_moe_ffn(GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, 512, 32, 8, 256, 256, false, true, false, true));
     for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS, GGML_TYPE_F16}) {
         test_cases.emplace_back(new test_moe_ffn(type, type, 4));
     }

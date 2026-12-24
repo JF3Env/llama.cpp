@@ -1205,6 +1205,19 @@ using mmid_sched_atomic = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed
                                            sycl::memory_scope::work_group,
                                            sycl::access::address_space::local_space>;
 
+// The rows are almost in order: insertion sort.
+static void sort_rows(mmid_row_mapping * first, mmid_row_mapping * last) {
+    const auto before = [](const mmid_row_mapping & a, const mmid_row_mapping & b) { return a.i2 < b.i2 || (a.i2 == b.i2 && a.i1 < b.i1); };
+    for (mmid_row_mapping * next = first; next < last; ++next) {
+        const mmid_row_mapping row = *next;
+        mmid_row_mapping *     pos = next;
+        for (; pos > first && before(row, pos[-1]); --pos) {
+            *pos = pos[-1];
+        }
+        *pos = row;
+    }
+}
+
 bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as, int64_t n_ids,
                                    int64_t n_tokens, int64_t n_tiles_max, int BN, mmid_row_mapping * row_mapping,
                                    ggml_sycl_grouped_gemm_tile * tiles, uint32_t * expert_offsets,
@@ -1263,7 +1276,6 @@ bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_str
                 }
                 sycl::group_barrier(grp);
 
-                // Atomic arrival order can differ from the host sort; each expert gets the same rows.
                 for (int64_t r = tid; r < n_routes; r += MMID_SCHED_WG) {
                     const int64_t   token  = r / n_ids;
                     const int64_t   slot   = r - token * n_ids;
@@ -1274,9 +1286,11 @@ bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_str
                         row_mapping[pos]   = { (int32_t) slot, (int32_t) token };
                     }
                 }
-                sycl::group_barrier(grp);
+                sycl::group_barrier(grp, sycl::memory_scope::work_group);
 
+                // the atomics give the rows of an expert in a random order, and the rounding of a row can depend on its place
                 for (int64_t e = tid; e < n_as; e += MMID_SCHED_WG) {
+                    sort_rows(row_mapping + off[e], row_mapping + off[e + 1]);
                     cnt[e] = (off[e + 1] - off[e] + BN - 1) / BN;
                 }
                 sycl::group_barrier(grp);

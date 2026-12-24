@@ -5,7 +5,7 @@
 //
 // A tile is 16 rows of a weight, the lanes of one dpas. The blocks (256 inputs) of a tile follow each other. A block of a tile holds the 16 GGUF blocks of its rows, transposed as a matrix of 32-bit words: [word][row]. In this order dpas takes the quants as they are, [input / 4][row][input % 4]. The 16-bit scale at the end of a Q6_K block is no whole word: these scales stand behind the last block of the tile, as [block][row]. A tensor keeps its size.
 //
-// An activation becomes a 16-bit integer: value = scale * (256 * high + low), both bytes signed. The dot products of integers are exact, so the result of a row does not depend on the rows that are computed together with it.
+// An activation becomes a 16-bit integer: value = scale * (256 * high + low), both bytes signed. The dot products of integers are exact. The sums over the blocks are not: the last bits of a row can depend on its place among the rows that are computed together.
 
 #include "xe2.hpp"
 
