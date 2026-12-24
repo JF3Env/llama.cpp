@@ -504,10 +504,16 @@ Entry `BIB-033` collects numerical verification methods (certified pruning, exac
 | [BIB-481](bibliography/BIB-481.md) | Lifetime of memory: fused kernels, recorded graphs and the pool | sycl | code, measured | |
 | [BIB-482](bibliography/BIB-482.md) | Draft vocabulary: ranked token lists, coverage, two-stage heads for a drafter | spec | web, code, derived | |
 | [BIB-483](bibliography/BIB-483.md) | More accepted tokens without training: reuse, lookup, second pass, draft length | spec | web, code, derived | |
-| [BIB-484](bibliography/BIB-484.md) | Exact ways to read fewer bytes in a verify round of a mixture of experts | spec | web, code, derived | |
+| [BIB-484](bibliography/BIB-484.md) | Exact ways to read fewer bytes in a verify round of a mixture of experts | spec | web, code, measured, derived | |
 | [BIB-485](bibliography/BIB-485.md) | Strata: another SYCL engine with the same model files on the same card | sycl | web, code, derived | |
 | [BIB-486](bibliography/BIB-486.md) | Two-stage output head: a 2-bit sketch, exact finalists, and a certificate | spec | measured, derived, web | |
 | [BIB-487](bibliography/BIB-487.md) | Arcane and arc-engine: cost of a verified token, draft trees, kernels on Intel cards | sycl | web, derived | |
+| [BIB-488](bibliography/BIB-488.md) | Register count, alignment and cache state: why kernels are slower in the model | sycl | measured, code, web, derived | |
+| [BIB-489](bibliography/BIB-489.md) | What ends a draft on prose, code and math; how many drafted rows to verify | spec | measured, derived, code | |
+| [BIB-490](bibliography/BIB-490.md) | Overlapping two launches on Xe2: commands between them, early start, L2 prefetch | sycl | measured, code, web, derived | |
+| [BIB-491](bibliography/BIB-491.md) | Graphs that are built again when the number of verified rows changes | spec | measured, derived, code, web | |
+| [BIB-492](bibliography/BIB-492.md) | Drafts of more than 7 tokens: a second block, a longer block, or a copy of earlier text | spec | web, code, derived | |
+| [BIB-493](bibliography/BIB-493.md) | Fewer launches for each layer: shared expert, delta net and hyper-connections | sycl | measured, code, derived | |
 
 ## Candidate techniques ranked for this machine
 
@@ -1054,6 +1060,25 @@ Tier 1 (B70 SYCL): lossless, highest leverage on current `8.78 ms/tok` PTI hot b
 475. `CAND-929` Exact sampling without a top-k limit in two stages, with noise that depends only on seed, position and token (`BIB-486`).
 476. `CAND-930` Tree of drafts with the same number of rows as the chain, stored depth first, states of the delta net saved inside the kernel (`BIB-487`).
 477. `CAND-931` Neighboring kernels with the same number of registers per thread (`BIB-487`).
+478. `CAND-932` End of the draft where the probability of its whole path falls below a limit (`BIB-489`).
+479. `CAND-933` Small launches in exactly 32 groups, one for each core (`BIB-488`).
+480. `CAND-934` Weights in device memory aligned to 256 bytes (`BIB-488`).
+481. `CAND-935` Next kernel started before the one before it ends; it waits for the counter itself (`BIB-490`).
+482. `CAND-936` No counter write at the end of each launch of a recorded graph (`BIB-490`).
+483. `CAND-937` Device memory without compression (`BIB-490`).
+484. `CAND-938` Large buffers of weights at multiples of 1 GiB, for pages of 1 GiB (`BIB-488`).
+485. `CAND-939` A graph kept for each pair of rows and cache size, also for the two graphs of the drafter, with cache steps that grow (`BIB-491`).
+486. `CAND-940` Only two or three draft lengths, so that few graphs are needed (`BIB-491`).
+487. `CAND-941` A graph recorded at its second equal call instead of the third (`BIB-491`).
+488. `CAND-942` A new memory plan for each new graph, so that the addresses depend only on its shape and its recording stays valid (`BIB-491`).
+489. `CAND-943` The device sampler of a server slot kept while the sampling parameters stay the same, so that its graphs survive a request (`BIB-491`).
+490. `CAND-944` A second pass of the drafter behind a block that is likely to be accepted, without target features for the first block (`BIB-492`).
+491. `CAND-945` A drafter with blocks of 16, whose second half is verified only behind a sure first half (`BIB-492`).
+492. `CAND-946` Fast kernels of the target for 9 to 16 rows (`BIB-492`).
+493. `CAND-947` The delta net in one launch, with a counter for two groups that share a state stored in place (`BIB-493`).
+494. `CAND-948` The hyper-connections before a block in two launches, with the norm inside the down projection (`BIB-493`).
+495. `CAND-949` An attention kernel for up to 8 tokens that stops at the last cell in use, so that the graph can always show the whole cache (`BIB-491`).
+496. `CAND-950` Recordings of graphs that survive a pause between requests, and that are made when the server starts (`BIB-491`).
 
 Tier 2 (B70 SYCL): lossless, medium effort, MoE fusion and Level Zero / IGC polish.
 1. `CAND-46` Add `if constexpr (replay)` support to `launch_gated_delta_net_esimd` (`gated_delta_net.cpp:695`) so `K=1` GDN Replay (PR `#32944` / `ReplaySSM` arXiv:2610.13778) stays on ESIMD during `draft-mtp` verify, saving `94.5 MB` (`~0.19 ms`) of state snapshot writes per 4-token verify step (`BIB-040`).
