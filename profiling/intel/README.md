@@ -1,6 +1,30 @@
 # SYCL development on Intel GPUs
 
-Container workflow for building, validating and profiling the llama.cpp SYCL backend on Intel GPUs (the UHD 770 iGPU now, an Arc Pro B70 later). The container gets only the Intel render nodes; the NVIDIA GPUs stay untouched.
+Building, validating and profiling the llama.cpp SYCL backend on Intel GPUs: a container workflow, first used for the UHD 770 iGPU, and the tools for the Arc Pro B70, which run on the host with oneAPI 2026.2. The container gets only the Intel render nodes; the NVIDIA GPUs stay untouched.
+
+## Tools for the B70
+
+Source the oneAPI environment first: `source /opt/intel/oneapi/setvars.sh`. Results go to `profiling/intel/results/`, which git ignores.
+
+| Tool | Purpose |
+|---|---|
+| `spec_bench.py` | the number that counts: compare `llama-server` variants with speculative decoding, in turns, on prose, code and math prompts |
+| `kernel-trace.cpp`, `kernel-trace.py` | record when each kernel and copy runs (`LD_PRELOAD`, Intel PTI) and sum it per round of speculative decoding |
+| `mem-bench.cpp` | how fast the GPU can read its memory, and which load pattern reaches that rate |
+| `submit-bench.cpp` | what one kernel launch costs on the CPU and between two kernels, for each Level Zero adapter |
+
+```sh
+python3 -B profiling/intel/spec_bench.py fetch   # once: the prompts, evaluation license, keep them out of the repository
+python3 -B profiling/intel/spec_bench.py real -m model.gguf -d drafter.gguf \
+    --variant 'old bin=/path/old/bin' --variant 'new bin=/path/new/bin GGML_SYCL_X=1' --blocks 3 --label x
+```
+
+Lessons of these measurements:
+
+- Take turns between the variants and compare the median of each request. One run alone can be off by 40%.
+- The time per round comes from the real prompts. Synthetic acceptance repeats its text, reads the same experts again and looks faster.
+- Host memory from `sycl::malloc_host` is not pinned on the xe driver. When the kernel reclaims memory, the shrinker of xe copies whole buffers out, also buffers in use, and the GPU then waits for page faults: a table of 11 GB cost up to 20 s each time. Keep large tables out of it. The sign of it is a stall with the full clock, 90 W, and a busy `xe_page_fault_work_queue` worker.
+- Check a benchmark against physics and with a checksum. Constant data compresses, and a load whose value does not matter costs nothing.
 
 ## Image
 

@@ -1,5 +1,7 @@
 // Cost of one kernel launch: CPU time to submit small kernels in bursts, and the time per kernel until the GPU is done
 // with a burst. Each kernel reads what the one before it wrote, as in the graph of a model.
+// The recorded graph shows what the runtime and the driver put between two kernels: compare the adapters and their
+// switches, for example SYCL_UR_USE_LEVEL_ZERO_V2=0 with and without UR_L0_USE_DRIVER_INORDER_LISTS=1.
 // Build: icpx -fsycl -O2 submit-bench.cpp -o submit-bench
 #include <sys/resource.h>
 
@@ -7,6 +9,7 @@
 #include <chrono>
 #include <cstdio>
 #include <sycl/ext/oneapi/experimental/enqueue_functions.hpp>
+#include <sycl/ext/oneapi/experimental/graph.hpp>
 #include <sycl/sycl.hpp>
 #include <vector>
 
@@ -52,6 +55,30 @@ template <typename F> static void measure(const char * name, sycl::queue & q, F 
                 cpu.user / (reps * burst), cpu.sys / (reps * burst), done[reps / 2]);
 }
 
+// a recorded graph of many launches, replayed: the time per launch is the kernel plus what is between two kernels
+template <typename F> static void measure_graph(const char * name, sycl::queue & q, F && launch) {
+    constexpr int launches = 1024;
+    constexpr int reps     = 100;
+
+    syclex::command_graph graph(q, { syclex::property::graph::assume_buffer_outlives_graph{} });
+    graph.begin_recording(q);
+    for (int i = 0; i < launches; ++i) {
+        launch();
+    }
+    graph.end_recording();
+    auto exec = graph.finalize();
+
+    std::vector<double> done;
+    for (int r = 0; r < reps; ++r) {
+        const auto t0 = std::chrono::steady_clock::now();
+        q.ext_oneapi_graph(exec);
+        q.wait();
+        done.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / launches);
+    }
+    std::sort(done.begin(), done.end());
+    std::printf("%-34s per launch: %6.2f us until done (fastest %6.2f)\n", name, done[reps / 2], done.front());
+}
+
 int main() {
     sycl::queue q(sycl::gpu_selector_v, sycl::property::queue::in_order());
     float *     x = sycl::malloc_device<float>(2048, q);
@@ -74,6 +101,8 @@ int main() {
     measure("queue::parallel_for", q, [&] { q.parallel_for(range, kernel); });
     measure("nd_launch (no event)", q, [&] { syclex::nd_launch(q, range, kernel); });
     measure("queue::parallel_for, 4 work-items", q, [&] { q.parallel_for(tiny, kernel); });
+    measure_graph("graph, 2048 work-items", q, [&] { q.parallel_for(range, kernel); });
+    measure_graph("graph, 4 work-items", q, [&] { q.parallel_for(tiny, kernel); });
     sycl::free(x, q);
     sycl::free(y, q);
 }
