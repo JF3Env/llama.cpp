@@ -3671,6 +3671,90 @@ struct test_moe_down_sum : public test_case {
     }
 };
 
+// A MoE FFN as llama-graph builds it: up, gate, GLU, down and the weighted sum of the experts.
+struct test_moe_ffn : public test_case {
+    const ggml_type type;      // of up and gate
+    const ggml_type type_down;
+    const int64_t n;           // tokens
+    const int n_mats, n_used;
+    const int64_t n_ff, n_embd;
+    const bool skip;           // some slots have no expert
+    const bool sum;            // without it the result of every expert is an output
+    const bool alone;          // up and down also run in a MUL_MAT_ID outside of the block
+    std::vector<ggml_tensor *> outputs;
+
+    test_moe_ffn(ggml_type type, ggml_type type_down, int64_t n, int n_mats = 16, int n_used = 8, int64_t n_ff = 256, int64_t n_embd = 512,
+                 bool skip = false, bool sum = true, bool alone = false)
+        : type(type), type_down(type_down), n(n), n_mats(n_mats), n_used(n_used), n_ff(n_ff), n_embd(n_embd), skip(skip), sum(sum), alone(alone) {}
+
+    std::string vars() override {
+        return VARS_TO_STR10(type, type_down, n, n_mats, n_used, n_ff, n_embd, skip, sum, alone);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MOE_FFN";
+    }
+
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return outputs; }
+
+    ggml_tensor * output(ggml_tensor * t) {
+        outputs.push_back(t);
+        if (mode == MODE_TEST) {
+            ggml_build_forward_expand(gf, t);
+        }
+        return t;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        outputs.clear();
+        ggml_tensor * w_up   = ggml_new_tensor_3d(ctx, type, n_embd, n_ff, n_mats);
+        ggml_tensor * w_gate = ggml_new_tensor_3d(ctx, type, n_embd, n_ff, n_mats);
+        ggml_tensor * w_down = ggml_new_tensor_3d(ctx, type_down, n_ff, n_embd, n_mats);
+        ggml_tensor * x      = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 1, n);
+        ggml_tensor * ids    = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
+        if (n_mats != n_used) {
+            ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
+        }
+
+        ggml_tensor * up   = ggml_mul_mat_id(ctx, w_up, x, ids);
+        ggml_tensor * gate = ggml_mul_mat_id(ctx, w_gate, x, ids);
+        if (mode == MODE_TEST) {
+            ggml_build_forward_expand(gf, up);
+        }
+        ggml_tensor * out = ggml_mul_mat_id(ctx, w_down, ggml_swiglu_split(ctx, gate, up), ids);
+        if (sum) {
+            ggml_tensor * experts = ggml_mul(ctx, out, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n));
+            std::vector<ggml_tensor *> views(n_used);
+            for (int e = 0; e < n_used; ++e) {
+                views[e] = ggml_view_2d(ctx, experts, n_embd, n, experts->nb[2], e * experts->nb[1]);
+                if (mode == MODE_TEST) {
+                    ggml_build_forward_expand(gf, views[e]);
+                }
+            }
+            out = views[0];
+            for (int e = 1; e < n_used; ++e) {
+                out = ggml_add(ctx, out, views[e]);
+                if (mode == MODE_TEST) {
+                    ggml_build_forward_expand(gf, out);
+                }
+            }
+        }
+        output(out);
+        if (alone) {
+            output(ggml_mul_mat_id(ctx, w_up, x, ids));
+            out = output(ggml_mul_mat_id(ctx, w_down, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_ff, n_used, n), ids));
+        }
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, n_mats, skip);
+    }
+};
+
 enum mul_mat_add_mode {
     MUL_MAT_ADD_MM_RES,     // mm + res
     MUL_MAT_ADD_RES_MM,     // res + mm
@@ -5465,6 +5549,22 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     for (int n : {5, 8}) {
         test_cases.emplace_back(new test_moe_down_sum(GGML_TYPE_Q4_0, 16, 6, 64, 512, 0, n));
     }
+
+    // up to 8 tokens the sum of the experts may be fused with the block
+    for (int n : {1, 2, 3, 8, 9, 40}) {
+        for (bool skip : {false, true}) {
+            test_cases.emplace_back(new test_moe_ffn(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, n, 16, 8, 256, 512, skip));
+            test_cases.emplace_back(new test_moe_ffn(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, n, 16, 6, 256, 768, skip));
+        }
+        test_cases.emplace_back(new test_moe_ffn(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, n,  8, 8, 512, 256));
+        test_cases.emplace_back(new test_moe_ffn(GGML_TYPE_Q6_K, GGML_TYPE_Q4_K, n, 16, 3, 256, 256, true, true, true));
+        test_cases.emplace_back(new test_moe_ffn(GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, n, 16, 5, 256, 256, true, false, true));
+    }
+    test_cases.emplace_back(new test_moe_ffn(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 8, 32, 8, 512, 2048));
+    for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS, GGML_TYPE_F16}) {
+        test_cases.emplace_back(new test_moe_ffn(type, type, 4));
+    }
+    test_cases.emplace_back(new test_moe_ffn(GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, 4));
 
     // conv state + store + ssm_conv + silu fusion; with 40 tokens it is not fused
     for (bool keep : { true, false }) {

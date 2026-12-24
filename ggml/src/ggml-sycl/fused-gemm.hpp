@@ -139,11 +139,22 @@ bool ggml_sycl_grouped_dequant_gemm(ggml_type src0_type, bool reordered, const v
                                     int64_t total_rows, std::vector<ggml_sycl_grouped_gemm_tile> & tiles,
                                     ggml_sycl_pool & pool, dpct::queue_ptr stream);
 
-// Build routing and tile tables on the device; unused tile slots are empty.
+// Upper bound on the tile count when total_rows rows are routed to n_as experts: the worst case gives
+// each expert one row and fills whole tiles with the rest. The bound depends only on the shape, not
+// on the routing, so the pool reuses one buffer every ubatch instead of keeping one per size seen.
+constexpr int64_t ggml_sycl_mmid_max_tiles(int64_t total_rows, int64_t n_as, int64_t BN) {
+    return total_rows <= n_as ? total_rows : n_as + (total_rows - n_as) / BN;
+}
+
+// Build routing and tile tables on the device, with up to BN rows of one expert in a tile; unused tile slots are empty.
 bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as, int64_t n_ids,
-                                   int64_t n_tokens, int64_t n_tiles_max, mmid_row_mapping * row_mapping,
+                                   int64_t n_tokens, int64_t n_tiles_max, int BN, mmid_row_mapping * row_mapping,
                                    ggml_sycl_grouped_gemm_tile * tiles, uint32_t * expert_offsets,
                                    dpct::queue_ptr stream);
+
+// The schedule drops skipped slots (id == -1), this writes zeros to their dst rows of M values.
+void ggml_sycl_zero_skipped_rows(const ggml_sycl_grouped_gemm_rows & dst, int64_t M, const int32_t * ids_dev,
+                                 size_t ids_token_stride, int64_t n_ids, int64_t n_tokens, dpct::queue_ptr stream);
 
 bool ggml_sycl_grouped_dequant_gemm_device_supported(ggml_type src0_type, bool reordered, int32_t src1_prec,
                                                       int64_t n_as, int64_t n_ids, int64_t n_tokens,

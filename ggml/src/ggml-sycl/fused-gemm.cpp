@@ -44,15 +44,9 @@ static int fg_pick_combo(dpct::queue_ptr stream, ggml_type src0_type, ggml_type 
     return xmx_pick_combo(stream, src0_type, src1_type, src1_prec, g_ggml_sycl_xmx_gather_shapes);
 }
 
-// Upper bound on the tile count when total_rows rows are routed to n_as experts: the worst case gives
-// each expert one row and fills whole tiles with the rest. The bound depends only on the shape, not
-// on the routing, so the pool reuses one buffer every ubatch instead of keeping one per size seen.
-static constexpr int64_t grouped_gemm_max_tiles(int64_t total_rows, int64_t n_as, int64_t BN) {
-    return total_rows <= n_as ? total_rows : n_as + (total_rows - n_as) / BN;
-}
 // Tiles do not cross experts, so the bound is not ceil(total_rows / BN): 34 rows over 2 experts with
 // BN = 16 split 17 + 17 need 2 + 2 tiles, where the ceil gives 3.
-static_assert(grouped_gemm_max_tiles(34, 2, 16) == 4);
+static_assert(ggml_sycl_mmid_max_tiles(34, 2, 16) == 4);
 
 // src1 [N][K] -> packed [K/V][Npad][V] via 16x16 SLM transpose so both loads and stores coalesce
 template <typename E, typename T_src>
@@ -1156,7 +1150,7 @@ static bool fg_grouped_run(ggml_type src0_type, bool reordered, const void * src
     const int64_t groups_m = (M + S::SG_ROWS - 1) / S::SG_ROWS;
     const int     Npad     = (int) (n_tiles * S::BN);
 
-    const int64_t max_tiles = grouped_gemm_max_tiles(expert_row_offsets[n_as], n_as, S::BN);
+    const int64_t max_tiles = ggml_sycl_mmid_max_tiles(expert_row_offsets[n_as], n_as, S::BN);
     GGML_ASSERT(n_tiles <= max_tiles);
     ggml_sycl_pool_alloc<ggml_sycl_grouped_gemm_tile> tiles_dev(pool, max_tiles);
     SYCL_CHECK(CHECK_TRY_ERROR(
@@ -1212,14 +1206,14 @@ using mmid_sched_atomic = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed
                                            sycl::access::address_space::local_space>;
 
 bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as, int64_t n_ids,
-                                   int64_t n_tokens, int64_t n_tiles_max, mmid_row_mapping * row_mapping,
+                                   int64_t n_tokens, int64_t n_tiles_max, int BN, mmid_row_mapping * row_mapping,
                                    ggml_sycl_grouped_gemm_tile * tiles, uint32_t * expert_offsets,
                                    dpct::queue_ptr stream) {
     if (n_as <= 0 || n_as > GGML_SYCL_MMID_SCHED_MAX_EXPERTS || n_ids <= 0 || n_tokens <= 0 || n_ids > INT32_MAX / n_tokens) {
         return false;
     }
     const int64_t n_routes = n_tokens * n_ids;
-    if (n_tiles_max < grouped_gemm_max_tiles(n_routes, n_as, GGML_SYCL_FG_BN)) {
+    if (n_tiles_max < ggml_sycl_mmid_max_tiles(n_routes, n_as, BN)) {
         return false;
     }
 
@@ -1283,7 +1277,7 @@ bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_str
                 sycl::group_barrier(grp);
 
                 for (int64_t e = tid; e < n_as; e += MMID_SCHED_WG) {
-                    cnt[e] = (off[e + 1] - off[e] + GGML_SYCL_FG_BN - 1) / GGML_SYCL_FG_BN;
+                    cnt[e] = (off[e + 1] - off[e] + BN - 1) / BN;
                 }
                 sycl::group_barrier(grp);
 
@@ -1299,8 +1293,8 @@ bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_str
                     const uint32_t base = off[e];
                     const uint32_t end  = off[e + 1];
                     for (uint32_t j = 0; j < cnt[e]; ++j) {
-                        const uint32_t n0 = base + j * GGML_SYCL_FG_BN;
-                        const uint32_t n1 = n0 + GGML_SYCL_FG_BN < end ? n0 + GGML_SYCL_FG_BN : end;
+                        const uint32_t n0 = base + j * BN;
+                        const uint32_t n1 = n0 + BN < end ? n0 + BN : end;
                         tiles[toff[e] + j] = { (int32_t) e, (int32_t) n0, (int32_t) n1 };
                     }
                 }
@@ -1316,6 +1310,23 @@ bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_str
     return true;
 }
 
+void ggml_sycl_zero_skipped_rows(const ggml_sycl_grouped_gemm_rows & dst, int64_t M, const int32_t * ids_dev,
+                                 size_t ids_token_stride, int64_t n_ids, int64_t n_tokens, dpct::queue_ptr stream) {
+    const int nth = (int) std::min<int64_t>(M, 256);
+    stream->parallel_for(
+        sycl::nd_range<2>(sycl::range<2>(n_tokens, n_ids * nth), sycl::range<2>(1, nth)), [=](sycl::nd_item<2> item) {
+            const int64_t token = item.get_group(0);
+            const int64_t slot  = item.get_group(1);
+            if (((const int32_t *) ((const char *) ids_dev + token * ids_token_stride))[slot] != -1) {
+                return;
+            }
+            float * row = (float *) (dst.base + slot * dst.nb1 + token * dst.nb2);
+            for (int64_t j = item.get_local_id(1); j < M; j += nth) {
+                row[j] = 0.0f;
+            }
+        });
+}
+
 template <typename S>
 static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const void * src0_base, size_t expert_stride,
                                    ggml_sycl_grouped_gemm_rows src1, ggml_sycl_grouped_gemm_rows dst,
@@ -1326,7 +1337,7 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
         return false;
     } else {
         const int64_t total_rows = n_tokens * n_ids;
-        const int64_t max_tiles = grouped_gemm_max_tiles(total_rows, n_as, S::BN);
+        const int64_t max_tiles = ggml_sycl_mmid_max_tiles(total_rows, n_as, S::BN);
         if (max_tiles > INT32_MAX / S::BN) {
             return false;
         }
@@ -1334,7 +1345,7 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
         ggml_sycl_pool_alloc<mmid_row_mapping> rows(pool, total_rows);
         ggml_sycl_pool_alloc<ggml_sycl_grouped_gemm_tile> tiles(pool, max_tiles);
         ggml_sycl_pool_alloc<uint32_t> offsets(pool, n_as + 1);
-        if (!ggml_sycl_build_mmid_schedule(ids_dev, ids_token_stride, n_as, n_ids, n_tokens, max_tiles,
+        if (!ggml_sycl_build_mmid_schedule(ids_dev, ids_token_stride, n_as, n_ids, n_tokens, max_tiles, S::BN,
                                            rows.get(), tiles.get(), offsets.get(), stream)) {
             return false;
         }
@@ -1404,7 +1415,7 @@ bool ggml_sycl_grouped_dequant_gemm_device_supported(ggml_type src0_type, bool r
     if (tls_max_wg < MMID_SCHED_WG || tls_slm_size < 3 * (n_as + 1) * sizeof(uint32_t)) {
         return false;
     }
-    if (grouped_gemm_max_tiles(total_rows, n_as, GGML_SYCL_FG_BN) > INT32_MAX / GGML_SYCL_FG_BN) {
+    if (ggml_sycl_mmid_max_tiles(total_rows, n_as, GGML_SYCL_FG_BN) > INT32_MAX / GGML_SYCL_FG_BN) {
         return false;
     }
     const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, src0_type, GGML_TYPE_F32, src1_prec), src0_type, reordered);

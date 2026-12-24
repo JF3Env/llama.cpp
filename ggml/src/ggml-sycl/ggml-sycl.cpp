@@ -74,6 +74,7 @@
 #include "ggml-sycl/getrows.hpp"
 #include "ggml-sycl/mem.hpp"
 #include "ggml-sycl/mmvq.hpp"
+#include "ggml-sycl/moe-tiles.hpp"
 #include "ggml-sycl/norm.hpp"
 #include "ggml-sycl/presets.hpp"
 #include "ggml-sycl/quantize.hpp"
@@ -124,6 +125,7 @@ int g_ggml_sycl_enable_fusion = 1;
 int g_ggml_sycl_fuse_conv_window = 1;
 int g_ggml_sycl_enable_esimd = 1;
 int g_ggml_sycl_mmid_esimd = 1;
+int g_ggml_sycl_moe_tiles = 1;
 int g_ggml_sycl_mmvq_wide = 1;
 int g_ggml_sycl_enable_xmx_esimd = 1;
 int g_ggml_sycl_xmx_max_cols = GGML_SYCL_XMX_MAX_COLS_DEFAULT;
@@ -468,6 +470,7 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_fuse_conv_window = ggml_sycl_get_env("GGML_SYCL_FUSE_CONV_WINDOW", 1);
         g_ggml_sycl_enable_esimd = ggml_sycl_get_env("GGML_SYCL_ENABLE_ESIMD", 1);
         g_ggml_sycl_mmid_esimd = ggml_sycl_get_env("GGML_SYCL_MMID_ESIMD", 1);
+        g_ggml_sycl_moe_tiles = ggml_sycl_get_env("GGML_SYCL_MOE_TILES", 1);
         g_ggml_sycl_mmvq_wide = ggml_sycl_get_env("GGML_SYCL_MMVQ_WIDE", 1);
         g_ggml_sycl_enable_xmx_esimd = ggml_sycl_get_env("GGML_SYCL_ENABLE_XMX_ESIMD", 1);
         g_ggml_sycl_xmx_max_cols = std::max(0, ggml_sycl_get_env("GGML_SYCL_XMX_MAX_COLS", GGML_SYCL_XMX_MAX_COLS_DEFAULT));
@@ -625,6 +628,7 @@ static void ggml_check_sycl() try {
         GGML_LOG_INFO("  GGML_SYCL_XMX_GATHER_TYPES: %d\n", g_ggml_sycl_xmx_gather_types);
         GGML_LOG_INFO("  GGML_SYCL_MMID_SCHED: %d\n", g_ggml_sycl_mmid_sched);
         GGML_LOG_INFO("  GGML_SYCL_MMID_ESIMD: %d\n", g_ggml_sycl_mmid_esimd);
+        GGML_LOG_INFO("  GGML_SYCL_MOE_TILES: %d\n", g_ggml_sycl_moe_tiles);
         GGML_LOG_INFO("  GGML_SYCL_XMX_GATHER_SHAPES: %d\n", g_ggml_sycl_xmx_gather_shapes);
         GGML_LOG_INFO("  GGML_SYCL_XMX_EMULATED_HW: %d\n", g_ggml_sycl_xmx_emulated_hw);
         GGML_LOG_INFO("  GGML_SYCL_DYNAMIC_PRECISION: %s\n",
@@ -5740,7 +5744,7 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
         return;
     }
     ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
-    if (!extra || extra->optimized_feature.reorder) {
+    if (!extra || extra->optimized_feature.reorder || extra->optimized_feature.tiles) {
         return;
     }
     if (reorder_qw(src0, ctx->stream())) {
@@ -6175,7 +6179,7 @@ static bool ggml_sycl_mul_mat_id_glu_fused(ggml_backend_sycl_context & ctx, ggml
     if (ggml_backend_buffer_is_sycl_split(wu->buffer) || ggml_backend_buffer_is_sycl_split(wg->buffer)) {
         return false;
     }
-    if (wu->nb[2] != wg->nb[2]) {
+    if (wu->nb[2] != wg->nb[2] || ggml_sycl_is_in_tiles(wu) || ggml_sycl_is_in_tiles(wg)) {
         return false;
     }
 
@@ -6631,6 +6635,11 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
     const int64_t n_as = ne02;
     const int64_t n_ids = ids->ne[0];
 
+    if (ggml_sycl_is_in_tiles(src0)) {
+        ggml_sycl_mul_mat_id_tiles(ctx, dst);
+        return;
+    }
+
     if (ne12 <= MMVQ_MAX_BATCH_SIZE) {
         if (ggml_sycl_mul_mat_id_mmvq_fused(ctx, src0, src1, ids, dst)) {
             return;
@@ -6654,24 +6663,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         if (ggml_sycl_grouped_dequant_gemm_device(src0->type, reordered, src0->data, nb02, src1_rows,
                 ggml_sycl_src1_prec(dst), dst_rows, (const int32_t *) ids->data, ids->nb[1], n_as, n_ids,
                 ids->ne[1], ne01, ne10, ctx.pool(), stream)) {
-            // the device schedule drops skipped slots (id == -1), so their dst rows are zeroed here
-            const char * ids_data = (const char *) ids->data;
-            const size_t ids_nb1  = ids->nb[1];
-            char *       dst_data = (char *) dst->data;
-            const int    nth      = (int) std::min<int64_t>(ne0, 256);
-            stream->parallel_for(
-                sycl::nd_range<2>(sycl::range<2>(ids->ne[1], n_ids * nth), sycl::range<2>(1, nth)),
-                [=](sycl::nd_item<2> item) {
-                    const int64_t iid1 = item.get_group(0);
-                    const int64_t id   = item.get_group(1);
-                    if (*(const int32_t *) (ids_data + iid1*ids_nb1 + id*sizeof(int32_t)) != -1) {
-                        return;
-                    }
-                    float * row = (float *) (dst_data + id*nb1 + iid1*nb2);
-                    for (int64_t j = item.get_local_id(1); j < ne0; j += nth) {
-                        row[j] = 0.0f;
-                    }
-                });
+            ggml_sycl_zero_skipped_rows(dst_rows, ne0, (const int32_t *) ids->data, ids->nb[1], n_ids, ids->ne[1], stream);
             return;
         }
     }
@@ -8117,9 +8109,15 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 idx += 3;
                 return;
             }
-            if (cur_node->op == GGML_OP_MUL_MAT_ID && ggml_sycl_mul_mat_id_glu_fused(*sycl_ctx, cgraph, idx)) {
-                idx += 2;
-                return;
+            if (cur_node->op == GGML_OP_MUL_MAT_ID) {
+                if (const int n = ggml_sycl_try_fuse_moe_tiles(*sycl_ctx, cgraph, idx)) {
+                    idx += n - 1;
+                    return;
+                }
+                if (ggml_sycl_mul_mat_id_glu_fused(*sycl_ctx, cgraph, idx)) {
+                    idx += 2;
+                    return;
+                }
             }
             if (cur_node->op == GGML_OP_CUSTOM) {
                 if (const int tkr_skip = ggml_sycl_try_fuse_top_k_rows_pair(*sycl_ctx, cgraph, idx)) {
@@ -8356,7 +8354,7 @@ static bool ggml_sycl_mul_mat_id_needs_sync(ggml_backend_sycl_context * ctx, con
         return true;
     }
     const bool reordered = src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
-    if (ggml_sycl_mul_mat_id_should_use_mmvq(dst)) {
+    if (ggml_sycl_is_in_tiles(src0) || ggml_sycl_mul_mat_id_should_use_mmvq(dst)) {
         return false;
     }
     return !ggml_sycl_mul_mat_id_device_sched_eligible(dst) ||
@@ -8418,10 +8416,13 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
             return false;
         }
 
-        // Reorder expert weights before recording, so the reorder state that
+        // Change the layout of expert weights before recording, so the state that
         // ggml_sycl_mul_mat_id_needs_sync() sees is the one the recorded graph runs with.
-        if (node_op == GGML_OP_MUL_MAT_ID && mul_mat_id_reorders_src0(node)) {
-            opt_for_reorder_id(ctx, node->src[0]);
+        if (node_op == GGML_OP_MUL_MAT_ID) {
+            ggml_sycl_prepare_moe_tiles(*ctx, cgraph, i);
+            if (mul_mat_id_reorders_src0(node)) {
+                opt_for_reorder_id(ctx, node->src[0]);
+            }
         }
 
         switch (node_op) {
@@ -8657,7 +8658,8 @@ static void ggml_backend_sycl_event_wait(ggml_backend_t backend, ggml_backend_ev
 
 static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph,
                                               ggml_backend_graph_optimize_params * params) {
-    GGML_UNUSED(backend);
+    auto & ctx = *static_cast<ggml_backend_sycl_context *>(backend->context);
+    int moe_end = 0; // the MoE blocks before this node keep their sum
     auto add_alloc_deps = [&](int start, int last_node) {
         for (int k = start; k < last_node; ++k) {
             params->add_alloc_dep(params->user_data, cgraph->nodes[k], cgraph->nodes[last_node]);
@@ -8719,6 +8721,11 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 continue;
             }
         }
+        if (const int n = ggml_sycl_match_moe_tiles(ctx, cgraph, i)) {
+            moe_end = i + n;
+            i += 3;
+            continue;
+        }
         if (ggml_sycl_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, {}) ||
             ggml_sycl_can_fuse(cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU }, {})) {
             add_alloc_deps(i, i + 2);
@@ -8727,7 +8734,7 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
         if (g_ggml_sycl_enable_fusion && (cgraph->nodes[i]->op == GGML_OP_MUL_MAT ||
                 (cgraph->nodes[i]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i]) == GGML_UNARY_OP_SIGMOID))) {
-            ggml_sycl_gather_moe_hc_post(cgraph, i, params);
+            ggml_sycl_gather_moe_hc_post(cgraph, moe_end, i, params);
             ggml_sycl_hc_post_rms_mul_args hc_post_args;
             if (const int n = ggml_sycl_match_shexp_hc_post(cgraph, i, hc_post_args)) {
                 add_alloc_deps(i, i + n - 3);

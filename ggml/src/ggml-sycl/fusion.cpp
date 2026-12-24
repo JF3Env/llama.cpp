@@ -1032,7 +1032,7 @@ static bool sycl_gather_nodes_ordered(ggml_cgraph * cgraph, const std::vector<in
     return true;
 }
 
-void ggml_sycl_gather_moe_hc_post(ggml_cgraph * cgraph, int post_idx, ggml_backend_graph_optimize_params * params) {
+void ggml_sycl_gather_moe_hc_post(ggml_cgraph * cgraph, int first, int post_idx, ggml_backend_graph_optimize_params * params) {
     if (!g_ggml_sycl_enable_fusion || post_idx <= 0 || post_idx >= cgraph->n_nodes) {
         return;
     }
@@ -1054,7 +1054,7 @@ void ggml_sycl_gather_moe_hc_post(ggml_cgraph * cgraph, int post_idx, ggml_backe
         return;
     }
 
-    const int lo = std::max(0, post_idx - 48);
+    const int lo = std::max(first, post_idx - 48);
     for (int j = post_idx - 1; j >= lo; --j) {
         if (cgraph->nodes[j]->op != GGML_OP_MUL) {
             continue;

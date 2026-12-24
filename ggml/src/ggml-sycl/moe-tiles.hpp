@@ -1,0 +1,25 @@
+#ifndef GGML_SYCL_MOE_TILES_HPP
+#define GGML_SYCL_MOE_TILES_HPP
+
+#include "common.hpp"
+
+// MoE blocks with their expert weights in tiles (tiles.hpp). The weights move into tiles, in place, when a graph holds a whole block {up, gate, swiglu, down} for the first time. From then on every MUL_MAT_ID with these weights runs here.
+
+// The number of nodes of the block that starts at node i, 0 if there is none. With up to 8 tokens the weighted sum over the experts belongs to the block if it is right behind it.
+int ggml_sycl_match_moe_tiles(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i);
+
+// moves the weights of the block that starts at node i into tiles, before a graph is recorded
+void ggml_sycl_prepare_moe_tiles(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i);
+
+// runs the block that starts at node i, returns the number of its nodes
+int ggml_sycl_try_fuse_moe_tiles(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i);
+
+// a MUL_MAT_ID alone, its weight must be in tiles
+void ggml_sycl_mul_mat_id_tiles(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
+
+inline bool ggml_sycl_is_in_tiles(const ggml_tensor * weight) {
+    const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(weight->extra);
+    return extra != nullptr && extra->optimized_feature.tiles;
+}
+
+#endif  // GGML_SYCL_MOE_TILES_HPP

@@ -44,7 +44,8 @@ int  ggml_sycl_try_fuse_shexp_hc_post(ggml_backend_sycl_context & ctx, ggml_cgra
 int  ggml_sycl_try_fuse_moe_hc_post(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i);
 
 struct ggml_backend_graph_optimize_params;
-void ggml_sycl_gather_moe_hc_post(ggml_cgraph * cgraph, int post_idx, ggml_backend_graph_optimize_params * params);
+// moves the weighted sum of the experts right in front of the hc_post at post_idx, unless it is before node `first`
+void ggml_sycl_gather_moe_hc_post(ggml_cgraph * cgraph, int first, int post_idx, ggml_backend_graph_optimize_params * params);
 struct ggml_sycl_gated_delta_net_fused_cache;
 int  ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_idx,
                                     ggml_sycl_gated_delta_net_fused_cache & fused_state_cpy);
