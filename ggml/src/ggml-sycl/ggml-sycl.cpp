@@ -2309,80 +2309,6 @@ struct ggml_sycl_pool_vmm : public ggml_sycl_pool {
 };
 #endif // defined(GGML_SYCL_SUPPORT_VMM)
 
-struct ggml_sycl_pool_host : public ggml_sycl_pool {
-    queue_ptr qptr;
-    int       device;
-
-    struct ggml_sycl_buffer {
-        void * ptr  = nullptr;
-        size_t size = 0;
-    };
-
-    // Set arbitrarly to 64
-    static constexpr int          MAX_POOL_SIZE{ 64 };
-    std::vector<ggml_sycl_buffer> buffer_pool = std::vector<ggml_sycl_buffer>(MAX_POOL_SIZE);
-    size_t                        pool_size   = 0;
-    int                           counter     = 0;
-
-    explicit ggml_sycl_pool_host(queue_ptr qptr_, int device_) : qptr(qptr_), device(device_) {}
-
-    ~ggml_sycl_pool_host() {
-        for (int i = 0; i < MAX_POOL_SIZE; ++i) {
-            ggml_sycl_buffer & b = buffer_pool[i];
-            if (b.ptr != nullptr) {
-                SYCL_CHECK(CHECK_TRY_ERROR(sycl::free(b.ptr, *qptr)));
-                b.ptr = nullptr;
-                pool_size -= b.size;
-                b.size = 0;
-            }
-        }
-    }
-
-    void * alloc(size_t size, size_t * actual_size) override {
-        for (int i = counter - 1; i >= 0; --i) {
-            ggml_sycl_buffer & b = buffer_pool[i];
-            if (b.size >= size) {
-                void * ptr = b.ptr;
-                *actual_size = b.size;
-                buffer_pool[i] = buffer_pool[--counter];
-                buffer_pool[counter] = { nullptr, 0 };
-                return ptr;
-            }
-        }
-        if (counter > 0) {
-            ggml_sycl_buffer & oldest = buffer_pool[0];
-            SYCL_CHECK(CHECK_TRY_ERROR(sycl::free(oldest.ptr, *qptr)));
-            pool_size -= oldest.size;
-            buffer_pool[0] = buffer_pool[--counter];
-            buffer_pool[counter] = { nullptr, 0 };
-        }
-
-        void * ptr;
-        SYCL_CHECK(CHECK_TRY_ERROR(ptr = (void *) sycl::malloc_host(size, *qptr)));
-        if (!ptr) {
-            GGML_LOG_ERROR("%s: can't allocate %zu Bytes of memory on host\n", __func__, size);
-            return nullptr;
-        }
-        pool_size    += size;
-        *actual_size = size;
-        return ptr;
-    }
-
-    void free(void * ptr, size_t size) override {
-        if (counter < MAX_POOL_SIZE) {
-            buffer_pool[counter++] = { ptr, size };
-            return;
-        }
-        SYCL_CHECK(CHECK_TRY_ERROR(sycl::free(ptr, *qptr)));
-        pool_size -= size;
-    }
-};
-
-std::unique_ptr<ggml_sycl_pool> ggml_backend_sycl_context::new_pool_for_host(queue_ptr qptr, int device) {
-    // return pool for the host to speed up memory management
-    return std::unique_ptr<ggml_sycl_pool>(new ggml_sycl_pool_host(qptr, device));
-}
-
 std::unique_ptr<ggml_sycl_pool> ggml_backend_sycl_context::new_pool_for_device(queue_ptr qptr, int device) {
 #if defined(GGML_SYCL_SUPPORT_VMM)
     if (g_ggml_sycl_enable_vmm && ggml_sycl_info().devices[device].vmm) {
@@ -4869,9 +4795,8 @@ static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, cons
         } else {
             const int ne23 = ne12 * ne13;
 
-            ggml_sycl_pool_alloc<const void *>         ptrs_src(ctx.pool(), 2 * ne23);
-            ggml_sycl_pool_alloc<void *>               ptrs_dst(ctx.pool(), 1 * ne23);
-            ggml_sycl_pool_alloc<matrix_info_t<float>> matrix_info(ctx.host_pool(), 1);
+            ggml_sycl_pool_alloc<const void *> ptrs_src(ctx.pool(), 2 * ne23);
+            ggml_sycl_pool_alloc<void *>       ptrs_dst(ctx.pool(), 1 * ne23);
 
             sycl::range<3> block_dims(1, ne12, ne13);
             queue->submit([&](sycl::handler & cgh) {
@@ -4889,7 +4814,8 @@ static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, cons
                 *queue, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans, ne01, ne11, ne10, alpha,
                 (const void **) (ptrs_src.get() + 0 * ne23), dpct::library_data_t::real_half, nb01 / nb00,
                 (const void **) (ptrs_src.get() + 1 * ne23), dpct::library_data_t::real_half, s11, beta,
-                (void **) (ptrs_dst.get() + 0 * ne23), mkl_data_type, ne0, ne23, mkl_compute_type, matrix_info.get())));
+                (void **) (ptrs_dst.get() + 0 * ne23), mkl_data_type, ne0, ne23, mkl_compute_type,
+                ctx.gemm_batch_info({ ne01, ne11, ne10, (int64_t) (nb01 / nb00), s11, ne0, ne23 }))));
         }
     }
 } catch (const sycl::exception & exc) {

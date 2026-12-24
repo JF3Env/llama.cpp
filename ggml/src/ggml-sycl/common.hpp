@@ -13,10 +13,12 @@
 #ifndef GGML_SYCL_COMMON_HPP
 #define GGML_SYCL_COMMON_HPP
 
+#include <array>
 #include <cstddef>
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -566,6 +568,9 @@ struct ggml_backend_sycl_context {
             }
             set_async_ring = nullptr;
         }
+        for (const auto & [sizes, info] : gemm_batch_infos) {
+            sycl::free(info, *stream());
+        }
         if (moe_dedup_buf != nullptr && moe_dedup_q != nullptr) {
             try {
                 sycl::free(moe_dedup_buf, *moe_dedup_q);
@@ -735,6 +740,21 @@ struct ggml_backend_sycl_context {
         return top_k_rows_buf;
     }
 
+    // Sizes of the grouped gemm_batch calls, in host memory. oneMKL reads them after the call returned, and a recorded graph
+    // reads them on each replay, so each set of sizes has its own block that lives as long as the context.
+    using gemm_batch_sizes = std::array<int64_t, 7>; // m, n, k, lda, ldb, ldc, batch size
+
+    std::map<gemm_batch_sizes, matrix_info_t<float> *> gemm_batch_infos;
+
+    matrix_info_t<float> * gemm_batch_info(const gemm_batch_sizes & sizes) {
+        matrix_info_t<float> *& info = gemm_batch_infos[sizes];
+        if (info == nullptr) {
+            info = sycl::malloc_host<matrix_info_t<float>>(1, *stream());
+            GGML_ASSERT(info != nullptr);
+        }
+        return info;
+    }
+
     void *                     moe_dedup_buf          = nullptr;
     sycl::queue *              moe_dedup_q            = nullptr;
     uint32_t *                 router_done_cnt_buf    = nullptr;
@@ -864,14 +884,10 @@ struct ggml_backend_sycl_context {
     // pool
     std::unique_ptr<ggml_sycl_pool> pools[GGML_SYCL_MAX_DEVICES];
 
-    std::unique_ptr<ggml_sycl_pool> host_pools[GGML_SYCL_MAX_DEVICES];
-
     std::vector<mmid_row_mapping> mmid_row_mapping_host;
     std::vector<ggml_sycl_grouped_gemm_tile> mmid_tile_schedule_host;
 
     static std::unique_ptr<ggml_sycl_pool> new_pool_for_device(queue_ptr qptr, int device);
-
-    static std::unique_ptr<ggml_sycl_pool> new_pool_for_host(queue_ptr qptr, int device);
 
     ggml_sycl_pool & pool(int device) {
         if (pools[device] == nullptr) {
@@ -937,15 +953,6 @@ struct ggml_backend_sycl_context {
         return it->second.get();
     }
 #endif
-
-    ggml_sycl_pool & host_pool(int device) {
-        if (host_pools[device] == nullptr) {
-            host_pools[device] = new_pool_for_host(stream(device, 0), device);
-        }
-        return *host_pools[device];
-    }
-
-    ggml_sycl_pool & host_pool() { return host_pool(device); }
 };
 
 // common device functions
