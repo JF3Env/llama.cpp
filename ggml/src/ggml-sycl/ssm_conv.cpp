@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <climits>
 #include <cstdio>
+#include <initializer_list>
 
 using namespace sycl;
 
@@ -448,6 +449,11 @@ static const ggml_tensor * conv_window_base(const ggml_tensor * t) {
     return t->view_src ? t->view_src : t;
 }
 
+// true if writing t leaves the inputs of the window kernel as they are
+static bool conv_window_keeps(const ggml_tensor * t, std::initializer_list<const ggml_tensor *> inputs) {
+    return std::all_of(inputs.begin(), inputs.end(), [t](const ggml_tensor * in) { return ggml_sycl_spans_disjoint(t, in); });
+}
+
 static bool conv_window_f32_strides(const ggml_tensor * t) {
     for (int d = 0; d < GGML_MAX_DIMS; ++d) {
         if (t->nb[d] % sizeof(float) != 0) {
@@ -498,7 +504,7 @@ static bool ggml_sycl_match_conv_window_replay(const ggml_cgraph * cgraph, int n
             break;
         }
         const ggml_tensor * b = conv_window_base(n);
-        if (b == hist_base || b == win_base || b == get_rows) {
+        if (b == hist_base || b == win_base || b == get_rows || !conv_window_keeps(n, { hist, win_cols })) {
             return false;
         }
     }
@@ -592,7 +598,8 @@ static bool ggml_sycl_match_conv_window_replay(const ggml_cgraph * cgraph, int n
             }
         }
         const ggml_tensor * b = conv_window_base(n);
-        if (b == cache || b == hist_base || b == win_base || b == x_base || b == w_base) {
+        if (b == cache || b == hist_base || b == win_base || b == x_base || b == w_base ||
+            !conv_window_keeps(n, { hist, win_cols, xt, weights })) {
             return false;
         }
     }
@@ -607,7 +614,7 @@ static bool ggml_sycl_match_conv_window_replay(const ggml_cgraph * cgraph, int n
     } else {
         return false;
     }
-    if (r.silu->type != GGML_TYPE_F32 || !ggml_is_contiguous(r.silu)) {
+    if (r.silu->type != GGML_TYPE_F32 || !ggml_is_contiguous(r.silu) || !conv_window_keeps(r.silu, { hist, win_cols, xt, weights })) {
         return false;
     }
     if (r.add != nullptr) {
@@ -762,7 +769,7 @@ bool ggml_sycl_match_conv_window(const ggml_cgraph * cgraph, int node_idx, ggml_
             }
         }
         const ggml_tensor * b = conv_window_base(n);
-        if (b == cache || b == state_base || b == x_base) {
+        if (b == cache || b == state_base || b == x_base || !conv_window_keeps(n, { state, xt })) {
             return false;
         }
     }
@@ -777,7 +784,7 @@ bool ggml_sycl_match_conv_window(const ggml_cgraph * cgraph, int node_idx, ggml_
     } else {
         return false;
     }
-    if (r.silu->type != GGML_TYPE_F32 || !ggml_is_contiguous(r.silu)) {
+    if (r.silu->type != GGML_TYPE_F32 || !ggml_is_contiguous(r.silu) || !conv_window_keeps(r.silu, { state, xt })) {
         return false;
     }
 

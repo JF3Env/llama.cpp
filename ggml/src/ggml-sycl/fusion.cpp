@@ -16,6 +16,36 @@
 #include <cstring>
 #include <vector>
 
+static size_t sycl_tensor_span_bytes(const ggml_tensor * t) {
+    if (ggml_is_empty(t)) {
+        return 0;
+    }
+    size_t span = ggml_type_size(t->type);
+    const int64_t blck = ggml_blck_size(t->type);
+    if (t->ne[0] > blck) {
+        span += ((size_t) (t->ne[0] - 1) / (size_t) blck) * t->nb[0];
+    }
+    for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+        if (t->ne[d] > 1) {
+            span += (size_t) (t->ne[d] - 1) * t->nb[d];
+        }
+    }
+    return std::max(span, ggml_nbytes(t));
+}
+
+bool ggml_sycl_spans_disjoint(const ggml_tensor * a, const ggml_tensor * b) {
+    if (a == nullptr || b == nullptr || a->data == nullptr || b->data == nullptr) {
+        return true;
+    }
+    const uintptr_t ab = reinterpret_cast<uintptr_t>(a->data);
+    const uintptr_t bb = reinterpret_cast<uintptr_t>(b->data);
+    return ab + sycl_tensor_span_bytes(a) <= bb || bb + sycl_tensor_span_bytes(b) <= ab;
+}
+
+static bool sycl_same_or_disjoint(const ggml_tensor * a, const ggml_tensor * b) {
+    return a->data == b->data || ggml_sycl_spans_disjoint(a, b);
+}
+
 // mul_mat(gate) + mul_mat(up) + GLU: graph shape and tensor properties only. Backend state
 // (weight layout, split buffers, DMMV) is checked by ggml_sycl_op_mul_mat_glu_fused().
 static bool ggml_sycl_should_fuse_mul_mat_glu(const ggml_tensor * gate, const ggml_tensor * up,
@@ -81,6 +111,10 @@ static bool ggml_sycl_should_fuse_mul_mat_glu(const ggml_tensor * gate, const gg
         return false;
     }
     if (act->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32) {
+        return false;
+    }
+    // unfused, the GLU can take the memory of the activation
+    if (!ggml_sycl_spans_disjoint(glu, act)) {
         return false;
     }
     if (act->ne[2] != 1 || act->ne[3] != 1 || wu->ne[2] != 1 || wu->ne[3] != 1) {
@@ -186,6 +220,10 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
         if (!ggml_is_contiguous(act) || !ggml_is_contiguous(glu)) {
             return false;
         }
+        // unfused, the GLU can take the memory of the activation
+        if (!ggml_sycl_spans_disjoint(glu, act) || !ggml_sycl_spans_disjoint(glu, ids)) {
+            return false;
+        }
         if (act->ne[1] != 1 && act->ne[1] != ids->ne[0]) {
             return false;
         }
@@ -233,7 +271,7 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
             ggml_get_op_params_f32(scale_in, 1) != 0.0f || ggml_get_op_params_f32(scale_out, 1) != 0.0f ||
             scale_in->src[0]->type != GGML_TYPE_F32 || scale_out->type != GGML_TYPE_F32 ||
             hc_post->type != GGML_TYPE_F32 ||
-            !ggml_are_same_shape(scale_in->src[0], scale_out)) {
+            !ggml_are_same_shape(scale_in->src[0], scale_out) || !ggml_sycl_spans_disjoint(hc_post, scale_in->src[0])) {
             return false;
         }
         return true;
@@ -253,7 +291,7 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
             ggml_get_op_params_f32(scale_out, 1) != 0.0f ||
             sigmoid->src[0]->type != GGML_TYPE_F32 || scale_out->type != GGML_TYPE_F32 ||
             hc_post->type != GGML_TYPE_F32 ||
-            !ggml_are_same_shape(sigmoid->src[0], scale_out)) {
+            !ggml_are_same_shape(sigmoid->src[0], scale_out) || !ggml_sycl_spans_disjoint(hc_post, sigmoid->src[0])) {
             return false;
         }
         return true;
@@ -651,11 +689,19 @@ bool ggml_sycl_match_moe_weighted_reduction(const ggml_cgraph * cgraph, int node
         return false;
     }
 
+    ggml_tensor * dst = cgraph->nodes[output_idx];
+    // the kernel writes the sum of a token while it still reads the other tokens
+    for (const ggml_tensor * src : { experts, experts_add, expert_scale, weights }) {
+        if (!ggml_sycl_spans_disjoint(dst, src)) {
+            return false;
+        }
+    }
+
     match.experts      = experts;
     match.experts_add  = experts_add;
     match.expert_scale = expert_scale;
     match.weights      = weights;
-    match.dst          = cgraph->nodes[output_idx];
+    match.dst          = dst;
     match.node_count   = node_count;
     return true;
 }
@@ -687,36 +733,6 @@ static bool sycl_can_fuse_range(const ggml_cgraph * cgraph, int i, int n, const 
         ops[k] = cgraph->nodes[i + k]->op;
     }
     return ggml_can_fuse_subgraph(cgraph, i, n, ops, outs, n_outs);
-}
-
-static size_t sycl_tensor_span_bytes(const ggml_tensor * t) {
-    if (ggml_is_empty(t)) {
-        return 0;
-    }
-    size_t span = ggml_type_size(t->type);
-    const int64_t blck = ggml_blck_size(t->type);
-    if (t->ne[0] > blck) {
-        span += ((size_t) (t->ne[0] - 1) / (size_t) blck) * t->nb[0];
-    }
-    for (int d = 1; d < GGML_MAX_DIMS; ++d) {
-        if (t->ne[d] > 1) {
-            span += (size_t) (t->ne[d] - 1) * t->nb[d];
-        }
-    }
-    return std::max(span, ggml_nbytes(t));
-}
-
-static bool sycl_spans_disjoint(const ggml_tensor * a, const ggml_tensor * b) {
-    if (a == nullptr || b == nullptr) {
-        return true;
-    }
-    const uintptr_t ab = reinterpret_cast<uintptr_t>(a->data);
-    const uintptr_t bb = reinterpret_cast<uintptr_t>(b->data);
-    return ab + sycl_tensor_span_bytes(a) <= bb || bb + sycl_tensor_span_bytes(b) <= ab;
-}
-
-static bool sycl_same_or_disjoint(const ggml_tensor * a, const ggml_tensor * b) {
-    return a->data == b->data || sycl_spans_disjoint(a, b);
 }
 
 static bool sycl_is_aligned_16(std::initializer_list<const ggml_tensor *> tensors) {
@@ -777,7 +793,7 @@ int ggml_sycl_try_fuse_shexp_gate_add(ggml_backend_sycl_context & ctx, ggml_cgra
                 x->ne[0] != w_gate->ne[0] || x->ne[2] != 1 || x->ne[3] != 1 || mm->ne[0] != 1 || mm->ne[1] != x->ne[1] ||
                 ggml_nrows(add) != x->ne[1] || add->ne[2] != 1 || add->ne[3] != 1 ||
                 x->ne[1] > 65535 || w_gate->ne[0] % 4 != 0 ||
-                !sycl_is_aligned_16({ w_gate, x }) || !sycl_spans_disjoint(add, w_gate) || !sycl_spans_disjoint(add, x)) {
+                !sycl_is_aligned_16({ w_gate, x }) || !ggml_sycl_spans_disjoint(add, w_gate) || !ggml_sycl_spans_disjoint(add, x)) {
             return 0;
         }
         ggml_sycl_op_dot_sigmoid_bcast_mul_add(ctx, w_gate, x, shexp, moe_out, add);
@@ -785,7 +801,7 @@ int ggml_sycl_try_fuse_shexp_gate_add(ggml_backend_sycl_context & ctx, ggml_cgra
         const ggml_tensor * gate = sig->src[0];
         if (gate->type != GGML_TYPE_F32 || !ggml_is_contiguous(gate) || ggml_nrows(add) > 65535 ||
                 gate->ne[1] != add->ne[1] || gate->ne[2] != add->ne[2] || gate->ne[3] != add->ne[3] ||
-                !sycl_spans_disjoint(add, gate)) {
+                !ggml_sycl_spans_disjoint(add, gate)) {
             return 0;
         }
         ggml_sycl_op_sigmoid_bcast_mul_add(ctx, gate, shexp, moe_out, add);
@@ -822,11 +838,11 @@ static bool sycl_hc_post_rms_mul_mem_ok(const ggml_sycl_hc_post_rms_mul_args & a
     const ggml_tensor * post = a.scale->src[0]->src[0];
     for (const ggml_tensor * t : { a.moe_experts, a.moe_experts_add, a.moe_expert_scale, a.moe_weights,
                                    a.w_gate, a.x_in, a.gate_in, a.shexp, a.x, post, a.norm_w }) {
-        if (!sycl_spans_disjoint(a.hc_post, t) || !sycl_spans_disjoint(a.dst, t)) {
+        if (!ggml_sycl_spans_disjoint(a.hc_post, t) || !ggml_sycl_spans_disjoint(a.dst, t)) {
             return false;
         }
     }
-    return sycl_spans_disjoint(a.hc_post, a.dst) && sycl_same_or_disjoint(a.hc_post, res) && sycl_spans_disjoint(a.dst, res);
+    return ggml_sycl_spans_disjoint(a.hc_post, a.dst) && sycl_same_or_disjoint(a.hc_post, res) && ggml_sycl_spans_disjoint(a.dst, res);
 }
 
 int ggml_sycl_try_fuse_hc_post_rms_mul(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i) {
@@ -1047,9 +1063,6 @@ void ggml_sycl_gather_moe_hc_post(ggml_cgraph * cgraph, int post_idx, ggml_backe
         if (!ggml_sycl_match_moe_weighted_reduction(cgraph, j, moe_red) || moe_red.dst != args.x) {
             continue;
         }
-        if (j + moe_red.node_count == post_idx) {
-            return;
-        }
         std::vector<int> moved;
         std::vector<ggml_tensor *> run;
         moved.reserve(moe_red.node_count);
@@ -1188,7 +1201,7 @@ int ggml_sycl_try_fuse_gdn_prologue(ggml_backend_sycl_context & ctx, ggml_cgraph
     }
 
     for (const ggml_tensor * src : { q, k, alpha, dt, a, beta }) {
-        if (!sycl_spans_disjoint(gdn, src)) {
+        if (!ggml_sycl_spans_disjoint(gdn, src)) {
             return 0;
         }
     }
@@ -1256,7 +1269,7 @@ int ggml_sycl_try_fuse_gdn_prologue(ggml_backend_sycl_context & ctx, ggml_cgraph
             for (const ggml_tensor * t : { q, k, v, alpha, dt, a, beta, (const ggml_tensor *) gdn->src[5],
                      (const ggml_tensor *) gdn->src[6], (const ggml_tensor *) gdn->src[7],
                      (const ggml_tensor *) gdn->src[8], (const ggml_tensor *) gdn->src[9], norm_w, gate }) {
-                if (t != nullptr && !sycl_spans_disjoint(f_dst, t)) {
+                if (t != nullptr && !ggml_sycl_spans_disjoint(f_dst, t)) {
                     pre_views_ok = false;
                 }
             }
@@ -1450,7 +1463,7 @@ int ggml_sycl_try_fuse_scale_silu(ggml_backend_sycl_context & ctx, ggml_cgraph *
     const bool          write_scale = n == 3 && cgraph->nodes[i + 1]->op == GGML_OP_VIEW &&
         cgraph->nodes[i + 1]->ne[0] < scale->ne[0];
     if (write_scale) {
-        if (!sycl_same_or_disjoint(scale, src) || !sycl_spans_disjoint(silu, src) || !sycl_spans_disjoint(silu, scale)) {
+        if (!sycl_same_or_disjoint(scale, src) || !ggml_sycl_spans_disjoint(silu, src) || !ggml_sycl_spans_disjoint(silu, scale)) {
             return 0;
         }
     } else if (!sycl_same_or_disjoint(silu, src)) {
@@ -1514,7 +1527,7 @@ int ggml_sycl_try_fuse_rms_norm_mul_gate(ggml_backend_sycl_context & ctx, ggml_c
             (norm_w->ne[2] > 1 && norm_w->nb[2] % 16 != 0) ||
             (norm_w->ne[3] > 1 && norm_w->nb[3] % 16 != 0) ||
             !sycl_is_aligned_16({ x, norm_w, gate, dst }) ||
-            !sycl_same_or_disjoint(dst, x) || !sycl_spans_disjoint(dst, norm_w) || !sycl_same_or_disjoint(dst, gate)) {
+            !sycl_same_or_disjoint(dst, x) || !ggml_sycl_spans_disjoint(dst, norm_w) || !sycl_same_or_disjoint(dst, gate)) {
         return 0;
     }
     ggml_sycl_op_rms_norm_mul_gate(ctx, rms, norm_w, gate, ggml_get_unary_op(unary), dst);
@@ -1629,7 +1642,7 @@ int ggml_sycl_try_fuse_concat_fill_set_rows(ggml_backend_sycl_context & ctx, ggm
             idxs->ne[0] != src0->ne[1] || ggml_nrows(idxs) != 1 ||
             sr->ne[0] != view->ne[0] || sr->ne[2] != 1 || sr->ne[3] != 1 ||
             sr->nb[0] != ggml_type_size(sr->type) || src0->ne[1] <= 0 || src0->ne[1] > 65535 ||
-            !sycl_spans_disjoint(sr, src0) || !sycl_spans_disjoint(sr, idxs)) {
+            !ggml_sycl_spans_disjoint(sr, src0) || !ggml_sycl_spans_disjoint(sr, idxs)) {
         return 0;
     }
     ggml_sycl_op_set_rows_concat_fill(ctx, src0, ggml_get_op_params_f32(fill, 0), fill->ne[0], idxs, sr);
@@ -1761,7 +1774,7 @@ int ggml_sycl_try_fuse_kpool_rope_set_rows(ggml_backend_sycl_context & ctx, ggml
         return 0;
     }
 
-    bool cache_ok = sycl_spans_disjoint(sr, cache);
+    bool cache_ok = ggml_sycl_spans_disjoint(sr, cache);
     if (!cache_ok && sr->nb[1] == cache->nb[1] && sr->ne[1] == cache->ne[1] && sr->data != cache->data) {
         const bool   dst_after = sr->data > cache->data;
         const size_t delta     = dst_after
@@ -1772,7 +1785,7 @@ int ggml_sycl_try_fuse_kpool_rope_set_rows(ggml_backend_sycl_context & ctx, ggml
         cache_ok = delta >= first_row && delta + last_row <= sr->nb[1];
     }
     for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ src_i, dst_i, norm_w, rope->src[1], rope->src[2] }) {
-        cache_ok = cache_ok && sycl_spans_disjoint(sr, t);
+        cache_ok = cache_ok && ggml_sycl_spans_disjoint(sr, t);
     }
     if (!cache_ok) {
         return 0;
@@ -1888,14 +1901,14 @@ int ggml_sycl_try_fuse_rms_norm_mul_rope(ggml_backend_sycl_context & ctx, ggml_c
     const ggml_tensor * dst_t  = sr != nullptr ? sr : rope;
 
     if (sr != nullptr) {
-        if (!sycl_spans_disjoint(dst_t, rms->src[0]) || !sycl_spans_disjoint(dst_t, sr->src[1])) {
+        if (!ggml_sycl_spans_disjoint(dst_t, rms->src[0]) || !ggml_sycl_spans_disjoint(dst_t, sr->src[1])) {
             return 0;
         }
     } else if (!sycl_same_or_disjoint(dst_t, rms->src[0])) {
         return 0;
     }
     for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ norm_w, rope->src[1], rope->src[2] }) {
-        if (!sycl_spans_disjoint(dst_t, t)) {
+        if (!ggml_sycl_spans_disjoint(dst_t, t)) {
             return 0;
         }
     }
@@ -1930,7 +1943,7 @@ int ggml_sycl_try_fuse_rope_set_rows(ggml_backend_sycl_context & ctx, ggml_cgrap
     ggml_tensor * rope = cgraph->nodes[i];
     ggml_tensor * sr   = cgraph->nodes[idx_sr];
     for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ rope->src[0], rope->src[1], rope->src[2], sr->src[1] }) {
-        if (!sycl_spans_disjoint(sr, t)) {
+        if (!ggml_sycl_spans_disjoint(sr, t)) {
             return 0;
         }
     }
@@ -2058,7 +2071,7 @@ int ggml_sycl_try_fuse_fwht_set_rows(ggml_backend_sycl_context & ctx, ggml_cgrap
     const ggml_tensor * r4   = cgraph->nodes[i + 1]->op == GGML_OP_RESHAPE ? cgraph->nodes[i + 1] : nullptr;
     const ggml_tensor * view = cgraph->nodes[i + 1 + (r4 != nullptr)];
     ggml_tensor *       sr   = cgraph->nodes[idx_sr];
-    if (!sycl_spans_disjoint(sr, fwht->src[1]) || !sycl_spans_disjoint(sr, sr->src[1])) {
+    if (!ggml_sycl_spans_disjoint(sr, fwht->src[1]) || !ggml_sycl_spans_disjoint(sr, sr->src[1])) {
         return 0;
     }
     int64_t n_head = 0, n_tokens = 0;
@@ -2176,22 +2189,22 @@ static bool sycl_match_hc_pre_from_mm(
             outs[n_outs++] = extra_out_idx;
         }
         if (scale == nullptr) {
-            if (!sycl_can_fuse_range(cgraph, start_i, n, outs, n_outs) || !sycl_spans_disjoint(hc, act)) {
+            if (!sycl_can_fuse_range(cgraph, start_i, n, outs, n_outs) || !ggml_sycl_spans_disjoint(hc, act)) {
                 return false;
             }
             write_scale_out = false;
         } else {
             if (extra_out_idx < 0 && sycl_can_fuse_range(cgraph, start_i, n, outs, n_outs)) {
-                if (!sycl_spans_disjoint(hc, scale->src[0])) {
+                if (!ggml_sycl_spans_disjoint(hc, scale->src[0])) {
                     return false;
                 }
                 write_scale_out = false;
             } else {
                 outs[n_outs++] = start_i;
                 if (!sycl_can_fuse_range(cgraph, start_i, n, outs, n_outs) ||
-                        !sycl_spans_disjoint(scale, scale->src[0]) ||
-                        !sycl_spans_disjoint(hc, scale->src[0]) ||
-                        !sycl_spans_disjoint(hc, scale)) {
+                        !ggml_sycl_spans_disjoint(scale, scale->src[0]) ||
+                        !ggml_sycl_spans_disjoint(hc, scale->src[0]) ||
+                        !ggml_sycl_spans_disjoint(hc, scale)) {
                     return false;
                 }
                 write_scale_out = true;
@@ -2356,11 +2369,11 @@ int ggml_sycl_try_fuse_top_k_rows_pair(ggml_backend_sycl_context & ctx, ggml_cgr
     const bool shape_ok = n_groups <= 1 ?
         dst_mask->ne[1] == dst_i32->ne[1] && keys->ne[0] > 0 && keys->ne[0] <= 2048 :
         dst_i32->ne[1] == (keys->ne[1] + n_groups - 1) / n_groups && dst_mask->ne[1] == dst_i32->ne[1] * n_groups;
-    if (!shape_ok || !sycl_spans_disjoint(dst_mask, dst_i32)) {
+    if (!shape_ok || !ggml_sycl_spans_disjoint(dst_mask, dst_i32)) {
         return 0;
     }
     for (int s = 0; s < 4; ++s) {
-        if (!sycl_spans_disjoint(dst_mask, n0->src[s]) || !sycl_spans_disjoint(dst_i32, n0->src[s])) {
+        if (!ggml_sycl_spans_disjoint(dst_mask, n0->src[s]) || !ggml_sycl_spans_disjoint(dst_i32, n0->src[s])) {
             return 0;
         }
     }
@@ -2423,7 +2436,7 @@ static bool sycl_get_rows_lightning_indexer_eligible(const ggml_tensor * get_row
     if (!aligned || !shape_ok || step_ok == 0) {
         return false;
     }
-    return sycl_spans_disjoint(li, k_raw) && sycl_spans_disjoint(li, k_idx);
+    return ggml_sycl_spans_disjoint(li, k_raw) && ggml_sycl_spans_disjoint(li, k_idx);
 }
 
 void ggml_sycl_gather_get_rows_lightning_indexer(ggml_cgraph * cgraph, int li_idx,
@@ -2450,9 +2463,6 @@ void ggml_sycl_gather_get_rows_lightning_indexer(ggml_cgraph * cgraph, int li_id
     }
     const int resh_idx = reshape ? sycl_node_idx(cgraph, reshape, gr_idx + 1, li_idx) : -1;
     if (reshape && resh_idx < 0) {
-        return;
-    }
-    if (gr_idx + (reshape ? 2 : 1) == li_idx && (!reshape || resh_idx == gr_idx + 1)) {
         return;
     }
 

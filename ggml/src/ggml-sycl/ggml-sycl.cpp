@@ -8793,6 +8793,12 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 continue;
             }
         }
+        if (ggml_sycl_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, {}) ||
+            ggml_sycl_can_fuse(cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU }, {})) {
+            add_alloc_deps(i, i + 2);
+            i += 2;
+            continue;
+        }
         if (g_ggml_sycl_enable_fusion && (cgraph->nodes[i]->op == GGML_OP_MUL_MAT ||
                 (cgraph->nodes[i]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i]) == GGML_UNARY_OP_SIGMOID))) {
             ggml_sycl_gather_moe_hc_post(cgraph, i, params);
