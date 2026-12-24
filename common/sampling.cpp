@@ -13,6 +13,8 @@
 #include <cmath>
 #include <cstring>
 #include <random>
+#include <set>
+#include <string>
 #include <unordered_map>
 #include <vector>
 #if defined(__AVX2__)
@@ -118,7 +120,6 @@ struct common_sampler {
     struct llama_sampler * grmr;
     struct llama_sampler * rbudget;
     struct llama_sampler * chain;
-    struct llama_sampler * backend_extract;
 
     ring_buffer<llama_token> prev;
 
@@ -529,58 +530,12 @@ struct common_sampler * common_sampler_init(
         params.backend_sampling = false;
     }
 
-    struct llama_sampler * backend_extract = nullptr;
-    {
-        static const bool disable_extract = std::getenv("LLAMA_DISABLE_FAST_TOPK") != nullptr;
-        if (!disable_extract && !params.backend_sampling && !grmr && !rbudget &&
-                params.n_probs == 0 && params.mirostat == 0) {
-            bool         all_safe     = true;
-            const char * first_active = nullptr;
-            const char * last_active  = nullptr;
-            const int    n_smpl       = llama_sampler_chain_n(chain);
-            for (int i = 0; i < n_smpl; ++i) {
-                const llama_sampler * smpl = llama_sampler_chain_get(chain, i);
-                const char *          name = smpl ? llama_sampler_name(smpl) : nullptr;
-                if (!name || name[0] == '?') {
-                    continue;
-                }
-                if (!first_active) {
-                    first_active = name;
-                }
-                last_active = name;
-                if (std::strcmp(name, "top-k") != 0 &&
-                        std::strcmp(name, "top-p") != 0 &&
-                        std::strcmp(name, "min-p") != 0 &&
-                        std::strcmp(name, "typical") != 0 &&
-                        std::strcmp(name, "top-n-sigma") != 0 &&
-                        std::strcmp(name, "temp-ext") != 0 &&
-                        std::strcmp(name, "temp") != 0 &&
-                        std::strcmp(name, "dist") != 0 &&
-                        std::strcmp(name, "greedy") != 0) {
-                    all_safe = false;
-                    break;
-                }
-            }
-            if (all_safe && last_active != nullptr) {
-                if (std::strcmp(last_active, "greedy") == 0) {
-                    backend_extract = llama_sampler_chain_init(llama_sampler_chain_default_params());
-                    llama_sampler_chain_add(backend_extract, llama_sampler_init_greedy());
-                } else if (first_active && std::strcmp(first_active, "top-k") == 0 &&
-                        params.top_k >= 1 && params.top_k <= 64) {
-                    backend_extract = llama_sampler_chain_init(llama_sampler_chain_default_params());
-                    llama_sampler_chain_add(backend_extract, llama_sampler_init_top_k(params.top_k));
-                }
-            }
-        }
-    }
-
     auto * result = new common_sampler {
-        /* .params          = */ params,
-        /* .grmr            = */ grmr,
-        /* .rbudget         = */ rbudget,
-        /* .chain           = */ chain,
-        /* .backend_extract = */ backend_extract,
-        /* .prev            = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
+        /* .params  = */ params,
+        /* .grmr    = */ grmr,
+        /* .rbudget = */ rbudget,
+        /* .chain   = */ chain,
+        /* .prev    = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
         /* .cur     = */ {},
         /* .cur_p   = */ {},
         // mix it, the chain and the draft are seeded from this one too
@@ -598,7 +553,6 @@ void common_sampler_free(struct common_sampler * gsmpl) {
     llama_sampler_free(gsmpl->grmr);
     llama_sampler_free(gsmpl->rbudget);
     llama_sampler_free(gsmpl->chain);
-    llama_sampler_free(gsmpl->backend_extract);
 
     delete gsmpl;
 }
@@ -662,12 +616,11 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
 
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
     return new common_sampler {
-        /* .params          = */ gsmpl->params,
-        /* .grmr            = */ llama_sampler_clone(gsmpl->grmr),
-        /* .rbudget         = */ llama_sampler_clone(gsmpl->rbudget),
-        /* .chain           = */ llama_sampler_clone(gsmpl->chain),
-        /* .backend_extract = */ llama_sampler_clone(gsmpl->backend_extract),
-        /* .prev            = */ gsmpl->prev,
+        /* .params  = */ gsmpl->params,
+        /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
+        /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
+        /* .chain   = */ llama_sampler_clone(gsmpl->chain),
+        /* .prev    = */ gsmpl->prev,
         /* .cur     = */ gsmpl->cur,
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
@@ -681,12 +634,10 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
 
     GGML_ASSERT((src->grmr == nullptr) == (dst->grmr == nullptr));
     GGML_ASSERT((src->rbudget == nullptr) == (dst->rbudget == nullptr));
-    GGML_ASSERT((src->backend_extract == nullptr) == (dst->backend_extract == nullptr));
 
-    llama_sampler_copy(src->grmr,            dst->grmr);
-    llama_sampler_copy(src->rbudget,         dst->rbudget);
-    llama_sampler_copy(src->chain,           dst->chain);
-    llama_sampler_copy(src->backend_extract, dst->backend_extract);
+    llama_sampler_copy(src->grmr,    dst->grmr);
+    llama_sampler_copy(src->rbudget, dst->rbudget);
+    llama_sampler_copy(src->chain,   dst->chain);
 
     dst->params     = src->params;
     dst->prev       = src->prev;
@@ -751,12 +702,42 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     return gsmpl->chain;
 }
 
-struct llama_sampler * common_sampler_get_extract(const struct common_sampler * gsmpl) {
-    if (!gsmpl) {
-        return nullptr;
+int32_t common_sampler_n_best(const struct common_sampler * gsmpl) {
+    // the device selects up to so many tokens faster than the host reads all logits
+    constexpr int32_t MAX_BEST = 64;
+
+    const auto & params = gsmpl->params;
+    if (gsmpl->grmr || gsmpl->rbudget || params.n_probs > 0) {
+        return 0;
     }
 
-    return gsmpl->backend_extract;
+    std::vector<std::string> names;
+    for (int i = 0; i < llama_sampler_chain_n(gsmpl->chain); ++i) {
+        const std::string name = llama_sampler_name(llama_sampler_chain_get(gsmpl->chain, i));
+        if (name[0] != '?') { // else it does nothing
+            names.push_back(name);
+        }
+    }
+    if (names.empty()) {
+        return 0;
+    }
+
+    const auto only = [&](const std::set<std::string> & allowed) {
+        return std::all_of(names.begin(), names.end(), [&](const std::string & name) { return allowed.count(name) > 0; });
+    };
+
+    // none of these removes the best token
+    if (names.back() == "greedy" && only({ "top-k", "top-p", "min-p", "top-n-sigma", "temp-ext", "temp", "greedy" })) {
+        return 1;
+    }
+
+    // behind top-k these read only the tokens that it left
+    if (names.front() == "top-k" && params.top_k <= MAX_BEST &&
+            only({ "top-k", "top-p", "min-p", "typical", "top-n-sigma", "temp-ext", "temp", "dist", "greedy" })) {
+        return params.top_k;
+    }
+
+    return 0;
 }
 
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {

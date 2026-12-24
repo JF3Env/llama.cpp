@@ -439,6 +439,25 @@ struct server_slot {
 
     common_sampler_ptr smpl;
 
+    // selects the best tokens of each output on the device, so that smpl does not need all logits
+    // it stays over the requests that need as many tokens, for another sampler the context builds its graphs again
+    llama_sampler_ptr smpl_best;
+    int32_t           n_best = 0;
+
+    void set_n_best(int32_t n) {
+        if (n == n_best) {
+            return;
+        }
+        llama_set_sampler(ctx_tgt, id, nullptr);
+        smpl_best.reset();
+        if (n > 0) {
+            smpl_best.reset(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+            llama_sampler_chain_add(smpl_best.get(), n == 1 ? llama_sampler_init_greedy() : llama_sampler_init_top_k(n));
+            llama_set_sampler(ctx_tgt, id, smpl_best.get());
+        }
+        n_best = n;
+    }
+
     llama_token sampled; // in speculative mode, this is the last accepted token
 
     // for TTS models, this is the embd generated from prev step, decode this to generate next hidden state
@@ -506,7 +525,9 @@ struct server_slot {
 
         n_predict_max = -1;
 
-        llama_set_sampler(ctx_tgt, id, nullptr);
+        if (!smpl_best) {
+            llama_set_sampler(ctx_tgt, id, nullptr);
+        }
 
         // clear alora start
         alora_invocation_start = -1;
@@ -2360,12 +2381,10 @@ private:
 
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
+                slot.set_n_best(0);
                 llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
-            } else if (!need_pre_sample_logits && task.params.sampling.n_probs == 0 &&
-                       task.type != SERVER_TASK_TYPE_TTS) {
-                llama_set_sampler(ctx_tgt, slot.id, common_sampler_get_extract(slot.smpl.get()));
             } else {
-                llama_set_sampler(ctx_tgt, slot.id, nullptr);
+                slot.set_n_best(task.type != SERVER_TASK_TYPE_TTS ? common_sampler_n_best(slot.smpl.get()) : 0);
             }
 
             SLT_TRC(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());
@@ -2379,6 +2398,7 @@ private:
             }
         } else {
             slot.smpl.reset();
+            slot.set_n_best(0);
         }
 
         // the per-request limit takes priority over the global one
