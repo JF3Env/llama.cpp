@@ -2134,7 +2134,12 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         q.push_back({ (llama_token) row[k], scores[k], probs[k] });
                     }
                 }
-                result.push_back((llama_token) row[predecessor]);
+                const llama_token id = (llama_token) row[predecessor];
+
+                LOG_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
+                        seq_id, predecessor, i, id, scores[predecessor], common_token_to_piece(ctx_dft, id).c_str());
+
+                result.push_back(id);
             }
 
             if (result.size() < (size_t) params.n_min) {
