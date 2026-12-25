@@ -386,16 +386,23 @@ Mean divergence of UD-Q4_K_XL from the same weights in FP32 on the CPU, context 
 | with the dense kernel in FP32, commit `189a2584a` | 0.0105 | 0.0094 | 96.7% |
 | commit `15d5f9c1a`, with the repaired window of the convolution | 0.0105 | 0.0093 | 96.7% |
 | kernels of the evening, `7f65744da` (`fattn-few`) | 0.0088 | 0.0101 | 96.7% |
+| `fc780dbb6` and `59d81259c`, equal in every digit, 2026-12-25 | 0.007044 | 0.010828 | 97.45% |
 | CPU backend with the quantized file | 0.0261, batch not noted | | 94.0% |
 
-Context 4096, 2 chunks, batches of 512, the present build: 0.008723, same best token 95.92%.
+Context 4096, 2 chunks:
+
+| Build | Batch of 8 | Batch of 8 with pending tokens | Batch of 512 |
+|---|---|---|---|
+| the build of 2026-12-24, late | | | 0.008723, same best token 95.92% |
+| `fc780dbb6` and `59d81259c`, equal in every digit | 0.006714, 96.48% | 0.007849, 96.48% | 0.008072, 96.24% |
 
 - The tiles did not change the error. The dense kernel lowers it most for batches of 8, the batches of speculative decoding.
-- About 0.009 remains in every variant, and its source is not known.
+- Between 0.006 and 0.011 remains in every variant since the dense kernel in FP32, and its source is not known.
 - The first three values for a batch of 512 come from builds in which the state of the convolution could be overwritten too early, see the next section. With the repair the value is about the same.
 - The kernels of the evening of 2026-12-24 round in another way. In batches of 8 the error did not grow: the difference is -0.0017 +- 0.0010. In batches of 512 it is +0.0009 +- 0.0004, which is the value from before this work again.
-- The joined kernel of the delta net runs only with a drafter, when drafted tokens stay pending. With pending tokens and batches of 8 the error is 0.0184 for `w09`, the code before this work, 0.0102 for commit `15d5f9c1a` and 0.0085 for the kernels of the evening. The best token is the same as in the reference in 95.2, 96.4 and 97.0% of the positions. So the speed did not cost quality.
+- The joined kernel of the delta net runs only with a drafter, when drafted tokens stay pending. With pending tokens and batches of 8 the error is 0.0184 for `w09`, the code before this work, 0.0102 for commit `15d5f9c1a`, 0.0085 for the kernels of the evening and 0.006056 for `fc780dbb6` and `59d81259c`. The best token is the same as in the reference in 95.2, 96.4, 97.0 and 97.43% of the positions. So the speed did not cost quality.
 - A context of 512 does not test the choice of blocks of the sparse attention. Each token keeps 512 blocks of 4 cells, so up to 2048 tokens every block is taken. The value for 4096 is the first one with a real choice, and there at most half of the blocks are left out. Not proven yet: longer contexts, and real texts of the server judged by the FP32 file.
+- The tokens that the server generates in sessions with tools, thinking and drafter were judged again by a second pass from the start of the text (`fc780dbb6`, contexts up to 57,402 tokens, 16,335 tokens). They follow its distribution, z = +0.8. The method is in section 4 of [BIB-504](BIB-504.md). It shows wrong states and wrong rows, but no fault that both passes share.
 
 ## The text did not repeat
 

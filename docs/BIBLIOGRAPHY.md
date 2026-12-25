@@ -524,6 +524,7 @@ Entry `BIB-033` collects numerical verification methods (certified pruning, exac
 | [BIB-501](bibliography/BIB-501.md) | Grouping the tokens of a prompt by expert: a sort that costs 22 ms per batch, and a schedule that needs neither atomics nor a sort | sycl | measured, code, web, derived, candidate | `CAND-966` |
 | [BIB-502](bibliography/BIB-502.md) | Training the drafter on one Arc card: public code and data, small features, and a test that decides within two hours | spec | web, code, measured, derived, candidate | `CAND-967`, `CAND-968`, `CAND-969` |
 | [BIB-503](bibliography/BIB-503.md) | Copying from the context: far text in the window of the drafter, or a lookup beside it, a replay on steps of agents, and a test without new code | spec | web, code, derived, candidate | `CAND-971`, `CAND-972` |
+| [BIB-504](bibliography/BIB-504.md) | Odd text in the reasoning of Qwen4-35B-A3B: settings of the vendor, known reports, and the test for each cause | quality | measured, web, code, derived | |
 
 ## Candidate techniques ranked for this machine
 

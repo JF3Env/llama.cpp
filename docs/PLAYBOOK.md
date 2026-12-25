@@ -57,7 +57,7 @@ UD-Q4_K_XL on one Arc Pro B70, a server with `-c 409600`, the DFlash-2 drafter i
 - The step back of 03:34 was seen only because an old build ran next to the new one. The gain for long contexts was large, and nobody expected a loss for short ones.
 - A context of 400,000 tokens now costs 0.6 ms per round and 8% of the speed (11.337 against 10.694 ms). With the build of the evening of 2026-12-24 it was 4.0 ms (15.951 against 11.909). The build of the service needs 40.7% more time per round than the newest one, and reads the context at 1,955 to 1,993 tok/s instead of 2,023 to 2,033.
 - By kind of text behind 400,000 tokens: prose 221.6, code 370.2 and math 429.1 tok/s with `fc780dbb6`, and 161.9, 253.3 and 298.2 with the build of the service.
-- Not measured yet: the divergence of the new builds from the reference, a conversation that grows above 400,500 tokens or takes turns, and `fc780dbb6` with short prompts. The rows of 08:14 and 08:29 used its launches without the last change of their arguments.
+- Not measured yet: a conversation that grows above 400,500 tokens or takes turns behind a long context, and `fc780dbb6` with short prompts. The rows of 08:14 and 08:29 used its launches without the last change of their arguments.
 
 **With tools and temperature 1.0: the real use.** The table above has no tools and temperature 0. These numbers are the reference for a coding agent: 167 answers on 2026-12-25, tools in each request, temperature 1.0, build `fc780dbb6`, the drafter in Q4_K with its cache in Q8_0 (`MEASURED_LOCAL`, timing lines of the server):
 
@@ -253,6 +253,7 @@ llama-perplexity -m TARGET.gguf -c 512 --chunks 16 -b 8 -ub 8 --kl-divergence --
 
 4. The random errors: `test-llama-archs` with a fixed seed, many times, with both Level Zero adapters. The V1 adapter shows races more often.
 5. A long context: hide facts in about 400000 tokens and ask for them through `llama-server`. `profiling/intel/long_context.py` does this, see [before a release](#before-a-release).
+6. The tokens that the server generates, judged again. Let it work as in real use: a coding agent with tools, thinking, the drafter, a temperature, sessions in turns, cancelled requests. Then read each conversation again from the start in batches of 512, without drafts, and compare each generated token with the distribution that this pass gives: the mean of -ln q(token) must equal the mean entropy. The formula is in section 4 of [BIB-504](bibliography/BIB-504.md). This needs no reference file and no second build. It shows a wrong state behind an added, taken back or restored context, a row of another position, and a drafter that changes the text. It does not show a fault that both passes share, so it does not replace step 3.
 
 The file with the saved logits takes 3.8 GiB for 4 chunks of 4096 tokens. `llama-perplexity -c 409600` would need about 379 GiB of host memory, so test the long context through the server.
 
@@ -265,12 +266,13 @@ State on 2026-12-24, mean divergence with 16 chunks of 512 tokens (error of the 
 | with the dense kernel in FP32, commit `189a2584a` | 0.0105 | 0.0094 |
 | commit `15d5f9c1a`, with the repaired window of the convolution | 0.0105 | 0.0093 |
 | with the kernels of the evening, commit `7f65744da` | 0.0088 | 0.0101 |
+| `fc780dbb6` and `59d81259c`, equal in every digit, 2026-12-25 | 0.0070 | 0.0108 |
 
-These values do not test the sparse attention. It keeps 512 blocks of 4 cells for each token, so up to 2048 tokens of context it takes every block. The first value with a longer context is 0.008723 (same best token 95.92%) for a context of 4096, 2 chunks and batches of 512. `llama-perplexity` scores only the second half of a context, so there up to half of the blocks were left out. Not proven yet: contexts far above that, and real texts of the server judged by the FP32 file.
+These values do not test the sparse attention. It keeps 512 blocks of 4 cells for each token, so up to 2048 tokens of context it takes every block. The first value with a longer context is 0.008723 (same best token 95.92%) for a context of 4096, 2 chunks and batches of 512. With `59d81259c` it is 0.008072 (96.24%), and 0.006714 (96.48%) in batches of 8. `llama-perplexity` scores only the second half of a context, so there up to half of the blocks were left out. Not proven yet: contexts far above that, and real texts of the server judged by the FP32 file.
 
 So the tiles gave speed without a larger error, and the dense kernel lowers the error of the verify batches at the same speed. Such a change is worth keeping too, but call it a gain in quality. Step 1 failed from the expert tiles on and passes again since `7f8a44658`, with and without the drafter. The kernels that were joined in the evening did not make the verify batches worse.
 
-The test must take the path that the server takes. With a drafter, tokens stay pending and are replayed into the recurrent state by the next batch, and then other kernels run, such as the joined one of the delta net. `llama-perplexity` does this only if `n_rs_seq` is set, for example by a small library that is loaded in front of it. On this path, in batches of 8, the error fell from 0.0184 for the code before this work to 0.0102 for commit `15d5f9c1a` and 0.0085 with the kernels of the evening. Step 4: `test-llama-archs` passed 12 times with each adapter (commit `7f07e4d7e`, before the tiles). Step 5 is done: one conversation up to 403,449 tokens, 91 of 91 answers right. About 3% of the positions still have another best token than the reference, so do not write "KL = 0" or "lossless" about the output.
+The test must take the path that the server takes. With a drafter, tokens stay pending and are replayed into the recurrent state by the next batch, and then other kernels run, such as the joined one of the delta net. `llama-perplexity` does this only if `n_rs_seq` is set, for example by a small library that is loaded in front of it. On this path, in batches of 8, the error fell from 0.0184 for the code before this work to 0.0102 for commit `15d5f9c1a`, 0.0085 with the kernels of the evening and 0.0061 for `59d81259c`. Step 4: `test-llama-archs` passed 12 times with each adapter (commit `7f07e4d7e`, before the tiles). Step 5 is done: one conversation up to 403,449 tokens, 91 of 91 answers right. Step 6: 16,335 tokens of `fc780dbb6` behind contexts of up to 57,402 tokens, z = +0.8, and no token far outside of the allowed set. Longer contexts are still open. About 3% of the positions still have another best token than the reference, so do not write "KL = 0" or "lossless" about the output.
 
 What step 1 taught here:
 - The benchmark had printed lines like "same text in 5 of 48 requests" for hours before anybody asked why. A comparison of two builds says nothing about the text as long as one build does not agree with itself.
@@ -306,7 +308,8 @@ State of the steps for the builds of 2026-12-25:
 | sampler test | passed | passed | passed |
 | `test-graph-replay`, `test-kpool`, `test-llama-context` with two models | - | - | passed |
 | 48 requests behind 400,000 tokens of context | - | done | done |
-| divergence from the FP32 file | open | open | open |
+| divergence from the FP32 file | open | open | done, 0.0061 on the path of the server |
+| generated tokens judged again | open | open | passed up to 57,402 tokens of context |
 | `long_context.py`: a growing conversation above 400,000 tokens, turns, cancelled requests | open | open | open |
 | test of the server after cancelled and parallel requests, `test-backend-ops` with repeated graphs | open | open | open |
 
@@ -657,6 +660,8 @@ One lesson is about the work itself. In about one day the bibliography grew to 4
 | Data for a library call in memory that is reused after the call | oneMKL reads the sizes of a grouped product later, and a recorded graph reads them again in each replay | memory that lives as long as the graph |
 | Blocks of the memory pool freed in another order than they were allocated | the pool is a stack, so a block in use is given out again | free in the reverse order |
 | The kernel property `grf_size` on ESIMD kernels in an ahead-of-time build | it is ignored, and the kernels get 128 registers, which made the expert kernels 1.7 to 3.9 times slower ([intel/llvm #12704](https://github.com/intel/llvm/issues/12704)) | use `maximum_registers`: all 65 kernels that asked for 256 registers with it got them, with `grf_size` only 21 of 56. Read the number from the device image after the build |
+| Tags such as `</think>` in a file that an agent reads | the server turns them into real control tokens, and the model sees turns that never happened | until `DEF-043` is repaired, count the control tokens of a request against the ones that the template writes ([BIB-504](bibliography/BIB-504.md)) |
+| A product of 16-bit values in a library, with a matrix at an address that is not a multiple of 4 | oneDNN gives wrong values and no message | another path for such matrices, and tests with an offset of 2 bytes (`DEF-044`) |
 | Weights aligned to 128 bytes, as the loader does it | a kernel for a large matrix takes 1.5 to 1.8 us longer than with weights at a multiple of 256 bytes | align large weights to 256 bytes |
 | `queue.prefetch` for device memory | nothing: the driver handles only shared memory there | prefetch messages inside a kernel |
 | Rows put into a list in the order in which the threads arrive | the last bits of the results change from run to run, because the rounding depends on the place of a row | sort the list before it is used |
