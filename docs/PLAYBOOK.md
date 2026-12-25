@@ -684,6 +684,7 @@ Rules for this backend, from the three defects of [BIB-494](bibliography/BIB-494
 - The key has two hashes over all nodes, one of the shapes and one of the addresses with the ids of the buffers, and next to it the counter of layout changes. Whatever else a kernel reads must be constant, or it must go into the key.
 - Memory of the backend that a recorded launch reads is never freed or moved before the recording is. A block that is too small stays, and a larger one is added. If this ever needs too much memory, a graph can hold its blocks itself: `set_destruction_callback()` of the command graph runs when the recording is destroyed, and it is in the installed oneAPI 2026.2.
 - The conversion of a weight in place counts as a layout change, and it must not happen while the queue records.
+- A weight in another layout has more readers than the kernels made for it: reading back, copies, views, `GET_ROWS`, other graphs. Each of them needs the layout of the file or a check (`DEF-048`).
 - Each new kind of such memory or layout gets a case in `tests/test-graph-replay`.
 
 ## 11. For another model or another GPU
