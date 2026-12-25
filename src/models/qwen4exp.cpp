@@ -897,9 +897,6 @@ public:
         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
             return 0;
         }
-        if (ubatch.equal_seqs() && ubatch.n_seq_tokens >= 2 && ubatch.n_seq_tokens <= 8) {
-            return ubatch.n_seq_tokens;
-        }
         return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
     }
 
