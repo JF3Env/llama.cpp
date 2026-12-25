@@ -100,7 +100,9 @@ class Card:
         self.nodes = [f"/dev/dri/{node.name}" for node in (self.device / "drm").iterdir() if node.name != "version"]
 
     def users(self):
-        return subprocess.run(["fuser", *self.nodes], capture_output=True, text=True).stdout.split()
+        """The display server opens every card, also one without a monitor."""
+        pids = subprocess.run(["fuser", *self.nodes], capture_output=True, text=True).stdout.split()
+        return [pid for pid in pids if pathlib.Path(f"/proc/{pid}/comm").read_text().strip() != "Xorg"]
 
     def energy_j(self):
         return int((self.hwmon / "energy1_input").read_text()) / 1e6
