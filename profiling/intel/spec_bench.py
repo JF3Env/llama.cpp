@@ -8,6 +8,9 @@ The variants take turns (A B B A ...), each time with a new server, so a slow dr
           but its time per round is lower than the real one.
   real    prose, code and math prompts: the speed a user sees. The score is the mean of the three categories.
           Greedy requests repeat to about 1%, so its time per round is the number to use for kernel work.
+          With --context N each question stands behind a conversation of N tokens about source files, as in a session of a
+          coding agent. The conversation and its state are kept in results/history, so every session starts from the same
+          state in seconds. Always name the context of a number: a long one costs time in every round.
   fetch   download the prompts of the real mode (SPEED-Bench, evaluation license: keep them out of the repository).
   show    print the report of a result file again: spec_bench.py show results/spec/X.json
 
@@ -26,10 +29,12 @@ work on the compute engine, and "faults" the page faults of the server that need
 import argparse
 import contextlib
 import hashlib
+import itertools
 import json
 import math
 import os
 import pathlib
+import random
 import re
 import shlex
 import signal
@@ -39,11 +44,14 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
 PROMPTS = pathlib.Path.home() / ".cache/llama-bench/speed-bench/qualitative.json"
 RESULTS = pathlib.Path(__file__).resolve().parent / "results" / "spec"
+HISTORY = RESULTS.parent / "history"
+SOURCES = "src/**/*.cpp", "common/**/*.cpp", "tools/**/*.cpp", "ggml/src/**/*.c*", "docs/**/*.md"
 CATEGORIES = {"prose": "writing", "code": "coding", "math": "math"}
 
 SERVER_ARGS = shlex.split("-c 409600 -b 512 -ub 512 -np 1 -t 10 -ngl 99 -fa on -ctk q8_0 -ctv q8_0 -lzm off --jinja -lv 3")
@@ -187,6 +195,9 @@ def server(variant, opts, card):
     draft = variant.draft or opts.draft
     spec = [] if draft in (None, "none") else ["-md", draft, *DRAFT_ARGS]
     extra = ["--spec-synth-len", str(opts.accept)] if opts.mode == "synth" else []
+    if opts.context:
+        HISTORY.mkdir(parents=True, exist_ok=True)
+        extra += ["--slot-save-path", str(HISTORY)]
     cmd = [str(variant.bin / "llama-server"), "-m", opts.model, *SERVER_ARGS, *spec, *extra, *variant.args,
            "--host", "127.0.0.1", "--port", str(opts.port)]
     if variant.cpus:
@@ -223,9 +234,47 @@ def ask(opts, path, body):
         return json.load(answer)
 
 
+def conversation(opts):
+    """The turns before each question: source files with opts.context tokens. They are chosen once and then kept."""
+    if not opts.context:
+        return []
+    kept = HISTORY / f"{opts.context}.json"
+    if not kept.exists():
+        root = pathlib.Path(__file__).resolve().parents[2]
+        names = sorted(name for pattern in SOURCES for name in root.glob(pattern))
+        random.Random(opts.seed).shuffle(names)
+        tokens = []
+        while len(tokens) < opts.context:
+            name = names.pop()
+            text = f"\n// file: {name.relative_to(root)}\n{name.read_text(errors='replace')}"
+            tokens += ask(opts, "/tokenize", {"content": text})["tokens"]
+        text = ask(opts, "/detokenize", {"tokens": tokens[:opts.context]})["content"]
+        kept.write_text(json.dumps([{"role": "user", "content": f"{text}\n\nRead these files. My questions follow."},
+                                    {"role": "assistant", "content": "I have read the files."}]))
+    return json.loads(kept.read_text())
+
+
+def enter_conversation(opts, path, body):
+    """Load the state of the conversation. If there is none that fits, let the server read it, which takes minutes.
+
+    The chat template writes the thinking mode at the start of the prompt, so each mode has its own state."""
+    thinking = "-thinking" if body["chat_template_kwargs"]["enable_thinking"] else ""
+    state = f"{pathlib.Path(opts.model).stem}-{opts.context}{thinking}.state"
+    kept = (HISTORY / state).exists()
+    if kept:
+        try:
+            return ask(opts, "/slots/0?action=restore", {"filename": state})
+        except urllib.error.HTTPError as error:
+            print(f"cannot use {state}: {error.read().decode(errors='replace')}", flush=True)
+    timings = ask(opts, path, body)["timings"]
+    print(f"read {timings['prompt_n']} tokens with {timings['prompt_per_second']:.0f} tok/s", flush=True)
+    if not kept:
+        ask(opts, "/slots/0?action=save", {"filename": state})
+
+
 def requests(opts):
     """Yield (key, category, path, body) for the requests of one session."""
-    common = {"seed": opts.seed, "cache_prompt": False}
+    common = {"seed": opts.seed, "cache_prompt": bool(opts.context)}
     if opts.mode == "synth":
         text = "Write a long story about a lighthouse keeper who repairs clocks."
         for i in range(opts.repeat):
@@ -233,26 +282,29 @@ def requests(opts):
                 "prompt": text, "n_predict": opts.tokens, "temperature": 0.0}
         return
     rows = json.loads(PROMPTS.read_text())
+    before = conversation(opts)
     sampling = {"temperature": 0.0} if opts.greedy else {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0}
-    for name, category in CATEGORIES.items():
+    for think, (name, category) in itertools.product((False, True), CATEGORIES.items()):
         # only the first turn is used; some rows hold a placeholder in place of the prompt
         usable = [row for row in rows if row["category"] == category
                   and 15 < len(row["turns"][0]) < 3000 and not row["turns"][0].startswith("FULL BENCHMARK DATA")]
         if len(usable) < opts.skip + opts.prompts:
             sys.exit(f"only {len(usable)} usable prompts in the category {category}")
         for row in sorted(usable, key=lambda row: row["question_id"])[opts.skip:opts.skip + opts.prompts]:
-            for think in (False, True):
-                yield f"{row['question_id'][:8]}{'+think' if think else ''}", name, "/v1/chat/completions", common | sampling | {
-                    "messages": [{"role": "user", "content": row["turns"][0]}], "max_tokens": opts.tokens,
-                    "chat_template_kwargs": {"enable_thinking": think}}
+            yield f"{row['question_id'][:8]}{'+think' if think else ''}", name, "/v1/chat/completions", common | sampling | {
+                "messages": [*before, {"role": "user", "content": row["turns"][0]}], "max_tokens": opts.tokens,
+                "chat_template_kwargs": {"enable_thinking": think}}
 
 
 def session(variant, opts, card):
     records = []
     with server(variant, opts, card) as proc:
-        plan = list(requests(opts))
-        ask(opts, *plan[0][2:])  # warm-up: graph recording, kernel cache, clocks
-        for key, category, path, body in plan:
+        mode = None
+        for key, category, path, body in requests(opts):
+            if mode != (mode := str(body.get("chat_template_kwargs"))):
+                if opts.context:
+                    enter_conversation(opts, path, body)
+                ask(opts, path, body)  # warm-up: graph recording, kernel cache, clocks
             with Probe(card, proc.pid) as probe:
                 answer = ask(opts, path, body)
             timings = answer["timings"]
@@ -263,6 +315,7 @@ def session(variant, opts, card):
                 "key": key, "category": category, "tokens": timings["predicted_n"], "ms": timings["predicted_ms"],
                 # the first token comes from the prompt, every round adds its accepted tokens and one more
                 "rounds": timings["predicted_n"] - 1 - accepted, "accepted": accepted, "drafted": timings.get("draft_n", 0),
+                "context": timings.get("cache_n", 0) + timings["prompt_n"] + timings["predicted_n"],
                 "text": text, **probe.result})
         vram = card.vram_temp_c()
     return {"variant": variant.name, "vram_c": vram, "requests": records}
@@ -298,7 +351,7 @@ def median_interval(values):
     return statistics.median(values), low, high
 
 
-COLUMNS = {"tok/s": (8, ".1f"), "ms/round": (10, ".3f"), "len": (6, ".2f"), "MHz": (6, ".0f"), "W": (5, ".0f"), "busy": (6, ".0%"),
+COLUMNS = {"context": (9, ".0f"), "tok/s": (8, ".1f"), "ms/round": (10, ".3f"), "len": (6, ".2f"), "MHz": (6, ".0f"), "W": (5, ".0f"), "busy": (6, ".0%"),
            "other cores": (13, ".2f"), "faults": (8, ".2f"), "stalls": (8, ".0%")}
 
 
@@ -314,7 +367,7 @@ def report(names, sessions):
         length = sum(r["tokens"] - 1 for r in run.values()) / rounds
         faults = sum(r["faults"] for r in flat) / max(1, sum(r["rounds"] for r in flat))
         stalls = statistics.fmean(round_ms([r]) >= 1.3 * round_ms([run[r["key"]]]) for r in flat)
-        row = [tps, round_ms(run.values()), length, mean("mhz"), mean("watts"), mean("gpu_busy"), mean("other_cores"), faults, stalls]
+        row = [mean("context"), tps, round_ms(run.values()), length, mean("mhz"), mean("watts"), mean("gpu_busy"), mean("other_cores"), faults, stalls]
         print(f"{name:<16}" + "".join(f"{value:>{width}{form}}" for value, (width, form) in zip(row, COLUMNS.values()))
               + "  " + "  ".join(f"{k} {v:.1f}" for k, v in rates.items()))
     base = names[0]
@@ -353,12 +406,13 @@ def main():
     parser.add_argument("--accept", type=float, default=5.0, help="synth: mean tokens per round")
     parser.add_argument("--prompts", type=int, default=4, help="real: prompts per category, each one with and without thinking")
     parser.add_argument("--skip", type=int, default=0, help="real: leave out the first prompts, to check on unseen ones")
+    parser.add_argument("--context", type=int, default=0, help="real: tokens of the conversation before each question")
     parser.add_argument("--sampled", action="store_false", dest="greedy", help="real: temperature 1, top-p 0.95, top-k 20")
     parser.add_argument("--tokens", type=int, default=None, help="tokens per generation (synth 1024, real 512)")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--pause", default=os.environ.get("BENCH_PAUSE"), help="stop the processes that match this pattern")
     parser.add_argument("--port", type=int, default=18920)
-    parser.add_argument("--timeout", type=int, default=300)
+    parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--label", default="run")
     opts = parser.parse_args()
     if opts.mode == "fetch":
@@ -383,7 +437,7 @@ def main():
                 sessions.append(session(variant, opts, card))
             records = sessions[-1]["requests"]
             noise = statistics.fmean(r["other_cores"] for r in records)
-            print(f"block {block + 1} {variant.name:<16}{speed(records)[0]:8.2f} tok/s {round_ms(records):8.3f} ms/round  "
+            print(f"block {block + 1} {variant.name:<16}{opts.context:7d} tokens before {speed(records)[0]:8.2f} tok/s {round_ms(records):8.3f} ms/round  "
                   f"{noise:5.2f} other cores  {sessions[-1]['vram_c']:.0f} C", flush=True)
             output.write_text(json.dumps({
                 "options": {k: v for k, v in vars(opts).items() if k != "variants"},
