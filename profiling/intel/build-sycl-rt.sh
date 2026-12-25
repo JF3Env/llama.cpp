@@ -1,11 +1,12 @@
 #!/bin/bash
-# Build the SYCL runtime and the Unified Runtime Level Zero adapters from /projects/intel-src/intel-llvm.
+# Build the SYCL runtime and the Unified Runtime Level Zero adapters from $INTEL_SRC/intel-llvm.
 # Run it in the image: profiling/intel/run.sh profiling/intel/build-sycl-rt.sh [reconfigure]
 # Use the result with: SYCL_RT=local profiling/intel/run.sh <command>
 set -e
 
-SRC=/projects/intel-src/intel-llvm
-OUT=/projects/intel-src/build-sycl-rt
+INTEL_SRC=${INTEL_SRC:-/projects/intel-src}
+SRC=$INTEL_SRC/intel-llvm
+OUT=$INTEL_SRC/build-sycl-rt
 JOBS=${JOBS:-8}
 TARGETS=${TARGETS:-"sycl ur_loader ur_adapter_level_zero ur_adapter_level_zero_v2 xptifw sycl-ls"}
 

@@ -8,9 +8,10 @@
 set -e
 
 IMAGE=${IMAGE:-localhost/llama-sycl-dev:latest}
-REPO=/projects/llama.cpp
+REPO=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 # sources and local builds of the Intel runtime stack
-INTEL_SRC=/projects/intel-src
+INTEL_SRC=${INTEL_SRC:-/projects/intel-src}
+MODELS=${MODELS:-/ai/models/llm}
 
 # render nodes by driver: xe = Arc card, i915 = integrated GPU
 declare -A nodes=()
@@ -59,6 +60,7 @@ exec podman run --rm "${tty[@]}" \
     -v "$HOME/.cache/ccache-sycl:/ccache" \
     -v "$REPO:$REPO" \
     -v "$INTEL_SRC:$INTEL_SRC" \
-    -v /ai/models/llm:/ai/models/llm:ro \
+    -e INTEL_SRC="$INTEL_SRC" \
+    -v "$MODELS:$MODELS:ro" \
     -w "$REPO" \
     "$IMAGE" "${cmd[@]}"

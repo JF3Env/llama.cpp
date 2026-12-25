@@ -10,6 +10,7 @@ Source the oneAPI environment first: `source /opt/intel/oneapi/setvars.sh`. Resu
 |---|---|
 | `spec_bench.py` | the number that counts: compare `llama-server` variants with speculative decoding, in turns, on prose, code and math prompts |
 | `long_context.py` | before each release: conversations up to a full context, with cancelled requests and several conversations at once, and a check of each answer |
+| `agent_sessions.py`, `rescore.cpp`, `rescore_report.py` | does the server draw from the right distribution? Sessions of a coding agent with tools, drafts, session swaps and cancelled requests, then each generated token is judged by a second pass from scratch |
 | `kernel-trace.cpp`, `kernel-trace.py` | record when each kernel and copy runs (`LD_PRELOAD`, Intel PTI) and sum it per round of speculative decoding |
 | `mem-bench.cpp` | how fast the GPU can read its memory, and which load pattern reaches that rate |
 | `submit-bench.cpp` | what one kernel launch costs on the CPU and between two kernels, for each Level Zero adapter |
@@ -42,16 +43,17 @@ oneAPI 2026.2 (icpx, oneMKL), oneDNN 2026.1, the GPU runtime from the kobuk-team
 
 | Script | Purpose |
 |---|---|
-| `run.sh [cmd...]` | run a command in the image, with the repo, `/projects/intel-src` and the models mounted |
+| `run.sh [cmd...]` | run a command in the image, with the repo, `$INTEL_SRC` (default `/projects/intel-src`) and `$MODELS` (default `/ai/models/llm`) mounted |
 | `build.sh jit\|bmg` | build llama.cpp into `build-sycl` (JIT) or `build-sycl-bmg` (AOT for BMG-G31); `JOBS`, `TARGETS` |
 | `validate.sh ops\|archs\|ppl\|tools [build]` | test-backend-ops in 6 serial groups, test-llama-archs, CPU vs SYCL perplexity, unitrace and IGC dumps; results in `results/<build>/` |
-| `build-sycl-rt.sh [reconfigure]` | build the SYCL runtime and the Level Zero adapters from `/projects/intel-src/intel-llvm` into `/projects/intel-src/build-sycl-rt` |
+| `build-sycl-rt.sh [reconfigure]` | build the SYCL runtime and the Level Zero adapters from `$INTEL_SRC/intel-llvm` into `$INTEL_SRC/build-sycl-rt` |
+| `trace-summary.py LOG [NEW_LOG]` | device time per kernel from the logs of `unitrace -d`, next to its spill and private memory |
+| `submit-time.c` | what the host does while it submits a graph: waits, driver calls, user space (`LD_PRELOAD`) |
 | `spills.py <build log>` | list the kernels with register spills in the log of an AOT build |
 | `spill-check.sh <source>` | compile one source ahead of time for one GPU (`DEVICE`) and list its spills, in about 20 s |
 | `variant.sh <name> <source>...` | build a `libggml-sycl.so` where some sources get an extra macro (`DEFINE`), to compare kernel variants |
 | `fa-bench.cpp` | time the flash attention kernel alone, about 0.3 s per case |
 | `perf-compare.py OLD NEW [param...]` | compare two builds from repeated `fa-bench` or `test-backend-ops perf` logs |
-| `patches/sycl-debug.patch` | debug switches for the backend (pool poisoning, sync per op, hash per node); not for commit |
 
 ```sh
 profiling/intel/run.sh env JOBS=8 profiling/intel/build.sh jit
@@ -60,7 +62,7 @@ profiling/intel/run.sh profiling/intel/validate.sh ops
 
 ## Local SYCL runtime
 
-`/projects/intel-src` holds the sources of the Intel stack at the versions of the image:
+`$INTEL_SRC` holds the sources of the Intel stack at the versions of the image:
 
 | Directory | Source | Version |
 |---|---|---|
