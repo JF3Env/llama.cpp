@@ -939,8 +939,10 @@ struct llm_graph_params {
     llm_graph_result * res;
 
     // an encoder graph always returns its logits
+    // an adapter can change the output layer, then the logits cannot be computed on demand
     bool needs_raw_logits() const {
-        return gtype == LLM_GRAPH_TYPE_ENCODER || llm_graph_needs_raw_logits(ubatch, samplers);
+        return gtype == LLM_GRAPH_TYPE_ENCODER || llm_graph_needs_raw_logits(ubatch, samplers) ||
+            (cparams.logits_on_demand && loras && !loras->empty());
     }
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
@@ -1088,6 +1090,8 @@ public:
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+
+    bool raw_logits = false; // t_logits is an output of the graph
 
     std::vector<ggml_tensor *> t_layer_inp;
 

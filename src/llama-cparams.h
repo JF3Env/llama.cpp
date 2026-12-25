@@ -75,6 +75,7 @@ struct llama_cparams {
     bool embeddings_layer_inp_dev;  // write enabled layer inputs to a device buffer instead of host
     bool embeddings_layer_inp_attn; // extract the input of the layer's attention instead of the layer input
     bool embeddings_nextn_dev;      // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
+    bool logits_on_demand;          // keep the input of the output layer if only backend samplers read the logits, see llama_set_logits_on_demand()
 
     enum llama_context_type ctx_type;
     enum llama_rope_scaling_type rope_scaling_type;

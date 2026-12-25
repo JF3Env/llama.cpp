@@ -1695,7 +1695,8 @@ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
 
 void llm_graph_result::set_outputs(const llm_graph_params & params) {
     // if only the samplers of the graph read the logits, a backend can compute their result without all logits
-    if (t_logits != nullptr && params.needs_raw_logits()) {
+    raw_logits = t_logits != nullptr && params.needs_raw_logits();
+    if (raw_logits) {
         ggml_set_output(t_logits);
     }
     if (t_embd != nullptr) {

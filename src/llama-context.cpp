@@ -243,6 +243,7 @@ llama_context::llama_context(
     cparams.embeddings_layer_inp_dev  = false;
     cparams.embeddings_layer_inp_attn = false;
     cparams.embeddings_nextn_dev      = false;
+    cparams.logits_on_demand          = false;
     cparams.ctx_state_src             = nullptr;
     embd_layer_inp.resize(hparams.n_layer() + 1);
 
@@ -1540,6 +1541,36 @@ float * llama_context::get_logits_ith(int32_t i) {
     }
 }
 
+const float * llama_context::get_all_logits_ith(int32_t i) {
+    output_reorder();
+
+    try {
+        const int64_t j = output_resolve_row(i);
+        if (logits.data == nullptr || !(logits_done[j] || logits_inp.has_data())) {
+            throw std::runtime_error("no logits");
+        }
+
+        float * res = logits.data + j*model.vocab.n_tokens();
+        if (!logits_done[j]) {
+            ggml_backend_tensor_set(output_layer.inp, logits_inp.data + j*model.hparams.n_embd, 0, ggml_nbytes(output_layer.inp));
+            const ggml_status status = ggml_backend_graph_compute(output_layer.backend, output_layer.gf);
+            if (status != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error(format("failed to compute the output layer: %s", ggml_status_to_string(status)));
+            }
+            ggml_backend_tensor_get(output_layer.logits, res, 0, ggml_nbytes(output_layer.logits));
+            logits_done[j] = true;
+        }
+        return res;
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s\n", __func__, i, err.what());
+#ifndef NDEBUG
+        GGML_ABORT("fatal error");
+#else
+        return nullptr;
+#endif
+    }
+}
+
 float * llama_context::get_embeddings() {
     output_reorder();
 
@@ -1877,6 +1908,60 @@ bool llama_context::set_embeddings_layer_inp_attn(bool value) {
     }
 
     cparams.embeddings_layer_inp_attn = value;
+
+    return true;
+}
+
+bool llama_context::set_logits_on_demand(bool value) {
+    LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+
+    cparams.logits_on_demand = value && (output_layer.gf || output_layer_init());
+
+    return cparams.logits_on_demand == value;
+}
+
+bool llama_context::output_layer_init() {
+    const auto * res = get_gf_res_reserve();
+
+    const ggml_tensor * logits = res ? res->get_logits() : nullptr;
+    if (!logits || logits->op != GGML_OP_MUL_MAT || logits->src[1] != res->get_embd()) {
+        return false;
+    }
+
+    ggml_tensor * weight = logits->src[0];
+    if (weight->op != GGML_OP_NONE || !weight->buffer || weight->ne[0] != model.hparams.n_embd || weight->ne[1] != model.vocab.n_tokens()) {
+        return false;
+    }
+
+    ggml_backend_t backend = backend_from_dev(model.dev_output());
+    if (!backend || !ggml_backend_supports_buft(backend, ggml_backend_buffer_get_type(weight->buffer))) {
+        return false;
+    }
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ 2*ggml_tensor_overhead() + ggml_graph_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+
+    output_layer_info layer;
+    layer.ctx.reset(ggml_init(params));
+    layer.backend = backend;
+    layer.inp     = ggml_new_tensor_1d(layer.ctx.get(), GGML_TYPE_F32, weight->ne[0]);
+    layer.logits  = ggml_mul_mat(layer.ctx.get(), weight, layer.inp);
+    layer.gf      = ggml_new_graph(layer.ctx.get());
+    ggml_build_forward_expand(layer.gf, layer.logits);
+
+    if (!ggml_backend_supports_op(backend, layer.logits)) {
+        return false;
+    }
+
+    layer.buf.reset(ggml_backend_alloc_ctx_tensors(layer.ctx.get(), backend));
+    if (!layer.buf) {
+        return false;
+    }
+
+    output_layer = std::move(layer);
 
     return true;
 }
@@ -2538,6 +2623,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         GGML_ASSERT(logits.data != nullptr);
 
         ggml_backend_tensor_get_async(backend_res, t_logits, logits.data, 0, n_outputs*n_vocab*sizeof(float));
+        std::fill_n(logits_done.begin(), n_outputs, true);
     }
 
     // extract embeddings
@@ -3005,7 +3091,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
         // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && llm_graph_needs_raw_logits(ubatch, sampling.samplers)) {
+        if (logits.data && t_logits && n_outputs > 0 && res->raw_logits) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(get_active_sched(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
@@ -3022,7 +3108,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 } else {
                     ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
                 }
+                std::fill_n(logits_done.begin() + n_outputs_prev, n_outputs, true);
             }
+        } else if (logits_inp.has_data() && n_outputs > 0) {
+            ggml_tensor * inp = res->get_embd();
+            GGML_ASSERT(ggml_nelements(inp) == (int64_t) n_outputs*hparams.n_embd);
+
+            ggml_backend_t backend_inp = ggml_backend_sched_get_tensor_backend(get_active_sched(), inp);
+            GGML_ASSERT(backend_inp != nullptr);
+
+            ggml_backend_tensor_get_async(backend_inp, inp, logits_inp.data + n_outputs_prev*inp->ne[0], 0, ggml_nbytes(inp));
         }
 
         // extract embeddings
@@ -3261,6 +3356,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     embd.size       = has_embd       ? n_embd_out*n_outputs_max  : 0;
     embd_nextn.size = has_embd_nextn ? n_embd_nextn*n_outputs_max : 0;
 
+    logits_inp.size = has_logits && cparams.logits_on_demand ? n_embd*n_outputs_max : 0;
+    logits_done.assign(n_outputs_max, false);
+
     if (has_embd_nextn && !cparams.embeddings_nextn_masked) {
         // unmasked: nextn row exists for every token in the batch, not just
         // those flagged via batch.logits[i] -> size by token count instead.
@@ -3287,8 +3385,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     const size_t prev_size = buf_output ? ggml_backend_buffer_get_size(buf_output.get()) : 0;
     const size_t new_size  =
-        (logits.size + embd.size + embd_nextn.size + embd_layer_inp_float_count + backend_float_count) * sizeof(float) +
-        (                                                                         backend_token_count) * sizeof(llama_token);
+        (logits.size + logits_inp.size + embd.size + embd_nextn.size + embd_layer_inp_float_count + backend_float_count) * sizeof(float) +
+        (                                                                                                      backend_token_count) * sizeof(llama_token);
 
     // alloc only when more than the current capacity is required
     // TODO: also consider shrinking the buffer
@@ -3303,6 +3401,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
             // TODO: not needed?
             buf_output = nullptr;
             logits.data = nullptr;
+            logits_inp.data = nullptr;
             embd.data = nullptr;
             embd_nextn.data = nullptr;
             for (auto & layer_inp : embd_layer_inp) {
@@ -3332,6 +3431,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     logits = has_logits ? buffer_view<float>{output_base, logits.size} : buffer_view<float>{nullptr, 0};
     offset += logits.size * sizeof(float);
+
+    logits_inp.data = logits_inp.size > 0 ? (float *) (base + offset) : nullptr;
+    offset += logits_inp.size * sizeof(float);
 
     embd = has_embd ? buffer_view<float>{(float *) (base + offset), embd.size} : buffer_view<float>{nullptr, 0};
     offset += embd.size * sizeof(float);
@@ -3443,9 +3545,16 @@ void llama_context::output_reorder() {
         const uint64_t i0 = output_swaps[s].i0;
         const uint64_t i1 = output_swaps[s].i1;
 
-        if (logits.size > 0) {
+        if (logits_done[i0] || logits_done[i1]) {
             for (uint64_t k = 0; k < n_vocab; k++) {
                 std::swap(logits.data[i0*n_vocab + k], logits.data[i1*n_vocab + k]);
+            }
+            std::swap(logits_done[i0], logits_done[i1]);
+        }
+
+        if (logits_inp.size > 0) {
+            for (uint64_t k = 0; k < n_embd; k++) {
+                std::swap(logits_inp.data[i0*n_embd + k], logits_inp.data[i1*n_embd + k]);
             }
         }
 
@@ -5460,6 +5569,16 @@ bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
 
 bool llama_set_embeddings_layer_inp_attn(llama_context * ctx, bool value) {
     return ctx->set_embeddings_layer_inp_attn(value);
+}
+
+bool llama_set_logits_on_demand(llama_context * ctx, bool value) {
+    return ctx->set_logits_on_demand(value);
+}
+
+const float * llama_get_all_logits_ith(llama_context * ctx, int32_t i) {
+    ctx->synchronize();
+
+    return ctx->get_all_logits_ith(i);
 }
 
 void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {

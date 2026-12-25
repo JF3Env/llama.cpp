@@ -1223,6 +1223,8 @@ private:
 
     llama_context * ctx_tgt = nullptr;
 
+    bool logits_on_demand = false; // see llama_set_logits_on_demand()
+
     server_batch batch;
 
     llama_model   * model_dft = nullptr;
@@ -1491,6 +1493,8 @@ private:
             SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
             return false;
         }
+
+        logits_on_demand = llama_set_logits_on_demand(ctx_tgt, true);
 
         vocab = llama_model_get_vocab(model_tgt);
 
@@ -2388,7 +2392,7 @@ private:
                 slot.set_n_best(0);
                 llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
             } else {
-                slot.set_n_best(task.type != SERVER_TASK_TYPE_TTS ? common_sampler_n_best(slot.smpl.get()) : 0);
+                slot.set_n_best(task.type != SERVER_TASK_TYPE_TTS ? common_sampler_n_best(slot.smpl.get(), logits_on_demand) : 0);
             }
 
             SLT_TRC(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());

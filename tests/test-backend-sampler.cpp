@@ -4,6 +4,8 @@
 #include "common.h"
 #include "sampling.h"
 
+#include "../src/llama-ext.h"
+
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -1856,6 +1858,110 @@ static void test_multi_output_top_k(const test_params & params) {
     printf("backend multi-output top-k test PASSED\n");
 }
 
+// the outputs of a backend sampler still have all their logits, also after the rows of two sequences changed places
+static void test_logits_on_demand(const test_params & params) {
+    const std::vector<llama_seq_id> seq_ids = { 0, 1, 1, 0, 1, 0, 0, 0, 1, 1 };
+
+    llama_sampler_ptr greedy(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+    llama_sampler_chain_add(greedy.get(), llama_sampler_init_greedy());
+    llama_sampler_ptr top_k(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+    llama_sampler_chain_add(top_k.get(), llama_sampler_init_top_k(4));
+
+    std::vector<llama_sampler_seq_config> configs = {{ 0, greedy.get() }, { 1, top_k.get() }};
+    test_context test_ctx(params, configs, 2, 16, 4, 8);
+    GGML_ASSERT(llama_set_logits_on_demand(test_ctx.ctx.get(), true));
+
+    std::vector<llama_sampler_seq_config> reference_configs;
+    test_context reference_ctx(params, reference_configs, 2, 16, 4);
+
+    for (llama_context * ctx : { test_ctx.ctx.get(), reference_ctx.ctx.get() }) {
+        int32_t pos[2] = { 0, 0 };
+        common_batch batch(ctx);
+        for (const llama_seq_id seq_id : seq_ids) {
+            batch.add(100 + 37*batch.size(), pos[seq_id]++, seq_id, true);
+        }
+        GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+    }
+
+    // the last output twice, its logits are computed only once
+    for (const int i : { 9, 0, 5, 2, 8, 9 }) {
+        const float * logits    = llama_get_all_logits_ith(test_ctx.ctx.get(), i);
+        const float * reference = llama_get_all_logits_ith(reference_ctx.ctx.get(), i);
+        GGML_ASSERT(logits != nullptr);
+        GGML_ASSERT(reference == llama_get_logits_ith(reference_ctx.ctx.get(), i));
+        for (llama_token token = 0; token < test_ctx.n_vocab; ++token) {
+            GGML_ASSERT(std::fabs(logits[token] - reference[token]) <= 1e-4f * std::max(1.0f, std::fabs(reference[token])));
+        }
+    }
+
+    printf("logits on demand test PASSED\n");
+}
+
+// a grammar and a reasoning budget give the same tokens when the device selects the best tokens for the sampler
+static void test_n_best_common(const test_params & params) {
+    const llama_vocab * vocab = llama_model_get_vocab(params.model.get());
+
+    const auto generate = [&](common_params_sampling sampling, bool use_n_best) {
+        common_sampler_ptr smpl(common_sampler_init(params.model.get(), sampling));
+        GGML_ASSERT(smpl);
+
+        llama_sampler_ptr best(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+        std::vector<llama_sampler_seq_config> configs;
+        if (use_n_best) {
+            const int32_t n = common_sampler_n_best(smpl.get(), true);
+            GGML_ASSERT(n == (sampling.temp > 0.0f ? sampling.top_k : 1));
+            GGML_ASSERT(common_sampler_n_best(smpl.get(), false) == 0);
+            llama_sampler_chain_add(best.get(), n == 1 ? llama_sampler_init_greedy() : llama_sampler_init_top_k(n));
+            configs.push_back({ 0, best.get() });
+        }
+        test_context test_ctx(params, configs, 1);
+        GGML_ASSERT(llama_set_logits_on_demand(test_ctx.ctx.get(), use_n_best));
+        GGML_ASSERT(test_ctx.decode({{ 0, "Once upon a time" }}));
+
+        for (const llama_token token : sampling.reasoning_budget_start) {
+            common_sampler_accept(smpl.get(), token, true);
+        }
+
+        std::vector<llama_token> tokens;
+        while (tokens.size() < 24) {
+            tokens.push_back(common_sampler_sample(smpl.get(), test_ctx.ctx.get(), -1));
+            common_sampler_accept(smpl.get(), tokens.back(), true);
+            if (llama_vocab_is_eog(vocab, tokens.back())) {
+                break;
+            }
+            GGML_ASSERT(test_ctx.decode_token(tokens.back(), 0));
+        }
+        return tokens;
+    };
+
+    for (const float temp : { 0.0f, 1.0f }) {
+        common_params_sampling sampling;
+        sampling.seed     = 42;
+        sampling.temp     = temp;
+        sampling.top_k    = 8;
+        sampling.samplers = { COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TOP_P, COMMON_SAMPLER_TYPE_TEMPERATURE };
+
+        // rejects nearly all that the model prefers
+        common_params_sampling with_grammar = sampling;
+        with_grammar.grammar = { COMMON_GRAMMAR_TYPE_USER, "root ::= ([0-9] [a-z])+" };
+
+        // forces some tokens after 4 others
+        common_params_sampling with_budget = sampling;
+        with_budget.reasoning_budget_tokens = 4;
+        with_budget.reasoning_budget_start  = { 100 };
+        with_budget.reasoning_budget_end    = {{ 200, 201 }};
+        with_budget.reasoning_budget_forced = { 150, 151, 200, 201 };
+
+        for (const auto & s : { with_grammar, with_budget }) {
+            const auto expected = generate(s, false);
+            const auto tokens   = generate(s, true);
+            GGML_ASSERT(tokens == expected);
+        }
+    }
+
+    printf("n-best with grammar and reasoning budget test PASSED\n");
+}
+
 static void test_multi_output_dist_transaction(const test_params & params) {
     const llama_seq_id seq_id = 0;
     const uint32_t seed = 95;
@@ -2160,6 +2266,8 @@ static const backend_test_case BACKEND_TESTS[] = {
     { "test_multi_output_limit",                  test_multi_output_limit,               true },
     { "test_multi_output_multi_sequence_dist",    test_multi_output_multi_sequence_dist, true },
     { "test_multi_output_top_k",                  test_multi_output_top_k,               true },
+    { "test_logits_on_demand",                    test_logits_on_demand,                 true },
+    { "test_n_best_common",                       test_n_best_common,                    true },
     { "test_multi_output_dist_transaction",       test_multi_output_dist_transaction,    true },
     { "test_multi_output_sampling_chain",         test_multi_output_sampling_chain,      true },
     { "test_multi_output_cpu_suffix",             test_multi_output_cpu_suffix,          true },

@@ -56,7 +56,9 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
 struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 
 // the number of best tokens of an output that are enough for the sampler, or 0 if it needs all logits
-int32_t common_sampler_n_best(const struct common_sampler * gsmpl);
+// a grammar and a reasoning budget seldom need the other logits, but then the context must have them on demand,
+// see llama_set_logits_on_demand()
+int32_t common_sampler_n_best(const struct common_sampler * gsmpl, bool logits_on_demand);
 
 // extended sampling implementation:
 //

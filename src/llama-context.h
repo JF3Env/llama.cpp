@@ -86,6 +86,9 @@ struct llama_context {
     float * get_logits();
     float * get_logits_ith(int32_t i);
 
+    // also the logits that only a backend sampler has read, see llama_set_logits_on_demand()
+    const float * get_all_logits_ith(int32_t i);
+
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
     float * get_embeddings_seq(llama_seq_id seq_id);
@@ -128,6 +131,7 @@ struct llama_context {
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_dev(bool value);
     bool set_embeddings_layer_inp_attn(bool value);
+    bool set_logits_on_demand(bool value);
 
     // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
     bool supports_embd_row() const;
@@ -375,6 +379,12 @@ private:
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
 
+    // the input of the output layer (2-dimensional array: [n_outputs][n_embd]), see llama_set_logits_on_demand()
+    buffer_view<float> logits_inp = {nullptr, 0};
+
+    // whether an output has all its logits in the buffer above
+    std::vector<uint8_t> logits_done;
+
     // embeddings output (2-dimensional array: [n_outputs][n_embd])
     // populated only when pooling_type == LLAMA_POOLING_TYPE_NONE
     buffer_view<float> embd = {nullptr, 0};
@@ -545,6 +555,19 @@ private:
     ggml_backend_event_ptr  ev_h_nextn_read;
     bool ev_h_nextn_written_recorded = false;
     bool ev_h_nextn_read_recorded    = false;
+
+    // the output layer alone, for the logits of one output, see llama_set_logits_on_demand()
+    struct output_layer_info {
+        ggml_context_ptr        ctx;
+        ggml_backend_buffer_ptr buf;
+        ggml_backend_t          backend = nullptr;
+        ggml_cgraph *           gf      = nullptr;
+        ggml_tensor *           inp     = nullptr; // [n_embd]
+        ggml_tensor *           logits  = nullptr; // [n_vocab]
+    };
+    output_layer_info output_layer;
+
+    bool output_layer_init();
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;

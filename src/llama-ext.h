@@ -52,6 +52,14 @@ LLAMA_API bool llama_uses_kv_rows(const struct llama_context * ctx);
 // instead of the layer input. Returns false if the model has no such tap (only hyper-connection models do).
 LLAMA_API bool llama_set_embeddings_layer_inp_attn(struct llama_context * ctx, bool value);
 
+// Keep the input of the output layer, so that llama_get_all_logits_ith() also works for the outputs of a backend sampler.
+// Returns false if the output layer of the model is more than one matrix product.
+LLAMA_API bool llama_set_logits_on_demand(struct llama_context * ctx, bool value);
+
+// The logits of all tokens for the ith output. A backend sampler leaves most of them on the device, then they are computed
+// again, which costs about as much as the output layer. Returns NULL if they are not available.
+LLAMA_API const float * llama_get_all_logits_ith(struct llama_context * ctx, int32_t i);
+
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         struct llama_context * ctx,

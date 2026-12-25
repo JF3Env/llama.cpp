@@ -5,6 +5,8 @@
 #include "log.h"
 #include "reasoning-budget.h"
 
+#include "../src/llama-ext.h"
+
 #include "ggml.h"
 
 #include <algorithm>
@@ -17,9 +19,6 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
-#if defined(__AVX2__)
-#include <immintrin.h>
-#endif
 
 // the ring buffer works similarly to std::deque, but with a fixed capacity
 // TODO: deduplicate with llama-impl.h
@@ -114,7 +113,22 @@ struct ring_buffer {
     std::vector<T> data;
 };
 
+// the samplers of a chain that do something
+static std::vector<std::string> active_samplers(struct llama_sampler * chain) {
+    std::vector<std::string> names;
+    for (int i = 0; i < llama_sampler_chain_n(chain); ++i) {
+        const std::string name = llama_sampler_name(llama_sampler_chain_get(chain, i));
+        if (name[0] != '?') {
+            names.push_back(name);
+        }
+    }
+    return names;
+}
+
 struct common_sampler {
+    // to find so many of the best tokens is much faster than to run the samplers on all tokens
+    static constexpr int32_t MAX_BEST = 256;
+
     common_params_sampling params;
 
     struct llama_sampler * grmr;
@@ -130,15 +144,19 @@ struct common_sampler {
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
 
+    // the chain starts with top-k and drops all other tokens, or 0
+    int32_t n_best;
+
     void reset() {
         prev.clear();
 
         llama_sampler_reset(chain);
     }
 
-    void set_logits(struct llama_context * ctx, int idx) {
-        const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
-        const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
+    // the tokens that a backend sampler has selected, or that the chain reads, or all
+    void set_logits(struct llama_context * ctx, int idx, bool all = false) {
+        const float *       sampled_probs  = all ? nullptr : llama_get_sampled_probs_ith (ctx, idx);
+        const float *       sampled_logits = all ? nullptr : llama_get_sampled_logits_ith(ctx, idx);
         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
 
         const llama_model * model = llama_get_model(ctx);
@@ -158,8 +176,11 @@ struct common_sampler {
             for (uint32_t i = 0; i < sampled_logits_count; i++) {
                 cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], 0.0f};
             }
+        } else if (n_best > 0 && !all) {
+            set_best_logits(ctx, idx, n_best);
+            return;
         } else {
-            const auto * logits = llama_get_logits_ith(ctx, idx);
+            const auto * logits = llama_get_all_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
             cur.resize(n_vocab);
             for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
@@ -170,90 +191,46 @@ struct common_sampler {
         cur_p = { cur.data(), cur.size(), -1, false };
     }
 
-    bool try_set_logits_top_k(struct llama_context * ctx, int idx) {
-        if (llama_get_sampled_token_ith(ctx, idx) != LLAMA_TOKEN_NULL ||
-                llama_get_sampled_probs_ith(ctx, idx) != nullptr ||
-                llama_get_sampled_logits_ith(ctx, idx) != nullptr) {
-            return false;
-        }
-        if (params.mirostat != 0 || params.top_k <= 0 || params.top_k > 256 || !params.logit_bias.empty()) {
-            return false;
-        }
-        const llama_sampler * first_active = nullptr;
-        const int n_smpl = llama_sampler_chain_n(chain);
-        for (int i = 0; i < n_smpl; ++i) {
-            const llama_sampler * smpl = llama_sampler_chain_get(chain, i);
-            const char * name = llama_sampler_name(smpl);
-            if (name && name[0] != '?') {
-                first_active = smpl;
-                break;
-            }
-        }
-        if (!first_active || std::strcmp(llama_sampler_name(first_active), "top-k") != 0) {
-            return false;
-        }
-
-        const llama_model * model = llama_get_model(ctx);
-        const llama_vocab * vocab = llama_model_get_vocab(model);
-        const int n_vocab = llama_vocab_n_tokens(vocab);
-        const int k = params.top_k;
-        if (n_vocab <= k || n_vocab < 1024) {
-            return false;
-        }
-
-        const float * logits = llama_get_logits_ith(ctx, idx);
+    // the n best of all tokens, in descending order
+    void set_best_logits(struct llama_context * ctx, int idx, size_t n) {
+        const int     n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+        const float * logits  = llama_get_all_logits_ith(ctx, idx);
         GGML_ASSERT(logits != nullptr);
 
-        cur.resize(k);
-        for (int i = 0; i < k; ++i) {
-            const float v = logits[i];
-            if (std::isnan(v)) {
-                return false;
-            }
-            cur[i] = llama_token_data{ (llama_token) i, v, 0.0f };
-        }
-
-        auto min_cmp = [](const llama_token_data & a, const llama_token_data & b) {
-            return a.logit > b.logit;
-        };
-        std::make_heap(cur.begin(), cur.end(), min_cmp);
-        float thresh = cur[0].logit;
-
-        int i = k;
-#if defined(__AVX2__)
-        __m256 vthresh = _mm256_set1_ps(thresh);
-        for (; i + 8 <= n_vocab; i += 8) {
-            const __m256 v = _mm256_loadu_ps(logits + i);
-            int mask = _mm256_movemask_ps(_mm256_cmp_ps(v, vthresh, _CMP_GT_OQ));
-            if (__builtin_expect(mask != 0, 0)) {
-                while (mask) {
-                    const int bit = __builtin_ctz(mask);
-                    mask &= mask - 1;
-                    const float val = logits[i + bit];
-                    if (val > thresh) {
-                        std::pop_heap(cur.begin(), cur.end(), min_cmp);
-                        cur.back() = llama_token_data{ (llama_token) (i + bit), val, 0.0f };
-                        std::push_heap(cur.begin(), cur.end(), min_cmp);
-                        thresh = cur[0].logit;
-                        vthresh = _mm256_set1_ps(thresh);
-                    }
+        // a heap with the worst of the best tokens in front
+        const auto is_better = [](const llama_token_data & a, const llama_token_data & b) { return a.logit > b.logit; };
+        cur.clear();
+        for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
+            if (cur.size() == n) {
+                if (!(logits[token_id] > cur.front().logit)) {
+                    continue;
                 }
+                std::pop_heap(cur.begin(), cur.end(), is_better);
+                cur.pop_back();
             }
+            cur.push_back({ token_id, logits[token_id], 0.0f });
+            std::push_heap(cur.begin(), cur.end(), is_better);
         }
-#endif
-        for (; i < n_vocab; ++i) {
-            const float val = logits[i];
-            if (val > thresh) {
-                std::pop_heap(cur.begin(), cur.end(), min_cmp);
-                cur.back() = llama_token_data{ (llama_token) i, val, 0.0f };
-                std::push_heap(cur.begin(), cur.end(), min_cmp);
-                thresh = cur[0].logit;
+        std::sort_heap(cur.begin(), cur.end(), is_better);
+
+        cur_p = { cur.data(), cur.size(), -1, true };
+    }
+
+    // the tokens that the grammar accepts, or only the best of them if they are enough for the chain
+    void set_valid_logits(struct llama_context * ctx, int idx) {
+        if (n_best > 0) {
+            set_best_logits(ctx, idx, MAX_BEST);
+            llama_sampler_apply(grmr, &cur_p);
+
+            cur.erase(std::remove_if(cur.begin(), cur.end(), [](const llama_token_data & t) { return t.logit == -INFINITY; }), cur.end());
+            cur_p.size = cur.size();
+            if (cur_p.size >= (size_t) n_best) {
+                return;
             }
         }
 
-        std::sort_heap(cur.begin(), cur.end(), min_cmp);
-        cur_p = { cur.data(), cur.size(), -1, true };
-        return true;
+        set_logits(ctx, idx, true);
+        llama_sampler_apply(grmr, &cur_p);
     }
 
     common_time_meas tm() {
@@ -530,6 +507,8 @@ struct common_sampler * common_sampler_init(
         params.backend_sampling = false;
     }
 
+    const bool has_top_k = active_samplers(chain).front() == "top-k" && params.top_k <= common_sampler::MAX_BEST;
+
     auto * result = new common_sampler {
         /* .params  = */ params,
         /* .grmr    = */ grmr,
@@ -540,6 +519,7 @@ struct common_sampler * common_sampler_init(
         /* .cur_p   = */ {},
         // mix it, the chain and the draft are seeded from this one too
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+        /* .n_best  = */ has_top_k ? params.top_k : 0,
     };
 
     return result;
@@ -624,6 +604,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur     = */ gsmpl->cur,
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
+        /* .n_best  = */ gsmpl->n_best,
     };
 }
 
@@ -702,42 +683,23 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     return gsmpl->chain;
 }
 
-int32_t common_sampler_n_best(const struct common_sampler * gsmpl) {
+int32_t common_sampler_n_best(const struct common_sampler * gsmpl, bool logits_on_demand) {
     // the device selects up to so many tokens faster than the host reads all logits
-    constexpr int32_t MAX_BEST = 64;
+    constexpr int32_t MAX_ON_DEVICE = 64;
 
-    const auto & params = gsmpl->params;
-    if (gsmpl->grmr || gsmpl->rbudget || params.n_probs > 0) {
+    if (((gsmpl->grmr || gsmpl->rbudget) && !logits_on_demand) || gsmpl->params.n_probs > 0) {
         return 0;
     }
 
-    std::vector<std::string> names;
-    for (int i = 0; i < llama_sampler_chain_n(gsmpl->chain); ++i) {
-        const std::string name = llama_sampler_name(llama_sampler_chain_get(gsmpl->chain, i));
-        if (name[0] != '?') { // else it does nothing
-            names.push_back(name);
-        }
-    }
-    if (names.empty()) {
-        return 0;
-    }
+    // these do not remove the best token
+    const std::set<std::string> keep_best = { "top-k", "top-p", "min-p", "top-n-sigma", "temp-ext", "temp", "greedy" };
 
-    const auto only = [&](const std::set<std::string> & allowed) {
-        return std::all_of(names.begin(), names.end(), [&](const std::string & name) { return allowed.count(name) > 0; });
-    };
-
-    // none of these removes the best token
-    if (names.back() == "greedy" && only({ "top-k", "top-p", "min-p", "top-n-sigma", "temp-ext", "temp", "greedy" })) {
+    const auto names = active_samplers(gsmpl->chain);
+    if (names.back() == "greedy" && std::all_of(names.begin(), names.end(), [&](const std::string & name) { return keep_best.count(name) > 0; })) {
         return 1;
     }
 
-    // behind top-k these read only the tokens that it left
-    if (names.front() == "top-k" && params.top_k <= MAX_BEST &&
-            only({ "top-k", "top-p", "min-p", "typical", "top-n-sigma", "temp-ext", "temp", "dist", "greedy" })) {
-        return params.top_k;
-    }
-
-    return 0;
+    return gsmpl->n_best <= MAX_ON_DEVICE ? gsmpl->n_best : 0;
 }
 
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
@@ -746,63 +708,48 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     // start measuring sampling time after the llama_context synchronization in order to not measure any ongoing async operations
     const auto tm = gsmpl->tm();
 
-    llama_token id = LLAMA_TOKEN_NULL;
-
-    auto & grmr  = gsmpl->grmr;
+    auto & grmr    = gsmpl->grmr;
     auto & rbudget = gsmpl->rbudget;
-    auto & chain = gsmpl->chain;
-    auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+    auto & chain   = gsmpl->chain;
+    auto & cur_p   = gsmpl->cur_p; // initialized by set_logits
 
-    if (!grmr && !rbudget) {
-        id = llama_get_sampled_token_ith(ctx, idx);
-        if (id != LLAMA_TOKEN_NULL &&
-                llama_get_sampled_probs_ith(ctx, idx) == nullptr &&
-                llama_get_sampled_logits_ith(ctx, idx) == nullptr) {
-            cur_p = { nullptr, 0, -1, false };
-            return id;
+    const bool use_grammar = grammar_should_apply(gsmpl);
+
+    // these can remove all tokens that a backend sampler has selected
+    const bool all_logits = (grammar_first && use_grammar) || common_reasoning_budget_get_state(rbudget) == REASONING_BUDGET_FORCING;
+
+    llama_token id = all_logits ? LLAMA_TOKEN_NULL : llama_get_sampled_token_ith(ctx, idx);
+
+    if (id != LLAMA_TOKEN_NULL) {
+        LOG_DBG("%s: Backend sampler selected token: '%d'. Will not run any CPU samplers\n", __func__, id);
+
+        cur_p = { nullptr, 0, -1, false };
+        if (llama_get_sampled_probs_ith(ctx, idx) || llama_get_sampled_logits_ith(ctx, idx)) {
+            gsmpl->set_logits(ctx, idx);
         }
-    }
 
-    const bool used_fast_top_k = !rbudget && !(grammar_first && grammar_should_apply(gsmpl)) &&
-                                 gsmpl->try_set_logits_top_k(ctx, idx);
-    if (!used_fast_top_k) {
-        gsmpl->set_logits(ctx, idx);
-    }
-
-    // Check if a backend sampler has already sampled a token in which case we
-    // return that token id directly.
-    {
-        id = llama_get_sampled_token_ith(ctx, idx);
-
-        if (id != LLAMA_TOKEN_NULL) {
-            LOG_DBG("%s: Backend sampler selected token: '%d'. Will not run any CPU samplers\n", __func__, id);
-
-            GGML_ASSERT(!gsmpl->grmr    && "using grammar in combination with backend sampling is not supported");
-            GGML_ASSERT(!gsmpl->rbudget && "using reasoning budget in combination with backend sampling is not supported");
-
-            for (size_t i = 0; i < cur_p.size; ++i) {
-                if (cur_p.data[i].id == id) {
-                    cur_p.selected = i;
-                    break;
-                }
+        for (size_t i = 0; i < cur_p.size; ++i) {
+            if (cur_p.data[i].id == id) {
+                cur_p.selected = i;
+                break;
             }
-
-            return id;
         }
+    } else {
+        gsmpl->set_logits(ctx, idx, all_logits);
+
+        // apply reasoning budget first
+        llama_sampler_apply(rbudget, &cur_p);
+
+        if (grammar_first && use_grammar) {
+            llama_sampler_apply(grmr, &cur_p);
+        }
+
+        llama_sampler_apply(chain, &cur_p);
+
+        id = cur_p.data[cur_p.selected].id;
     }
 
-    // apply reasoning budget first
-    llama_sampler_apply(rbudget, &cur_p);
-
-    if (grammar_first && grammar_should_apply(gsmpl)) {
-        llama_sampler_apply(grmr, &cur_p);
-    }
-
-    llama_sampler_apply(chain, &cur_p);
-
-    id = cur_p.data[cur_p.selected].id;
-
-    if (grammar_first || !grammar_should_apply(gsmpl)) {
+    if (grammar_first || !use_grammar) {
         return id;
     }
 
@@ -821,14 +768,15 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     // resampling:
     // if the token is not valid, sample again, but first apply the grammar sampler and then the sampling chain
-    gsmpl->set_logits(ctx, idx);
+    LOG_DBG("%s: the grammar rejects token %d\n", __func__, id);
 
-    llama_sampler_apply(rbudget,  &cur_p);
-
-    if (grammar_should_apply(gsmpl)) {
-        llama_sampler_apply(grmr,  &cur_p);
+    if (all_logits) {
+        gsmpl->set_logits(ctx, idx, true);
+        llama_sampler_apply(rbudget, &cur_p);
+        llama_sampler_apply(grmr,    &cur_p);
+    } else {
+        gsmpl->set_valid_logits(ctx, idx);
     }
-
     llama_sampler_apply(chain, &cur_p);
 
     GGML_ASSERT(cur_p.selected != -1 && "no selected token during sampling - check your sampling configuration");
