@@ -10,14 +10,19 @@
 #include "../tools/server/server-task.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <future>
+#include <numeric>
 #include <random>
 #include <regex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -1119,6 +1124,135 @@ static void test_server_queue_deferred_order(testing & t) {
     t.assert_true("the task of the released slot first, the others in order", order == std::vector<int>({ 3, 0, 1, 2, 4 }));
 }
 
+static void post_task(server_queue & queue, int id) {
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    task.id = id;
+    queue.post(std::move(task));
+}
+
+// Calls work() once from the main loop of a queue, then processes the tasks that are left.
+// process(id, is_yielding) tells whether a task is accepted. Returns the accepted tasks in their order.
+static std::vector<int> run_queue(const std::function<bool(int, bool)> & process, const std::function<void(server_queue &)> & work) {
+    constexpr int LAST = 1 << 20;
+
+    server_queue queue;
+    std::vector<int> order;
+    bool started = false;
+
+    queue.on_new_task([&](server_task && task, bool is_yielding) {
+        if (task.id == LAST) {
+            queue.terminate();
+        } else if (process(task.id, is_yielding)) {
+            order.push_back(task.id);
+        } else {
+            return false;
+        }
+        return true;
+    });
+    queue.on_update_slots([&]() {
+        if (!started) {
+            started = true;
+            work(queue);
+            post_task(queue, LAST);
+        }
+    });
+
+    queue.start_loop();
+    return order;
+}
+
+static void test_server_queue_yield(testing & t) {
+    const auto wait_for = [](std::promise<void> & event) {
+        return event.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    };
+
+    t.test("a task that arrives during the work does not wait for its end", [&](testing & t) {
+        std::promise<void> processed;
+        bool in_time = false;
+        const auto order = run_queue(
+            [&](int, bool) {
+                processed.set_value();
+                return true;
+            },
+            [&](server_queue & queue) {
+                queue.yield_to_queue([&]() {
+                    post_task(queue, 1);
+                    in_time = wait_for(processed);
+                });
+            });
+        t.assert_true("processed during the work", in_time);
+        t.assert_true("processed once", order == std::vector<int>({ 1 }));
+    });
+
+    t.test("declined tasks keep their order", [&](testing & t) {
+        std::promise<void> all_offered;
+        std::vector<int> declined;
+        bool in_time = false;
+        const auto order = run_queue(
+            [&](int id, bool is_yielding) {
+                if (is_yielding && id < 2) {
+                    declined.push_back(id);
+                    return false;
+                }
+                if (id == 2) {
+                    all_offered.set_value();
+                }
+                return true;
+            },
+            [&](server_queue & queue) {
+                post_task(queue, 0);
+                queue.yield_to_queue([&]() {
+                    post_task(queue, 1);
+                    post_task(queue, 2);
+                    in_time = wait_for(all_offered);
+                });
+            });
+        t.assert_true("offered during the work", in_time && declined == std::vector<int>({ 0, 1 }));
+        t.assert_true("processed after the work", order == std::vector<int>({ 2, 0, 1 }));
+    });
+
+    t.test("the caller gets the exception of a task", [&](testing & t) {
+        std::promise<void> taken;
+        bool caught = false;
+        run_queue(
+            [&](int, bool) -> bool {
+                taken.set_value();
+                throw std::runtime_error("failed");
+            },
+            [&](server_queue & queue) {
+                post_task(queue, 1);
+                try {
+                    queue.yield_to_queue([&]() { wait_for(taken); });
+                } catch (const std::runtime_error &) {
+                    caught = true;
+                }
+                queue.yield_to_queue([]() {}); // it gets it only once
+            });
+        t.assert_true("caught", caught);
+    });
+
+    t.test("no task is lost at the start or the end of the work", [&](testing & t) {
+        std::vector<int> ids(2000);
+        std::iota(ids.begin(), ids.end(), 0);
+        const auto order = run_queue(
+            [](int, bool) { return true; },
+            [&](server_queue & queue) {
+                std::atomic<bool> all_posted = false;
+                std::thread poster([&]() {
+                    for (const int id : ids) {
+                        post_task(queue, id);
+                    }
+                    all_posted = true;
+                });
+                while (!all_posted) {
+                    queue.yield_to_queue([]() {});
+                }
+                poster.join();
+            });
+        t.assert_true("all of them in order", order == ids);
+    });
+}
+
 //
 // server_decision_escape_special_tokens
 //
@@ -1935,6 +2069,7 @@ int main(int argc, char ** argv) {
     t.test("server_pipe",                     test_server_pipe);
     t.test("server_response_terminate",       test_server_response_terminate);
     t.test("server_queue_deferred_order",     test_server_queue_deferred_order);
+    t.test("server_queue_yield",              test_server_queue_yield);
     t.test("decision_escape",                 test_decision_escape);
     t.test("rerank_template",                 test_rerank_template);
     t.test("decision_class_scores",           test_decision_class_scores);

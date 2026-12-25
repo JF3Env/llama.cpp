@@ -34,10 +34,10 @@ private:
     // used by yield_to_queue, all fields are guarded by mutex_tasks
     struct worker_t {
         std::thread             thread;
-        std::condition_variable cv;        // the worker sleeps on this until a yield starts
+        std::condition_variable cv;        // the worker sleeps on this until there is a task during a yield
         std::exception_ptr      exception; // exception thrown while processing tasks, if any
         bool stop     = false;
-        bool busy     = false; // set by yield_to_queue(), cleared by the worker once it is done processing tasks
+        bool busy     = false; // the worker is processing tasks
         bool yielding = false; // work() is still running on the start_loop() thread
     };
     worker_t worker;
@@ -144,6 +144,10 @@ public:
 
 private:
     void cleanup_pending_task(int id_target);
+
+    // wake the thread that processes the tasks at present: the worker while yielding, else the main thread
+    // note: caller must hold mutex_tasks
+    void notify_new_task();
 
     // process all pending tasks in the queue
     // returns true if the queue is terminated, false if there is no more task to process
