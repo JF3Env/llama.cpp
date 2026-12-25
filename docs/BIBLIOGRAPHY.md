@@ -525,6 +525,9 @@ Entry `BIB-033` collects numerical verification methods (certified pruning, exac
 | [BIB-502](bibliography/BIB-502.md) | Training the drafter on one Arc card: public code and data, small features, and a test that decides within two hours | spec | web, code, measured, derived, candidate | `CAND-967`, `CAND-968`, `CAND-969` |
 | [BIB-503](bibliography/BIB-503.md) | Copying from the context: far text in the window of the drafter, or a lookup beside it, a replay on steps of agents, and a test without new code | spec | web, code, derived, candidate | `CAND-971`, `CAND-972` |
 | [BIB-504](bibliography/BIB-504.md) | Odd text in the reasoning of Qwen4-35B-A3B: settings of the vendor, known reports, and the test for each cause | quality | measured, web, code, derived | |
+| [BIB-505](bibliography/BIB-505.md) | Smaller sketches for the output search: signs for the target, a learned sketch for the drafter and its format | sycl | derived, code, web, candidate | `CAND-973`, `CAND-974`, `CAND-975`, `CAND-976` |
+| [BIB-506](bibliography/BIB-506.md) | Stopping drafted tokens in the middle of the target pass | spec | derived, web, candidate | `CAND-977` |
+| [BIB-507](bibliography/BIB-507.md) | Verification of the whole block at temperature 1, and the best path limit with the present times | spec | derived, measured, code, web, candidate | `CAND-978`, `CAND-979` |
 
 ## Candidate techniques ranked for this machine
 
@@ -1112,6 +1115,13 @@ Tier 1 (B70 SYCL): lossless, highest leverage on current `8.78 ms/tok` PTI hot b
 516. `CAND-970` The list of the best tokens from the card also for requests with tools. When the grammar rejects a token, all scores of this one row are calculated on demand from its kept state (`BIB-486`).
 517. `CAND-971` An index of runs of 5 tokens for each conversation on the host. After 15 equal tokens a copy of the context is checked in place of a draft (`BIB-503`).
 518. `CAND-972` Counters in the server for the share of copied tokens in the real use, without storing text (`BIB-503`).
+519. `CAND-973` The signs of the sketch as first plane for the output search of the target, the second plane by rows (`BIB-505`).
+520. `CAND-974` The limit of the output search of the target from top-p (`BIB-505`).
+521. `CAND-975` A learned sketch of 192 bytes for each row for the output search of the drafter, calculated offline (`BIB-505`).
+522. `CAND-976` A fitted matrix with a code for every direction for the target, 192 to 256 bytes (`BIB-505`).
+523. `CAND-977` A check behind a middle layer of the target that stops drafted rows (`BIB-506`).
+524. `CAND-978` The path limit of the draft at 0.35 to 0.4 with the present times of a round (`BIB-507`).
+525. `CAND-979` Verification of the whole block for drawn drafts (`BIB-507`).
 
 Tier 2 (B70 SYCL): lossless, medium effort, MoE fusion and Level Zero / IGC polish.
 1. `CAND-46` Add `if constexpr (replay)` support to `launch_gated_delta_net_esimd` (`gated_delta_net.cpp:695`) so `K=1` GDN Replay (PR `#32944` / `ReplaySSM` arXiv:2610.13778) stays on ESIMD during `draft-mtp` verify, saving `94.5 MB` (`~0.19 ms`) of state snapshot writes per 4-token verify step (`BIB-040`).
