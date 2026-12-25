@@ -104,6 +104,18 @@ template <int COUNT, int SIZE, typename T = float> static ESIMD_INLINE simd<T, C
     }
 }
 
+// the maxima of SIZE neighbours, SIZE is a power of 2
+template <int COUNT, int SIZE, typename T = float> static ESIMD_INLINE simd<T, COUNT> max_neighbours(simd<T, COUNT * SIZE> v) {
+    if constexpr (SIZE == 1) {
+        return v;
+    } else if constexpr (COUNT * SIZE == 2) {
+        return max<T>(simd<T, 1>(v.template select<1, 1>(0)), simd<T, 1>(v.template select<1, 1>(1)));
+    } else {
+        constexpr int HALF = COUNT * SIZE / 2;
+        return max_neighbours<COUNT, SIZE / 2, T>(max<T>(simd<T, HALF>(v.template select<HALF, 2>(0)), simd<T, HALF>(v.template select<HALF, 2>(1))));
+    }
+}
+
 // the sum of COUNT rows of N values, COUNT is a power of 2
 template <int COUNT, int N, typename T = float> static ESIMD_INLINE simd<T, N> sum_rows(simd<T, COUNT * N> v) {
     if constexpr (COUNT == 1) {

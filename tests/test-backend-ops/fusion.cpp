@@ -4022,15 +4022,16 @@ struct test_moe_ffn : public test_case {
     const bool alone;          // up and down also run in a MUL_MAT_ID outside of the block
     const bool twice;          // two equal blocks must give the same bits
     const int64_t n_ff_shared; // of an expert that all tokens use, 0 if there is none
+    const bool routed;         // the experts and their weights come from a softmax over logits
     std::vector<ggml_tensor *> outputs;
 
     test_moe_ffn(ggml_type type, ggml_type type_down, int64_t n, int n_mats = 16, int n_used = 8, int64_t n_ff = 256, int64_t n_embd = 512,
-                 bool skip = false, bool sum = true, bool alone = false, bool twice = false, int64_t n_ff_shared = 0)
+                 bool skip = false, bool sum = true, bool alone = false, bool twice = false, int64_t n_ff_shared = 0, bool routed = false)
         : type(type), type_down(type_down), n(n), n_mats(n_mats), n_used(n_used), n_ff(n_ff), n_embd(n_embd), skip(skip), sum(sum), alone(alone), twice(twice),
-          n_ff_shared(n_ff_shared) {}
+          n_ff_shared(n_ff_shared), routed(routed) {}
 
     std::string vars() override {
-        return VARS_TO_STR12(type, type_down, n, n_mats, n_used, n_ff, n_embd, skip, sum, alone, twice, n_ff_shared);
+        return VARS_TO_STR13(type, type_down, n, n_mats, n_used, n_ff, n_embd, skip, sum, alone, twice, n_ff_shared, routed);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -4093,12 +4094,26 @@ struct test_moe_ffn : public test_case {
         ggml_tensor * w_down = ggml_new_tensor_3d(ctx, type_down, n_ff, n_embd, n_mats);
         ggml_tensor * rows   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n);
         ggml_tensor * x      = ggml_reshape_3d(ctx, rows, n_embd, 1, n);
-        ggml_tensor * ids    = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
-        if (n_mats != n_used) {
-            ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
+        ggml_tensor * ids    = nullptr;
+        ggml_tensor * w_sum  = nullptr;
+        if (routed) {
+            ggml_tensor * w_router = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_mats);
+            ggml_set_name(w_router, "router");
+            ggml_tensor * probs = ggml_soft_max(ctx, ggml_mul_mat(ctx, w_router, rows));
+            ids   = ggml_argsort_top_k(ctx, probs, n_used);
+            w_sum = ggml_reshape_2d(ctx, ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, n_mats, n), ids), n_used, n);
+            w_sum = ggml_div(ctx, w_sum, ggml_clamp(ctx, ggml_sum_rows(ctx, w_sum), 6.103515625e-5f, INFINITY));
+            w_sum = ggml_reshape_3d(ctx, w_sum, 1, n_used, n);
+            if (mode == MODE_TEST) {
+                ggml_build_forward_expand(gf, w_sum);
+            }
+        } else {
+            ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
+            if (n_mats != n_used) {
+                ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
+            }
+            w_sum = sum ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n) : nullptr;
         }
-
-        ggml_tensor * w_sum = sum ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n) : nullptr;
 
         ggml_tensor * out = block(ctx, w_up, w_gate, w_down, x, ids, w_sum);
         if (twice) {
@@ -4126,6 +4141,10 @@ struct test_moe_ffn : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         init_mul_mat_id_tensors(ctx, n_mats, skip);
+        // no expert has nearly all of the weight
+        if (ggml_tensor * w_router = ggml_get_tensor(ctx, "router")) {
+            init_tensor_uniform(w_router, -0.1f, 0.1f);
+        }
     }
 };
 
@@ -6063,6 +6082,13 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_moe_ffn(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, n, 16, 5, 256,  768, true,  true, false, false, 1024));
         test_cases.emplace_back(new test_moe_ffn(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, n, 32, 8, 512, 2048, false, true, false, false, 512));
     }
+    // with a router
+    for (int64_t n : { 1, 2, 3, 4, 5, 6, 7, 8, 9 }) {
+        test_cases.emplace_back(new test_moe_ffn(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, n, 256, 8, 256,  256, false, true, false, false, 256, true));
+        test_cases.emplace_back(new test_moe_ffn(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, n,  64, 8, 256,  512, false, true, false, true,  0,   true));
+        test_cases.emplace_back(new test_moe_ffn(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, n, 128, 5, 256,  256, false, true, true,  false, 256, true));
+    }
+    test_cases.emplace_back(new test_moe_ffn(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 8, 64, 8, 512, 2048, false, true, false, false, 512, true));
     test_cases.emplace_back(new test_moe_ffn(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 512, 32, 8, 256, 256, false, true, false, true));
     test_cases.emplace_back(new test_moe_ffn(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, 512, 32, 8, 256, 256, false, true, false, true));
     test_cases.emplace_back(new test_moe_ffn(GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, 512, 32, 8, 256, 256, false, true, false, true));

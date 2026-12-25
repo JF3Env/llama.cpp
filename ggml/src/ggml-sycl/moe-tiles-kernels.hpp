@@ -3,9 +3,9 @@
 
 // The kernels of a MoE block with its expert weights in tiles (tiles.hpp):
 //
-//   pack  the activations as integers, and which experts a small batch uses
-//   glu   silu(gate . x) * (up . x) for each pair of a token and an expert slot, packed again
-//   down  down . hidden for each pair, or summed over the experts of a token
+//   start  the activations as integers, and which experts a small batch uses
+//   glu    silu(gate . x) * (up . x) for each pair of a token and an expert slot, packed again
+//   down   down . hidden for each pair, or summed over the experts of a token
 //
 // The memory of the GPU is the limit, so an expert is read once for up to 8 pairs that use it, a chunk.
 //
@@ -14,16 +14,19 @@
 #include "tiles.hpp"
 
 #include <algorithm>
+#include <cfloat>
+#include <cmath>
 
 namespace ggml_sycl_tiles {
 
 static constexpr int     MAX_CHUNK         = 8;   // pairs
 static constexpr int     MAX_TOKENS        = 8;   // of a small batch
 static constexpr int     MAX_PAIRS         = 64;  // of a small batch
+static constexpr int     MAX_ROUTED        = 256; // experts that the router of a small batch can choose from
+static constexpr int     MAX_USED          = 8;   // experts of a token that it chooses
 static constexpr int     MAX_SHARED_BLOCKS = 32;  // of the inputs of a shared expert
 static constexpr int     MAX_SHARED_HIDDEN = 4;   // blocks of its hidden activations
 static constexpr uint8_t NO_PAIR           = 0xff;
-static constexpr float   LOG2_E            = 1.44269504088896341f;
 
 // weights [n_blocks * QK_K, n_tiles * ROWS, experts]
 struct expert_tiles {
@@ -144,43 +147,6 @@ struct large_batch {
     }
 };
 
-static ESIMD_INLINE void write_chunk(const expert_ids & ids, pair_divisor token_of, const float * weights, int i, chunk_table * table) {
-    const int                 n_pairs = ids.n_pairs();
-    simd<uint32_t, MAX_PAIRS> index(0, 1);
-    simd<uint32_t, MAX_PAIRS> token = token_of(index);
-    simd<uint32_t, MAX_PAIRS> at    = token * (uint32_t) ids.stride + (index - token * (uint32_t) ids.n_used) * 4;
-    simd<int32_t, MAX_PAIRS>  expert;
-    repeat<2>([&](auto value) SYCL_ESIMD_FUNCTION {
-        constexpr int H = value;
-        simd<uint32_t, 32> from = at.template select<32, 1>(H * 32);
-        simd_mask<32>      used = index.template select<32, 1>(H * 32) < (uint32_t) n_pairs;
-        expert.template select<32, 1>(H * 32) = gather<int32_t, 32>(ids.data, from, used, simd<int32_t, 32>(-1));
-    });
-
-    const int32_t            mine = expert[i];
-    simd<uint8_t, MAX_CHUNK> pairs = NO_PAIR;
-    if (mine >= 0) {
-        uint32_t       low         = pack_mask(simd_mask<32>(expert.template select<32, 1>(0) == mine));
-        uint32_t       high        = pack_mask(simd_mask<32>(expert.template select<32, 1>(32) == mine));
-        const uint32_t before_low  = i < 32 ? (1u << i) - 1 : ~0u;
-        const uint32_t before_high = i < 32 ? 0u : (1u << (i - 32)) - 1;
-        const uint32_t n_before    = cbit(low & before_low) + cbit(high & before_high);
-        if (n_before % MAX_CHUNK == 0) {
-            int n = 0;
-            for (low &= ~before_low; low != 0 && n < MAX_CHUNK; low &= low - 1) {
-                pairs[n++] = (uint8_t) fbl(low);
-            }
-            for (high &= ~before_high; high != 0 && n < MAX_CHUNK; high &= high - 1) {
-                pairs[n++] = (uint8_t) (32 + fbl(high));
-            }
-        }
-    }
-    block_store<uint32_t, 2>(reinterpret_cast<uint32_t *>(table->pair[i]), pairs.template bit_cast_view<uint32_t>());
-    block_store<int32_t, 1>(table->expert + i, simd<int32_t, 1>(mine));
-    simd<float, 1> weight = block_load<float, 1>(weights + i);
-    block_store<float, 1>(table->weight + i, weight);
-}
-
 // a thread for each block of the activations
 template <typename packed_t> static sycl::event launch_pack(sycl::queue & q, const token_rows & x, int n_tokens, int n_blocks, packed_t * packed) {
     return launch<128>(q, sycl::range<3>(n_tokens, x.n_rows, n_blocks), [=](sycl::nd_item<3> it) SYCL_ESIMD_FUNCTION {
@@ -189,22 +155,137 @@ template <typename packed_t> static sycl::event launch_pack(sycl::queue & q, con
     });
 }
 
-// The first launch of a small batch: it packs the activations and writes the table. scale is null if there is no shared expert.
-static sycl::event launch_pack(sycl::queue & q, const token_rows & x, int n_blocks, packed_block * packed, const expert_ids & ids, const float * weights, const float * scale, chunk_table * table) {
+// Each token uses the experts with the largest logits. A softmax over the logits of these experts gives their weights.
+struct expert_router {
+    const float * logits    = nullptr;  // [n_experts, n_tokens], null if other kernels have chosen the experts
+    size_t        stride    = 0;        // floats from token to token
+    int           n_experts = 0;        // a multiple of 64
+};
+
+// The n largest values and where they are, in descending order. The first one of equal values comes first.
+template <int N> static ESIMD_INLINE void find_largest(simd<float, N> v, int n, simd<uint32_t, MAX_USED> & at, simd<float, MAX_USED> & value) {
+    constexpr int         ROW = 16;
+    simd<float, N / ROW> peak = max_neighbours<N / ROW, ROW>(v);  // of each row of values
+    for (int k = 0; k < n; ++k) {
+        const float      top    = max_neighbours<1, N / ROW>(peak)[0];
+        const uint32_t   row    = fbl(pack_mask(simd_mask<N / ROW>(peak == top)));
+        simd<float, ROW> values = v.template select<ROW, 1>(row * ROW);
+        const uint32_t   column = fbl(pack_mask(simd_mask<ROW>(values == top)));
+        at[k]                   = row * ROW + column;
+        value[k]                = top;
+        values[column]          = -INFINITY;
+        peak[row]               = max_neighbours<1, ROW>(values)[0];
+        v.template select<ROW, 1>(row * ROW) = values;
+    }
+}
+
+// the experts of a token and their weights, into the local memory
+static ESIMD_INLINE void route(const expert_router & router, int token, int n_used, uint32_t experts_at, uint32_t weights_at) {
+    simd<float, MAX_ROUTED> logits = -INFINITY;
+    repeat<MAX_ROUTED / 64>([&](auto value) SYCL_ESIMD_FUNCTION {
+        constexpr int FIRST = value * 64;
+        if (FIRST < router.n_experts) {
+            simd<float, 64> part = block_load<float, 64>(router.logits + token * router.stride + FIRST);
+            logits.template select<64, 1>(FIRST) = max<float>(part, simd<float, 64>(-FLT_MAX));  // replaces NaN, too
+        }
+    });
+    simd<uint32_t, MAX_USED> expert = 0u;
+    simd<float, MAX_USED>    logit  = -INFINITY;
+    find_largest(logits, n_used, expert, logit);
+    simd<float, MAX_USED> p = exp2(simd<float, MAX_USED>((logit - (float) logit[0]) * LOG2_E));
+    p /= reduce<float>(p, std::plus<>{});
+    slm_block_store<uint32_t, MAX_USED>(experts_at, expert);
+    slm_block_store<float, MAX_USED>(weights_at, p);
+}
+
+// The chunk that starts with pair i: the pairs from i on with the same expert. All NO_PAIR if i has no expert or is in the middle of a chunk.
+static ESIMD_INLINE simd<uint8_t, MAX_CHUNK> chunk_from(simd<int32_t, MAX_PAIRS> & expert, int i) {
+    simd<uint8_t, MAX_CHUNK> pairs = NO_PAIR;
+    const int32_t            mine  = expert[i];
+    if (mine < 0) {
+        return pairs;
+    }
+    uint32_t       low         = pack_mask(simd_mask<32>(expert.template select<32, 1>(0) == mine));
+    uint32_t       high        = pack_mask(simd_mask<32>(expert.template select<32, 1>(32) == mine));
+    const uint32_t before_low  = i < 32 ? (1u << i) - 1 : ~0u;
+    const uint32_t before_high = i < 32 ? 0u : (1u << (i - 32)) - 1;
+    if ((cbit(low & before_low) + cbit(high & before_high)) % MAX_CHUNK != 0) {
+        return pairs;
+    }
+    int n = 0;
+    for (low &= ~before_low; low != 0 && n < MAX_CHUNK; low &= low - 1) {
+        pairs[n++] = (uint8_t) fbl(low);
+    }
+    for (high &= ~before_high; high != 0 && n < MAX_CHUNK; high &= high - 1) {
+        pairs[n++] = (uint8_t) (32 + fbl(high));
+    }
+    return pairs;
+}
+
+// The first launch of a small batch. One team writes the table, the other teams pack the activations of a token.
+// The experts come from the router, or from ids and weights if it has no logits. scale is null if there is no shared expert.
+static sycl::event launch_start(sycl::queue & q, const token_rows & x, int n_blocks, packed_block * packed, const expert_router & router, const expert_ids & ids, const float * weights, const float * scale, chunk_table * table) {
+    constexpr int      TEAM    = 32;                        // threads that search the chunks
+    constexpr int      PART    = MAX_PAIRS / TEAM;          // pairs of such a thread
+    constexpr uint32_t ROW     = MAX_USED * sizeof(float);  // of the local memory: a token
+    constexpr uint32_t WEIGHTS = MAX_TOKENS * ROW;          // the weights are behind the experts
     const pair_divisor token_of(ids.n_used);
-    return launch<128>(q, sycl::range<2>(ids.n_tokens, std::max(n_blocks, ids.n_used)), [=](sycl::nd_item<2> it) SYCL_ESIMD_FUNCTION {
-        const int token = it.get_group(0), column = it.get_group(1);
-        if (column < ids.n_used) {
-            write_chunk(ids, token_of, weights, token * ids.n_used + column, table);
-        }
-        if (column < n_blocks) {
-            simd<float, QK_K> v = load_block(x.row(token, 0) + column * QK_K);
-            if (scale != nullptr) {
-                simd<float, QK_K> products = v * load_block(scale + column * QK_K);
-                block_store<float, 1>(&table->scale[column][token], simd<float, 1>(reduce<float>(products, std::plus<>{})));
+    const size_t       team = std::max(TEAM, n_blocks);
+    return launch<128>(q, sycl::nd_range<2>({ (size_t) 1 + ids.n_tokens, team }, { 1, team }), [=](sycl::nd_item<2> it) SYCL_ESIMD_FUNCTION {
+        slm_init<2 * WEIGHTS>();
+        const int member = it.get_local_id(1);
+        if (it.get_group(0) > 0) {
+            const int token = (int) it.get_group(0) - 1;
+            if (member < n_blocks) {
+                simd<float, QK_K> v = load_block(x.row(token, 0) + member * QK_K);
+                if (scale != nullptr) {
+                    simd<float, QK_K> products = v * load_block(scale + member * QK_K);
+                    block_store<float, 1>(&table->scale[member][token], simd<float, 1>(reduce<float>(products, std::plus<>{})));
+                }
+                pack(v, packed + token * n_blocks + member);
             }
-            pack(v, packed + token * n_blocks + column);
+            return;
         }
+
+        const bool has_router = router.logits != nullptr;
+        if (has_router) {
+            if (member < ids.n_tokens) {
+                route(router, member, ids.n_used, member * ROW, WEIGHTS + member * ROW);
+            }
+            barrier();
+        }
+        if (member >= TEAM) {
+            return;
+        }
+        simd<int32_t, MAX_PAIRS> expert;
+        simd<float, MAX_PAIRS>   weight;
+        repeat<2>([&](auto value) SYCL_ESIMD_FUNCTION {
+            constexpr int        FIRST = value * 32;
+            simd<uint32_t, 32>   pair(FIRST, 1), token = token_of(pair), slot = pair - token * (uint32_t) ids.n_used;
+            const simd_mask<32>  used = pair < (uint32_t) ids.n_pairs();
+            simd<int32_t, 32>    e    = -1;
+            simd<float, 32>      w    = 0.0f;
+            if (has_router) {
+                simd<uint32_t, 32> at = token * ROW + slot * 4u;
+                e = slm_gather<int32_t, 32>(at, used, e);
+                w = slm_gather<float, 32>(simd<uint32_t, 32>(at + WEIGHTS), used, w);
+            } else {
+                e = gather<int32_t, 32>(ids.data, simd<uint32_t, 32>(token * (uint32_t) ids.stride + slot * 4u), used, e);
+                w = gather<float, 32>(weights, simd<uint32_t, 32>(pair * 4u), used, w);
+            }
+            expert.template select<32, 1>(FIRST) = e;
+            weight.template select<32, 1>(FIRST) = w;
+        });
+        if (member == 0) {
+            block_store<int32_t, MAX_PAIRS>(table->expert, expert);
+            block_store<float, MAX_PAIRS>(table->weight, weight);
+        }
+        simd<uint8_t, PART * MAX_CHUNK> chunks;
+        repeat<PART>([&](auto value) SYCL_ESIMD_FUNCTION {
+            constexpr int K = value;
+            chunks.template select<MAX_CHUNK, 1>(K * MAX_CHUNK) = chunk_from(expert, member * PART + K);
+        });
+        block_store<uint32_t, PART * MAX_CHUNK / 4>(reinterpret_cast<uint32_t *>(table->pair[member * PART]), chunks.template bit_cast_view<uint32_t>());
     });
 }
 

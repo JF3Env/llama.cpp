@@ -60,7 +60,7 @@ template <int T, typename matrix_t> static void mul_mat(sycl::queue & q, int n_i
     }
 }
 
-bool ggml_sycl_mul_mat_dense(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+bool ggml_sycl_mul_mat_dense(ggml_backend_sycl_context & ctx, const ggml_tensor * dst) {
     const ggml_tensor * w     = dst->src[0];
     const ggml_tensor * x     = dst->src[1];
     const auto *        extra = static_cast<const ggml_tensor_extra_gpu *>(w->extra);
@@ -83,7 +83,7 @@ bool ggml_sycl_can_mul_mat_dense(const ggml_backend_sycl_context &, const ggml_t
     return false;
 }
 
-bool ggml_sycl_mul_mat_dense(ggml_backend_sycl_context &, ggml_tensor *) {
+bool ggml_sycl_mul_mat_dense(ggml_backend_sycl_context &, const ggml_tensor *) {
     return false;
 }
 
