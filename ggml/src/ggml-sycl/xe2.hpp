@@ -64,35 +64,41 @@ template <int N, typename T = float> static ESIMD_INLINE simd<T, N> load_slm(int
     return v;
 }
 
+// A barrier for data in the local memory. barrier() of ESIMD also waits for all loads and stores of the thread in the global memory.
+static ESIMD_INLINE void team_barrier() {
+    fence<memory_kind::local, fence_flush_op::none, fence_scope::group>();
+    __esimd_barrier();
+}
+
 // the sums over SIZE neighbours, SIZE is a power of 2
-template <int COUNT, int SIZE> static ESIMD_INLINE simd<float, COUNT> sum_neighbours(simd<float, COUNT * SIZE> v) {
+template <int COUNT, int SIZE, typename T = float> static ESIMD_INLINE simd<T, COUNT> sum_neighbours(simd<T, COUNT * SIZE> v) {
     if constexpr (SIZE == 1) {
         return v;
     } else if constexpr (COUNT * SIZE == 2) {
         return v.template select<1, 1>(0) + v.template select<1, 1>(1);
     } else {
         constexpr int HALF = COUNT * SIZE / 2;
-        return sum_neighbours<COUNT, SIZE / 2>(simd<float, HALF>(v.template select<HALF, 2>(0) + v.template select<HALF, 2>(1)));
+        return sum_neighbours<COUNT, SIZE / 2, T>(simd<T, HALF>(v.template select<HALF, 2>(0) + v.template select<HALF, 2>(1)));
     }
 }
 
 // the sum of COUNT rows of N values, COUNT is a power of 2
-template <int COUNT, int N> static ESIMD_INLINE simd<float, N> sum_rows(simd<float, COUNT * N> v) {
+template <int COUNT, int N, typename T = float> static ESIMD_INLINE simd<T, N> sum_rows(simd<T, COUNT * N> v) {
     if constexpr (COUNT == 1) {
         return v;
     } else {
         constexpr int HALF = COUNT * N / 2;
-        return sum_rows<COUNT / 2, N>(simd<float, HALF>(v.template select<HALF, 1>(0) + v.template select<HALF, 1>(HALF)));
+        return sum_rows<COUNT / 2, N, T>(simd<T, HALF>(v.template select<HALF, 1>(0) + v.template select<HALF, 1>(HALF)));
     }
 }
 
 // the maxima of COUNT rows of N values, COUNT is a power of 2
-template <int COUNT, int N> static ESIMD_INLINE simd<float, N> max_rows(simd<float, COUNT * N> v) {
+template <int COUNT, int N, typename T = float> static ESIMD_INLINE simd<T, N> max_rows(simd<T, COUNT * N> v) {
     if constexpr (COUNT == 1) {
         return v;
     } else {
         constexpr int HALF = COUNT * N / 2;
-        return max_rows<COUNT / 2, N>(max<float>(simd<float, HALF>(v.template select<HALF, 1>(0)), simd<float, HALF>(v.template select<HALF, 1>(HALF))));
+        return max_rows<COUNT / 2, N, T>(max<T>(simd<T, HALF>(v.template select<HALF, 1>(0)), simd<T, HALF>(v.template select<HALF, 1>(HALF))));
     }
 }
 

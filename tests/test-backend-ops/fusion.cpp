@@ -2039,6 +2039,143 @@ struct test_shexp_gate_add : public test_case {
     }
 };
 
+// QSA of a few tokens: LIGHTNING_INDEXER with ranges of visible blocks -> TOP_K -> the cells of the best blocks and their mask
+struct test_block_select : public test_case {
+    const int64_t n_blocks;
+    const int64_t n_tokens;
+    const int64_t n_best;
+    const bool    all; // no token sees more than n_best blocks
+
+    static constexpr int64_t DIM   = 128;
+    static constexpr int64_t HEADS = 4;
+    static constexpr int64_t CELLS = 4; // of a block
+    static constexpr int64_t EXTRA = 3;
+
+    std::vector<ggml_tensor *> verify;
+
+    test_block_select(int64_t n_blocks, int64_t n_tokens, int64_t n_best = 512, bool all = false)
+        : n_blocks(n_blocks), n_tokens(n_tokens), n_best(n_best), all(all) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "BLOCK_SELECT";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_blocks, n_tokens, n_best, all);
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    double max_nmse_err() override { return 0.0; }
+
+    // the harness checks the -inf pattern
+    double err(const float * a, const float * b, size_t n) override {
+        double result = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            if (std::isfinite(a[i]) && std::isfinite(b[i])) {
+                result = std::max(result, (double) fabsf(a[i] - b[i]));
+            }
+        }
+        return result;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q       = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, DIM, HEADS, n_tokens);
+        ggml_tensor * keys    = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, DIM, 1, n_blocks);
+        ggml_tensor * weight  = ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, HEADS, n_tokens), 1.0f / sqrtf(DIM));
+        ggml_tensor * visible = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, n_tokens);
+        ggml_tensor * extra   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, EXTRA, n_tokens);
+        ggml_set_name(q, "q");
+        ggml_set_name(keys, "keys");
+        ggml_set_name(visible, "visible");
+        ggml_set_name(extra, "extra");
+
+        ggml_tensor * score = ggml_lightning_indexer(ctx, q, keys, weight, visible);
+        ggml_tensor * top_k = ggml_top_k(ctx, score, n_best);
+
+        verify.clear();
+        for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_I32 }) {
+            ggml_tensor * args[] = { top_k, score, nullptr, extra };
+            ggml_tensor * out    = ggml_custom_4d(ctx, type, GGML_PAD(n_best*CELLS + EXTRA, 256), n_tokens, 1, 1, args, 4, nullptr, GGML_N_TASKS_MAX,
+                    const_cast<char *>("ggml_internal_top_k_rows"));
+            const int32_t params[3] = { (int32_t) n_cells(), 1, (int32_t) CELLS };
+            memcpy(&out->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
+            verify.push_back(out);
+        }
+
+        // the first list has no reader before the second one, so they are neighbours in the graph as in the model
+        ggml_tensor * out = ggml_add(ctx, verify[0], ggml_cast(ctx, ggml_cast(ctx, verify[1], GGML_TYPE_F32), GGML_TYPE_F16));
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    // the last block is not complete
+    int64_t n_cells() const { return n_blocks*CELLS - 1; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(0x5153);
+        std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+
+        std::vector<float> direction(DIM);
+        for (float & v : direction) {
+            v = uniform(rng) - 0.5f;
+        }
+        const auto along = [&](float length) {
+            std::vector<float> v(DIM);
+            for (int64_t i = 0; i < DIM; ++i) {
+                v[i] = length*direction[i] + 0.01f*(uniform(rng) - 0.5f);
+            }
+            return v;
+        };
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
+            const size_t row_size = t->nb[1];
+            if (strcmp(t->name, "q") == 0) {
+                for (int64_t i = 0; i < HEADS*n_tokens; ++i) {
+                    // one head of each token looks the other way
+                    const std::vector<float> v = along((i % HEADS == i / HEADS % HEADS ? -1.0f : 1.0f)*(0.5f + uniform(rng)));
+                    ggml_backend_tensor_set(t, v.data(), i*row_size, row_size);
+                }
+            } else if (strcmp(t->name, "keys") == 0) {
+                // the best blocks are larger by a clear gap, so that rounding does not change the selection
+                std::vector<int64_t> order(n_blocks - 2*n_tokens);
+                std::iota(order.begin(), order.end(), n_tokens);
+                std::shuffle(order.begin(), order.end(), rng);
+                std::vector<bool> is_best(n_blocks);
+                for (int64_t i = 0; i < std::min<int64_t>(n_best, order.size()); ++i) {
+                    is_best[order[i]] = true;
+                }
+                std::vector<uint8_t> data(ggml_nbytes(t));
+                for (int64_t b = 0; b < n_blocks; ++b) {
+                    const std::vector<float> v = along((is_best[b] ? 2.0f : 0.5f) + 0.5f*uniform(rng));
+                    ggml_quantize_chunk(t->type, v.data(), data.data() + b*t->nb[2], 0, 1, DIM, nullptr);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size());
+            } else if (strcmp(t->name, "visible") == 0) {
+                std::vector<int32_t> data;
+                for (int64_t i = 0; i < n_tokens; ++i) {
+                    data.push_back(all ? 0 : i);
+                    data.push_back(all ? std::min(n_best, n_blocks) - 100*i : n_blocks - i);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "extra") == 0) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (int32_t & c : data) {
+                    c = rng() % 3 == 0 ? (int32_t) n_cells() : (int32_t) (rng() % n_cells());
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_SSM_CONV + GGML_OP_ADD (channel-wise bias, optional) + GGML_OP_UNARY(SILU) (fused operation)
 struct test_ssm_conv_bias_silu : public test_case {
     const ggml_type type;
@@ -5093,6 +5230,15 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_hadamard_set_rows(GGML_TYPE_Q8_0,  64, 1, n_tokens));
         test_cases.emplace_back(new test_hadamard_set_rows(GGML_TYPE_F16,  128, 2, n_tokens));
     }
+    for (int64_t n_blocks : { 2048, 104448 }) {
+        for (int64_t n_tokens = 1; n_tokens <= 9; ++n_tokens) {
+            test_cases.emplace_back(new test_block_select(n_blocks, n_tokens));
+        }
+        test_cases.emplace_back(new test_block_select(n_blocks, 1, 64));
+        test_cases.emplace_back(new test_block_select(n_blocks, 2, 100));
+        test_cases.emplace_back(new test_block_select(n_blocks, 5, 512, true));
+    }
+    test_cases.emplace_back(new test_block_select(262144, 2));
     for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
         for (int64_t n_new : { 1, 5 }) {
             for (int mode : { GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX }) {

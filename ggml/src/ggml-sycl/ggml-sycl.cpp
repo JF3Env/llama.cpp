@@ -65,6 +65,7 @@
 #include "ggml-sycl/add-id.hpp"
 #include "ggml-sycl/backend.hpp"
 #include "ggml-sycl/binbcast.hpp"
+#include "ggml-sycl/block-select.hpp"
 #include "ggml-sycl/common.hpp"
 #include "ggml-sycl/delta-net.hpp"
 #include "ggml-sycl/dense.hpp"
@@ -8174,6 +8175,12 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                     return;
                 }
             }
+            if (cur_node->op == GGML_OP_LIGHTNING_INDEXER) {
+                if (const int n = ggml_sycl_try_fuse_block_select(*sycl_ctx, cgraph, idx)) {
+                    idx += n - 1;
+                    return;
+                }
+            }
             if (cur_node->op == GGML_OP_CUSTOM) {
                 if (const int tkr_skip = ggml_sycl_try_fuse_top_k_rows_pair(*sycl_ctx, cgraph, idx)) {
                     idx += tkr_skip;
@@ -8793,6 +8800,11 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
             }
         }
         if (g_ggml_sycl_enable_fusion && cgraph->nodes[i]->op == GGML_OP_LIGHTNING_INDEXER) {
+            if (const int n = ggml_sycl_match_block_select(ctx, cgraph, i)) {
+                add_alloc_deps(i, i + n - 1);
+                i += n - 1;
+                continue;
+            }
             ggml_sycl_gather_get_rows_lightning_indexer(cgraph, i, params);
         }
         if (g_ggml_sycl_enable_fusion && cgraph->nodes[i]->op == GGML_OP_GET_ROWS) {
