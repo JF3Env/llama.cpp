@@ -482,7 +482,7 @@ struct ggml_tensor_extra_gpu {
   dpct::event_ptr events[GGML_SYCL_MAX_DEVICES]
                         [GGML_SYCL_MAX_STREAMS]; // events for synchronizing multiple GPUs
   optimize_feature optimized_feature;
-  void * sketch = nullptr; // of an output matrix (output-search.hpp), the buffer frees it
+  void * copy = nullptr; // another form of the data that some kernels read: the sketch of an output matrix (output-search.hpp)
 };
 
 extern int g_ggml_sycl_use_level_zero_api;

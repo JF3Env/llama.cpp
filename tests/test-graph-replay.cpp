@@ -1,6 +1,6 @@
 // Backends can keep the launches of a graph and run them again (command graphs of SYCL, CUDA graphs). These tests compute a graph
 // until its launches are kept, then change something that the graph itself does not show: another graph uses the same weight, or
-// needs more memory in the backend, or a weight is freed and another one gets its address. Each run must still be right.
+// needs more memory in the backend, a weight is freed and another one gets its address, or a weight gets new data. Each run must still be right.
 
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -48,17 +48,23 @@ struct weight {
     ggml_tensor *           on[2];
 
     weight(const backends & b, ggml_type type, int64_t n_in, int64_t n_out, int64_t n_expert = 1) {
-        std::mt19937               rng(n_in + n_out);
-        const std::vector<float>   data = random_floats(rng, n_in * n_out * n_expert);
-        const std::vector<float>   importance(n_in, 1.0f);
-        std::vector<uint8_t>       packed(ggml_row_size(type, n_in) * n_out * n_expert);
-        ggml_quantize_chunk(type, data.data(), packed.data(), 0, n_out * n_expert, n_in, importance.data());
-
         for (const side s : { DEVICE, CPU }) {
             ctx[s] = new_context();
             on[s]  = ggml_new_tensor_3d(ctx[s].get(), type, n_in, n_out, n_expert);
             buf[s].reset(ggml_backend_alloc_ctx_tensors(ctx[s].get(), b.on[s].get()));
             ggml_backend_buffer_set_usage(buf[s].get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        }
+        fill(n_in + n_out);
+    }
+
+    void fill(uint32_t seed) {
+        const ggml_tensor *      t = on[CPU];
+        std::mt19937             rng(seed);
+        const std::vector<float> data = random_floats(rng, ggml_nelements(t));
+        const std::vector<float> importance(t->ne[0], 1.0f);
+        std::vector<uint8_t>     packed(ggml_nbytes(t));
+        ggml_quantize_chunk(t->type, data.data(), packed.data(), 0, ggml_nrows(t), t->ne[0], importance.data());
+        for (const side s : { DEVICE, CPU }) {
             ggml_backend_tensor_set(on[s], packed.data(), 0, packed.size());
         }
     }
@@ -183,7 +189,7 @@ struct graph {
 struct weight_with_graphs {
     static constexpr int N_EXPERT = 8;
 
-    const weight w;
+    weight       w;
     const bool   experts;
     graph        many;
     graph        few;
@@ -217,6 +223,41 @@ static result test_weight_at_a_freed_address(const backends & b, ggml_type type)
     for (int i = 0; i < 3; ++i) {
         weight_with_graphs g(b, type, false);
         if (!g.many.run("many") || !g.few.run("few") || !g.many.run("many")) {
+            return FAIL;
+        }
+    }
+    return OK;
+}
+
+// Nothing that a backend has made of the old data of a weight can be used for the new data.
+static result test_new_data_in_a_weight(const backends & b, ggml_type type, bool experts) {
+    weight_with_graphs g(b, type, experts);
+    if (!g.supported()) {
+        return NOT_SUPPORTED;
+    }
+    for (const uint32_t seed : { 1, 2, 3 }) {
+        g.w.fill(seed);
+        if (!g.few.run("few") || !g.many.run("many")) {
+            return FAIL;
+        }
+    }
+    return OK;
+}
+
+// The best output for a row of the output matrix is this row. A backend can keep a sketch of the matrix to find it.
+static result test_new_data_in_the_output_matrix(const backends & b) {
+    constexpr int n_vocab = 8192;
+    weight        w(b, GGML_TYPE_Q6_K, 2048, n_vocab);
+    graph         best(b, [&](ggml_context * ctx, graph::inputs & in) {
+        ggml_tensor * rows = ggml_get_rows(ctx, w.on[in.on], in.picks(8, 1, n_vocab));
+        return ggml_argmax(ctx, ggml_mul_mat(ctx, w.on[in.on], rows));
+    });
+    if (!best.supported) {
+        return NOT_SUPPORTED;
+    }
+    for (const uint32_t seed : { 1, 2, 3 }) {
+        w.fill(seed);
+        if (!best.run("best")) {
             return FAIL;
         }
     }
@@ -312,8 +353,10 @@ static bool test_device(ggml_backend_dev_t dev) {
                 check(std::string("weight of two graphs, ") + ggml_type_name(type) + (experts ? ", experts" : "") + (many_first ? ", many tokens first" : ""),
                       test_weight_of_two_graphs(b, type, experts, many_first));
             }
+            check(std::string("new data in a weight, ") + ggml_type_name(type) + (experts ? ", experts" : ""), test_new_data_in_a_weight(b, type, experts));
         }
     }
+    check("new data in the output matrix", test_new_data_in_the_output_matrix(b));
     check("memory of a larger graph", test_memory_of_a_larger_graph(b));
     check("weight at a freed address", test_weight_at_a_freed_address(b, GGML_TYPE_Q8_0));
     check("many graphs", test_many_graphs(b));

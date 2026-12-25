@@ -76,7 +76,7 @@ static bool make_sketch(ggml_backend_sycl_context & ctx, ggml_tensor * logits) {
     const ggml_tensor * w     = logits->src[0];
     auto *              extra = static_cast<ggml_tensor_extra_gpu *>(w->extra);
     sycl::queue &       q     = *ctx.stream();
-    if (extra == nullptr || extra->sketch != nullptr) {
+    if (extra == nullptr || extra->copy != nullptr) {
         return extra != nullptr;
     }
     if (q.ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording) {
@@ -116,7 +116,7 @@ static bool make_sketch(ggml_backend_sycl_context & ctx, ggml_tensor * logits) {
     launch_sketch(q, m, s);
     q.wait();
     ggml_sycl_free_device(temp, q);
-    extra->sketch = memory;
+    extra->copy = memory;
     return true;
 }
 
@@ -144,7 +144,7 @@ int ggml_sycl_try_fuse_output_search(ggml_backend_sycl_context & ctx, const ggml
 
     sycl::queue &     q = *ctx.stream();
     const int         k = s.k(), n_rows = w->ne[1], n_tokens = x->ne[1];
-    const sketch      of_rows(static_cast<const ggml_tensor_extra_gpu *>(w->extra)->sketch, n_rows);
+    const sketch      of_rows(static_cast<const ggml_tensor_extra_gpu *>(w->extra)->copy, n_rows);
     const q6_k_matrix m(w->data, n_rows);
 
     ggml_sycl_pool_alloc<uint8_t> memory(ctx.pool(), workspace::bytes(n_rows, std::min(n_tokens, TOKENS)));

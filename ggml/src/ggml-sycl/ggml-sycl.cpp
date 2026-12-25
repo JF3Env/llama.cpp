@@ -873,7 +873,7 @@ struct ggml_backend_sycl_buffer_context {
 
         //release extra used by tensors
         for (ggml_tensor_extra_gpu * extra : tensor_extras) {
-            ggml_sycl_free_device(extra->sketch, *stream);
+            ggml_sycl_free_device(extra->copy, *stream);
             release_extra_gpu(extra);
         }
 
@@ -887,6 +887,26 @@ static const char * ggml_backend_sycl_buffer_type_get_name(ggml_backend_buffer_t
 
 static bool ggml_backend_buffer_is_sycl(ggml_backend_buffer_t buffer) {
     return buffer->buft->iface.get_name == ggml_backend_sycl_buffer_type_get_name;
+}
+
+// New data comes in the layout of the file, so nothing that was made of the old data can stay
+static void ggml_sycl_forget_layout(const ggml_tensor * tensor, size_t size) {
+    const ggml_tensor * w     = tensor->view_src != nullptr ? tensor->view_src : tensor;
+    auto *              extra = static_cast<ggml_tensor_extra_gpu *>(w->extra);
+    if (extra == nullptr) {
+        return;
+    }
+    const optimize_feature & has = extra->optimized_feature;
+    if (!has.reorder && !has.tiles && extra->copy == nullptr) {
+        return;
+    }
+    GGML_ASSERT(((!has.reorder && !has.tiles) || size == ggml_nbytes(w)) && "a part of a weight in another layout cannot be replaced");
+    sycl::queue & q = *static_cast<ggml_backend_sycl_buffer_context *>(w->buffer->context)->stream;
+    q.wait();
+    ggml_sycl_free_device(extra->copy, q);
+    extra->copy              = nullptr;
+    extra->optimized_feature = {};
+    ++g_ggml_sycl_layout_changes;
 }
 
 static void
@@ -990,6 +1010,7 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
     GGML_SYCL_DEBUG(" size=%zu offset=%zu\n", size, offset);
     ggml_backend_sycl_buffer_context * ctx = ( ggml_backend_sycl_buffer_context *)buffer->context;
     ggml_sycl_set_device(ctx->device);
+    ggml_sycl_forget_layout(tensor, size);
 
     // copy through pinned memory so the device never reads mmap()ed pages directly
     // chunks pipeline on the in-order compute queue, so no drain per tensor is needed
@@ -1043,6 +1064,7 @@ static void ggml_backend_sycl_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_backend_sycl_buffer_context * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
     const char * src = (const char *) data;
     ggml_sycl_set_device(ctx->device);
+    ggml_sycl_forget_layout(tensor, size * n_copies);
 
     if (stride_tensor != size || size > ctx->staging_slot_size || !ggml_sycl_buffer_init_staging(ctx)) {
         // dst rows not contiguous, row larger than a staging slot, or no staging: same as the generic fallback
@@ -1249,6 +1271,7 @@ ggml_backend_sycl_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
         SYCL_CHECK(CHECK_TRY_ERROR(
             dpct::dev_mgr::instance().get_device(src_ctx->device).queues_wait_and_throw()));
         ggml_sycl_set_device(dst_ctx->device);
+        ggml_sycl_forget_layout(dst, ggml_nbytes(dst));
         /*
         DPCT1009:199: SYCL uses exceptions to report errors and does not use the
         error codes. The original code was commented out and a warning string
@@ -1331,6 +1354,7 @@ static void ggml_backend_sycl_buffer_memset_tensor(ggml_backend_buffer_t buffer,
     if (tensor->data == nullptr) {
         GGML_ABORT("Error: Tensor data pointer is null.\n");
     }
+    ggml_sycl_forget_layout(tensor, size);
     void * target_ptr = static_cast<char *>(tensor->data) + offset;
     SYCL_CHECK(CHECK_TRY_ERROR((*stream).memset(target_ptr, value, size)));
     SYCL_CHECK(CHECK_TRY_ERROR((*stream).wait()));
@@ -7645,6 +7669,7 @@ static void ggml_backend_sycl_set_tensor_async(ggml_backend_t backend,
     if (size == 0) {
         return;
     }
+    ggml_sycl_forget_layout(tensor, size);
     const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
     char * const dst_ptr = (char *) tensor->data + offset;
     if (size <= ggml_backend_sycl_context::set_async_slot_size) {
