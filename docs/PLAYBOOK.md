@@ -4,7 +4,7 @@ This is the path taken to speed up Qwen4-35B-A3B on an Intel Arc Pro B70 with th
 
 Measured results with their files are in [bibliography/STATUS.md](bibliography/STATUS.md). This file repeats only the numbers that teach something. Literature and derivations are in the [bibliography](BIBLIOGRAPHY.md).
 
-Last update: 2026-12-24.
+Last update: 2026-12-25.
 
 ## The recipe in short
 
@@ -17,6 +17,60 @@ Last update: 2026-12-24.
 7. If it waits, repair the host side first. If it works, take the kernels in the order of their total time.
 8. Change one thing. Measure it in alternating sessions. Write the result into STATUS.md, also when it failed.
 9. When the largest item is gone, start again at step 5.
+10. Before anybody uses the build, run the [fixed steps before a release](#before-a-release): replayed graphs, and a conversation up to the full context.
+
+## Speed trail
+
+UD-Q4_K_XL on one Arc Pro B70, a server with `-c 409600`, the DFlash-2 drafter in Q8_0, one request at a time. The speed is the mean of prose, code and math. "Short" in the column of the context means a prompt of up to 8,135 characters, about 2,000 tokens, and an answer of up to 512 tokens, at temperature 0. The typical prompt is much shorter: the middle ones have 1,000 to 1,400 characters for prose, 370 to 720 for code and 73 for math. The run with 10 x 1 and a part of the run with 16 x 1 use prompts of up to 14,164 characters. **Since 2026-12-25, 11:00 the reference is a context of 400,000 tokens**, because that is where the model is used. These rows have the same questions behind a conversation of 400,000 tokens of source files. The column "before" has the older build of the same run. Compare only inside a row: the prompts changed between the runs, and the build with the expert tiles gave 231.7 tok/s with 4 prompts per category and 216.6 tok/s with 8.
+
+| Date, time | Commit | What changed | tok/s | ms per round | Tokens per round | Context | Before: tok/s, ms per round | Prompts per category x blocks |
+|---|---|---|---|---|---|---|---|---|
+| 12-24 00:48 | `3703f5830` (`w09`) | the start. A part of the embedding table came from the disk. Prose and code only | 114.5 | 28.884 | 2.88 | short | - | 4 x 2 |
+| 12-24 01:19 | same | the table is in memory (`-lzm off`) | 174.1 | 23.010 | 3.29 | short | 144.1, 28.65 with the table on the disk | 2 x 2, 384 tokens |
+| 12-24 02:18 | not committed in this form | one top-k node for all rows, the table in host memory of SYCL, V2 adapter | 187.2 | 20.867 | 3.20 | short | 156.0, 27.033, with stalls | 4 x 3 |
+| 12-24 05:27 | `7f07e4d7e` | fusions check that their inputs are still in memory. It repairs wrong results | 190.6 | 20.781 | 3.19 | short | 191.0, 20.726 | 4 x 2 |
+| 12-24 06:04 | `ec52573b2` | the CPU gathers the rows of the embedding table | 196.3 | 20.206 | 3.19 | short | 190.8, 20.753 | 4 x 2 |
+| 12-24 06:28 | drafter file | Prexon v9 | 187.6 | 20.177 | 3.20 | short | 184.3, 20.182 | 16 x 1 |
+| 12-24 08:06 | `28e44a5e0` | experts in tiles | 231.7 | 17.401 | 3.28 | short | 195.4, 20.231 | 4 x 3 |
+| 12-24 09:08 | `189a2584a` | dense kernel in FP32. A smaller error, not a shorter time | 216.7 | 17.477 | 3.17 | short | 216.6, 17.316 | 8 x 2 |
+| 12-24 09:08 | same, `--spec-draft-vocab 0` | the drafter scores all tokens | 235.0 | 18.784 | 3.52 | short | 216.7, 17.477 | 8 x 2 |
+| 12-24 15:17 | `15d5f9c1a` | output heads in two stages | 266.4 | 16.403 | 3.46 | short | 230.1, 18.786 | 8 x 2 |
+| 12-24 17:34 | `8f065afb7`, `--spec-draft-p-path 0.25` | drafts end by the probability of their path | 277.5 | 14.260 | 3.36 | short | 271.8, 16.194 | 8 x 2 |
+| 12-24 18:28 | `849ab9299` | shared expert in the launches of the other ones | 288.6 | 13.764 | 3.41 | short | 269.7, 14.402, with page faults | 8 x 2 |
+| 12-24 19:10 | `8de14c456` | delta net in one launch | 297.9 | 13.379 | 3.39 | short | 286.7, 13.786 | 8 x 2 |
+| 12-24 19:44 | `faaf21b98`, `040eb8359` | one block selection for all layers, recordings found by all nodes | 309.1 | 12.888 | 3.39 | short | 298.0, 13.375 | 8 x 2 |
+| 12-24 19:44 | `ae1072d21`, `66b0ee4f6` | graphs and samplers that stay | 326.8 | 12.232 | 3.39 | short | 309.1, 12.888 | 8 x 2 |
+| 12-24 20:23 | `cc9859578` | few graph shapes | 324.8 | 12.273 | 3.39 | short | 326.8, 12.228 | 8 x 2 |
+| 12-24 20:56 | `7f65744da` | attention for up to 8 tokens | 340.3 | 11.909 | 3.43 | short | 327.3, 12.216 | 8 x 2 |
+| 12-24 23:44 | `8e09d4470`, `bd70d5f36`, `c0278f8c2` | repairs of recorded graphs. Not measured alone with short contexts. The numbers are from the use by one person, temperature 1.0, 47 requests | 193.7 | 18.08 | 3.50 | 275k to 360k | - | - |
+| 12-25 03:34 | `0ab2fd02c` to `60cc886fa` | lists of cells for each token, table of pooled keys, block selection in two launches. Made for long contexts, a step back for short ones | 329.4 | 12.105 | 3.39 | short | 339.6, 11.934 (`7f65744da`) | 8 x 2 |
+| 12-25 05:06 | `1e3b6fe10`, `ee68f90b7` | attention of a few tokens split over all cores | 333.8 | 11.877 | 3.39 | short | 339.9, 11.923 (`7f65744da`) | 8 x 2 |
+| 12-25 06:50 | `ee8ee409a`, `595cb02d8` | kernels for each number of tokens, hyper-connections in two launches | 357.1 | 11.278 | 3.42 | short | 333.9, 11.874 | 8 x 2 |
+| 12-25 07:36 | `25cea6ce3`, `1c1fdf2f1`, `a29b47f16` | experts chosen in the first launch of the expert block, tensors aligned to 256 bytes, more threads for the dense matrices | 365.8 | 10.957 | 3.43 | short | 357.5, 11.269 | 8 x 2 |
+| 12-25 08:14 | `c2ca5621e`, `88924b79e`, `fc780dbb6` in a first form | matrices with the same inputs in one launch, all heads of an attention in one launch | 369.3 | 10.694 | 3.36 | short | 366.0, 10.950 | 8 x 2 |
+| 12-25 08:29 | the same build | 60 other requests | 378.9 | 10.919 | 3.63 | short | 369.6, 11.143 | 10 x 1 |
+| 12-25 10:44 | `bd70d5f36`, the build of the service since 12-24 | reference behind a long context | 237.8 | 15.951 | 3.34 | 400,000 | - | 8 x 1 |
+| 12-25 10:44 | `a29b47f16` | everything up to 07:36 | 324.0 | 11.678 | 3.21 | 400,000 | 237.8, 15.951 | 8 x 1 |
+| 12-25 10:44 | `fc780dbb6` | the joined launches, and arguments with constant indices | 340.3 | 11.337 | 3.29 | 400,000 | 237.8, 15.951 and 324.0, 11.678 | 8 x 1 |
+
+- Look at the ms per round first. The tokens per round move by 2% with the text alone: the last two builds have the same drafter and gave 3.43 and 3.36 in one run and 3.63 and 3.63 in the next one.
+- The step back of 03:34 was seen only because an old build ran next to the new one. The gain for long contexts was large, and nobody expected a loss for short ones.
+- A context of 400,000 tokens now costs 0.6 ms per round and 8% of the speed (11.337 against 10.694 ms). With the build of the evening of 2026-12-24 it was 4.0 ms (15.951 against 11.909). The build of the service needs 40.7% more time per round than the newest one, and reads the context at 1,955 to 1,993 tok/s instead of 2,023 to 2,033.
+- By kind of text behind 400,000 tokens: prose 221.6, code 370.2 and math 429.1 tok/s with `fc780dbb6`, and 161.9, 253.3 and 298.2 with the build of the service.
+- Not measured yet: the divergence of the new builds from the reference, a conversation that grows above 400,500 tokens or takes turns, and `fc780dbb6` with short prompts. The rows of 08:14 and 08:29 used its launches without the last change of their arguments.
+
+What a long context costs is measured with whole batches without a drafter (random tokens, median ms, table in memory). The old build is the one that was in use on 2026-12-24:
+
+| Context | Build | 1 token | 2 tokens | 5 tokens | 8 tokens |
+|---|---|---|---|---|---|
+| 4k | old | 8.503 | 9.429 | 13.045 | 14.732 |
+| 4k | `ee68f90b7` | 7.893 | 8.966 | 12.174 | 13.654 |
+| 100k | old | 9.800 | 10.646 | 14.798 | 17.262 |
+| 100k | `ee68f90b7` | 7.995 | 9.068 | 12.337 | 13.804 |
+| 360k | old | 10.009 | 10.856 | 15.576 | 18.372 |
+| 360k | `ee68f90b7` | 8.162 | 9.266 | 12.552 | 14.037 |
+
+From 4k to 360k a batch of 8 became 3.64 ms longer with the old build and 0.38 ms with the new one. The table of all batch sizes is in [STATUS.md](bibliography/STATUS.md#batches-without-a-drafter).
 
 ## The path so far
 
@@ -34,10 +88,15 @@ Last update: 2026-12-24.
 | 2026-12-24, 17:30 to 18:30 | both faults repaired, whole test series passed; drafts that end by the probability of their path, and MTP, in one run; replay with a time model fitted to that run | texts repeat with and without a drafter. 271.8 tok/s with full drafts, 277.5 with drafts that end early. More than half of that gain is lost, because graphs are built again whenever the length of the draft changes |
 | 2026-12-24, 18:00 to 19:10 | shared expert moved into the launches of the other experts; 32 kept graphs instead of 8; new kernels for the delta net and the hyper-connections, measured alone; survey of longer drafts and of training a drafter | 0.5 to 0.6 ms less per round, as calculated, and 288.6 tok/s. The kept graphs made the rounds longer, because none of them could be used again and more recordings had to be updated |
 | 2026-12-24, 19:10 to 21:10 | delta net in one launch; profile of the host thread; recordings of a graph found by all its nodes, one block selection for all sparse attention layers, graphs and samplers that stay over the requests; then few graph shapes, and an attention kernel that ignores empty cells | 13.8 to 11.9 ms per round and 340.3 tok/s. About half of it was work of the host, during which the card had nothing to do. No trace of the kernels had shown it |
+| 2026-12-24, 22:30 to 23:50 | the build crashed in real use, and once the drafter was dead. Three defects of recorded graphs found and repaired, two new tests | one conversation up to 403,449 tokens without a fault. No operator test had seen any of the three ([BIB-494](bibliography/BIB-494.md)) |
+| 2026-12-25, 00:00 to 05:10 | long contexts: a list of cells for each token, the pooled keys in a packed table, the block selection in two launches, the attention split over all cores | with 360k tokens a batch of 8 without a drafter takes 14.0 instead of 18.4 ms. Short contexts became 1.6% slower on the way, and the last step brought them back to 11.88 ms per round ([BIB-495](bibliography/BIB-495.md)) |
+| 2026-12-25, 05:10 to 08:00 | small launches: hyper-connections in two launches in place of three, the choice of the experts moved into the expert block, tensors at multiples of 256 bytes, enough threads for each matrix | 11.87 to 10.95 ms per round, 333.9 to 366.0 tok/s with short contexts |
+| 2026-12-25, 08:00 to 10:20 | time stamps inside of small launches; all matrices with the same inputs, and all heads of an attention, in one launch each | 10.95 to 10.69 ms per round, 369.3 tok/s with short contexts. A kernel that indexes its arguments at run time loses up to 2.5 us per launch ([rules](#7-rules-for-small-launches)) |
+| 2026-12-25, 10:20 to 11:20 | benchmark behind a conversation of 400,000 tokens, whose state is saved once and restored in each session; whole test series for the joined launches, then their commits | 340.3 tok/s and 11.34 ms per round there, against 237.8 and 15.95 for the build of the evening before |
 
 ## 1. Goal and rules
 
-The goal here is more than 400 tok/s in decode for UD-Q4_K_XL (24.7 GB) with a server that runs with `-c 409600`: one request at a time, short prompts, the mean over prose, code and math prompts. UD-IQ4_XS (20.5 GB) is the control.
+The goal here is more than 400 tok/s in decode for UD-Q4_K_XL (24.7 GB) with a server that runs with `-c 409600`: one request at a time, the mean over prose, code and math prompts. UD-IQ4_XS (20.5 GB) is the control. Until 2026-12-25 it was measured with short prompts. Since then the reference is a context of 400,000 tokens, and a speed with short prompts is only a second number.
 
 Rules that must not be traded for speed: native SYCL only, no weights with fewer bits, KV cache in Q8_0 or better, recurrent state in F32, no pruning of experts.
 
@@ -46,6 +105,7 @@ What does not count as progress:
 - Fewer registers, spills or launches, as long as no time goes with them.
 - A gain on a small test only. One candidate was faster on a slice of 4 layers and 7.9% slower on all 40 layers ([BIB-058](bibliography/BIB-058.md)).
 - A single run. The first run after a start can be far too slow: the same old build gave 184.5 tok/s in its first run and 258.8, 263.5 and 262.5 in the next three.
+- A speed without the length of its context. The 340 tok/s of this work were first quoted without it, and that was a mistake: they belong to short prompts. A user with 275k to 360k tokens of context got 193.7 tok/s with the repaired build. Write both numbers next to each other ([STATUS.md](bibliography/STATUS.md#long-contexts)).
 
 The opposite mistake is as easy. An old peak of 262 tok/s was called noise here, because a second run of the same configuration had given only 187.9. Four new runs of the old build showed that the peak is real and that the low value was the first, cold run. So repeat an old number before you reject it.
 
@@ -79,6 +139,7 @@ profiling/intel/spec_bench.py synth -m TARGET.gguf -d DRAFTER.gguf --variant 'on
 ```
 
 - `real` uses prose, code and math prompts. It gives the number that counts.
+- `real --context 400000` puts a conversation of 400,000 tokens of source files in front of each question. The first session reads it, which takes 200 s, and saves the state of the server (`--slot-save-path` and `/slots/0?action=save`, 5.4 GB for each thinking mode, in `profiling/intel/results/history`). Every later session restores the state in seconds. The state of a newer build could not be restored by the build of 2026-12-24. Such a build reads the whole context again in each session, and the script prints "cannot use".
 - `synth` accepts a fixed number of drafted tokens, so every variant does the same rounds. Its text soon repeats itself and hits the same experts and the same rows of the embedding table. Use it to compare the runtime, not to state a speed.
 
 Rules that came out of mistakes:
@@ -87,7 +148,7 @@ Rules that came out of mistakes:
 3. Compare variants block by block and give an interval, not only a mean.
 4. Look for time that does not belong to the code: disk reads, clock, memory temperature, other programs. The next section shows a case that made each round 25% longer. The column `other cores` of the benchmark must be near 0. Here it was never below 1.46, because of a [driver loop](bibliography/STATUS.md#a-driver-loop-keeps-the-host-busy).
 5. Say which prompts you used. Published lengths for the same kind of drafter are 5.4 to 5.8 tokens per round on GSM8K and 3.5 on the math prompts of SPEED-Bench.
-6. Make sure that the test takes the path of a user. A logit bias, and `ignore_eos` is one, turns the short sampling path off and copies 7.9 MB of logits in each round.
+6. Make sure that the test takes the path of a user. A logit bias, and `ignore_eos` is one, turns the short sampling path off and copies 7.9 MB of logits in each round. The tools of a coding agent do the same, because the server creates a grammar for them. All speeds of the benchmark up to 2026-12-25 were measured without tools. With them (`--tools`) the same 48 prompts behind 400,000 tokens ran at 291 instead of 346 tok/s, and with 5 verified rows a round took 14% longer ([DEF-038](DEFECTS.md)). So send what the real client sends: tools, temperature, thinking mode, and the length of its context.
 7. When a run stalls, record the whole system and not only the program: clock and power of the card, major page faults, swap, kernel workers, other processes. Full clock with low power means that the GPU waits.
 
 ### Benchmarks of the card and of one kernel
@@ -116,13 +177,23 @@ P=$(pgrep -f bin/llama-server | head -1)
 awk '{print $12}' /proc/$P/stat    # major page faults so far: read it before and after a request
 ```
 
-The count must not grow during decode. This table failed in three ways before it was right, and each way teaches something:
+The count must not grow during decode. This table failed in five ways before it was right, and each way teaches something:
 
 1. A mapped file. The kernel dropped its pages while the model was loaded, although memory was free. The first repair loaded the table early and turned off the batched prefetch. Nobody counted the faults afterwards, so nobody saw that most pages were gone again: 64 to 86 disk reads per round, 28.7 instead of 23.0 ms. The lost time was then explained with slow kernels. Check a fix by the condition that it should establish, here zero faults, and not only by one speed.
 2. `-lzm off` with the old code. The kernel swapped out parts of the server itself.
 3. Host memory of SYCL that the GPU reads. It is called pinned in many texts, but the xe driver does not pin it. The kernel moved the whole table to the swap space, and the GPU waited up to 20 s for it ([BIB-479](bibliography/BIB-479.md)).
+4. The mapped file locked with `mlock`. On this machine half of its pages had left the memory after 3 hours. Memory of the process itself (anonymous memory) stays when it is locked. So a service for this model needs `--load-mode mlock` together with `-lzm off`, and a limit for locked memory above the size of the table.
+5. `--load-mode mlock` without `--no-host`. The loader then puts the table into the host buffer of the card, which is memory of the driver again (see 3), and `mlock` reports success without locking anything. Prompts were read with 370 to 1,316 instead of about 2,400 tok/s, and all answers were right ([DEF-039](DEFECTS.md)).
 
-What works: the CPU copies the few rows of a batch (9 KB for 8 tokens) into an input tensor, and the table stays in the memory of the process. Test it with pressure: run the benchmark while another program takes most of the free memory. The time per round went from 38.8 to 21.0 ms in this test and from 20.75 to 20.21 ms without pressure.
+**Rule for the service:** start it with `--load-mode mlock --no-host -lzm off`. It counts as ready only after two checks, at each start:
+
+```sh
+grep VmLck /proc/$P/status         # 10.73 GiB (11250256 kB), not 0
+```
+
+Then read a prompt of at least 70,000 tokens and look at its speed. It must be above 2,000 tok/s, with a good start it was 2,376. A short prompt proves nothing: the wrong setting passed a test with 25 right answers and prompts up to 60,776 tokens, and the 1,093 to 1,316 tok/s in its log were seen but not questioned.
+
+What works: the CPU copies the few rows of a batch (9 KB for 8 tokens) into an input tensor, and the table stays in the memory of the process. Test it with pressure: run the benchmark while another program takes most of the free memory. The time per round went from 38.8 to 21.0 ms in this test and from 20.75 to 20.21 ms without pressure. A table that had left the memory cost 3.5 ms per round again on 2026-12-25: 18.5 instead of 15.0 ms.
 
 A count of zero is not a proof when the program prefetches the rows, because a page that is still being read counts as a minor fault. The ledger of the CUDA work already had the rule "always pass `-lzm off` for this model" ([DEF-013](defects/DEF-013.md)), and it was not carried over to the B70.
 
@@ -156,7 +227,7 @@ llama-perplexity -m TARGET.gguf -c 512 --chunks 16 -b 8 -ub 8 --kl-divergence --
 ```
 
 4. The random errors: `test-llama-archs` with a fixed seed, many times, with both Level Zero adapters. The V1 adapter shows races more often.
-5. A long context: hide several facts in about 395000 tokens and ask for them through `llama-server`.
+5. A long context: hide facts in about 400000 tokens and ask for them through `llama-server`. `profiling/intel/long_context.py` does this, see [before a release](#before-a-release).
 
 The file with the saved logits takes 3.8 GiB for 4 chunks of 4096 tokens. `llama-perplexity -c 409600` would need about 379 GiB of host memory, so test the long context through the server.
 
@@ -170,15 +241,51 @@ State on 2026-12-24, mean divergence with 16 chunks of 512 tokens (error of the 
 | commit `15d5f9c1a`, with the repaired window of the convolution | 0.0105 | 0.0093 |
 | with the kernels of the evening, commit `7f65744da` | 0.0088 | 0.0101 |
 
+These values do not test the sparse attention. It keeps 512 blocks of 4 cells for each token, so up to 2048 tokens of context it takes every block. The first value with a longer context is 0.008723 (same best token 95.92%) for a context of 4096, 2 chunks and batches of 512. `llama-perplexity` scores only the second half of a context, so there up to half of the blocks were left out. Not proven yet: contexts far above that, and real texts of the server judged by the FP32 file.
+
 So the tiles gave speed without a larger error, and the dense kernel lowers the error of the verify batches at the same speed. Such a change is worth keeping too, but call it a gain in quality. Step 1 failed from the expert tiles on and passes again since `7f8a44658`, with and without the drafter. The kernels that were joined in the evening did not make the verify batches worse.
 
-The test must take the path that the server takes. With a drafter, tokens stay pending and are replayed into the recurrent state by the next batch, and then other kernels run, such as the joined one of the delta net. `llama-perplexity` does this only if `n_rs_seq` is set, for example by a small library that is loaded in front of it. On this path, in batches of 8, the error fell from 0.0184 for the code before this work to 0.0102 for commit `15d5f9c1a` and 0.0085 with the kernels of the evening. Step 4: `test-llama-archs` passed 12 times with each adapter (commit `7f07e4d7e`, before the tiles). Step 5 is open. About 3% of the positions still have another best token than the reference, so do not write "KL = 0" or "lossless" about the output.
+The test must take the path that the server takes. With a drafter, tokens stay pending and are replayed into the recurrent state by the next batch, and then other kernels run, such as the joined one of the delta net. `llama-perplexity` does this only if `n_rs_seq` is set, for example by a small library that is loaded in front of it. On this path, in batches of 8, the error fell from 0.0184 for the code before this work to 0.0102 for commit `15d5f9c1a` and 0.0085 with the kernels of the evening. Step 4: `test-llama-archs` passed 12 times with each adapter (commit `7f07e4d7e`, before the tiles). Step 5 is done: one conversation up to 403,449 tokens, 91 of 91 answers right. About 3% of the positions still have another best token than the reference, so do not write "KL = 0" or "lossless" about the output.
 
 What step 1 taught here:
 - The benchmark had printed lines like "same text in 5 of 48 requests" for hours before anybody asked why. A comparison of two builds says nothing about the text as long as one build does not agree with itself.
 - One of the two faults gave wrong values: a state was overwritten while another thread could still read it. All operator tests passed with it, also when they were made to provoke it. Only the model showed it.
 - Equal texts count only for the path that they took. The builds before the tiles already contained this fault, and all of their 1034 pairs of texts were equal. But each of these runs had a drafter, and then the faulty kernel does not run. So repeat the test with and without a drafter.
 - Compare batches of 8 with batches of 512 first. It took one test to see that only long batches were affected ([BIB-481](bibliography/BIB-481.md)).
+
+### Before a release
+
+Test the state that builds up, not only operators: sizes that grow, layouts that change, freed memory, cancelled requests, conversations in turns. Three defects of recorded graphs passed every operator test on 2026-12-24, and two of them hit a user: one crashed the server, the other one stopped the drafter without a message. `test-backend-ops` computes each graph once, and a recording starts at the third run, so a series with `GGML_SYCL_ENABLE_GRAPH=1` never replays anything. The server tests had used at most 11k tokens, no cancelled request and no second conversation ([BIB-494](bibliography/BIB-494.md)).
+
+Two steps are fixed now, in addition to the five above:
+
+1. `tests/test-graph-replay` computes graphs until they are recorded, then changes what a graph does not show. 91 cases, 10 s. On the build before the repair 20 of 92 failed. A new kernel that takes memory outside of tensors, or a new layout of weights, needs a new case.
+2. `profiling/intel/long_context.py` grows a real conversation with source files up to the full context:
+
+```sh
+python3 -B profiling/intel/long_context.py --bin build/bin -m TARGET.gguf -d DRAFTER.gguf \
+    --text 'src/*.cpp' 'common/*.cpp' --steps 20000:300 900 40@2.5 b/12000 a/700+b/700 --until 400000
+```
+
+- A step is `[SESSION/]NEW[:GENERATED][@SECONDS]`: a request with `NEW` more tokens and an answer of `GENERATED` tokens. With `@SECONDS` the client closes the connection after that time, in the middle of the prompt or of the answer. Steps joined with `+` run at the same time. `--until N` repeats the steps until a conversation has `N` tokens.
+- Each part of the text hides a build number, and each question asks for one of them. The test fails on a crash, a hang, a fault of the GPU in the kernel log, a wrong answer or a dead drafter.
+- Run it once with one conversation up to the full context, once with two or three conversations in turns and at the same time, and once with the sampling settings of the service.
+- Results of the repaired build: 109 requests up to 403,449 tokens, 18 of them cancelled, 91 of 91 answers right. In turns at temperature 1.0: 163 of 163 right. In two other runs 4 of 41 answers were wrong at first, two of them because the question asked for a "release code" and the model refused to give one. So read each wrong answer before you blame a kernel.
+
+State of the steps for the builds of 2026-12-25:
+
+| Step | `595cb02d8` | `a29b47f16` | `fc780dbb6` |
+|---|---|---|---|
+| operator tests | 26767 of 26767 | 26795 of 26795 | 26886 of 26886 |
+| `test-llama-archs`, two runs with each adapter, one with recorded graphs | no failure | no failure | no failure |
+| sampler test | passed | passed | passed |
+| `test-graph-replay`, `test-kpool`, `test-llama-context` with two models | - | - | passed |
+| 48 requests behind 400,000 tokens of context | - | done | done |
+| divergence from the FP32 file | open | open | open |
+| `long_context.py`: a growing conversation above 400,000 tokens, turns, cancelled requests | open | open | open |
+| test of the server after cancelled and parallel requests, `test-backend-ops` with repeated graphs | open | open | open |
+
+A dash means that no log shows the step. So none of these builds has passed all steps. The operator tests grow with the code, so their numbers differ.
 
 ## 5. Find the bottleneck
 
@@ -206,7 +313,7 @@ Independent routing would give 57.4 for 8 tokens, and a formula in the older ent
 
 The drafter adds 0.34 GB with a vocabulary of 32768 tokens and 0.70 GB with all tokens, and the recurrent states 0.13 GB. So a round of UD-Q4_K_XL can not be shorter than 9.3 to 9.9 ms. Two output heads that read a small copy first bring this to 8.9 ms ([BIB-486](bibliography/BIB-486.md)). The floor tells you when to stop working on kernels, and whether the goal is possible at all. With all draft tokens a round yields 2.4 tokens on prose, 4.9 on code and 6.0 on math. With these lengths 400 tok/s need rounds of 10.9 ms, and perfect kernels would end near 490 tok/s. So the goal is not beyond physics, but it needs 82% of the bandwidth for reads.
 
-Launches have a floor too. A launch that reads memory costs 1.1 to 1.3 us more than its reads, and a round has more than 1000 of them. So estimate a kernel as `bytes / 595 GB/s + 1.2 us`. What a real kernel takes above this estimate is arithmetic or a stall. The table shows the largest share of the bandwidth that one launch can reach (`DERIVED`):
+Launches have a floor too. A launch that reads memory costs 1.1 to 1.3 us more than its reads, and a round had more than 1000 of them on 2026-12-24. Since 2026-12-25 a pass of the target has 660 commands, and 519 with the joined launches of the attention. So estimate a kernel as `bytes / 595 GB/s + 1.2 us`. What a real kernel takes above this estimate is arithmetic or a stall. The table shows the largest share of the bandwidth that one launch can reach (`DERIVED`):
 
 | Bytes of a launch | 0.5 MiB | 2 MiB | 8 MiB | 17 MiB |
 |---|---|---|---|---|
@@ -238,6 +345,10 @@ Two published runs of the engine basalt with this model, a DFlash-2 drafter of t
 | the same with the delta net in one launch | 12.4, 14.6 and 15.3 | 298, measured |
 | the same with one block selection, and graphs that stay | 11.4, 13.2 and 14.0 | 327, measured |
 | the same with few graph shapes and a new attention kernel | 11.1, 13.0 and 13.7 | 340, measured |
+| the same with the hyper-connections in two launches | 10.5, 12.2 and 13.0 | 357, measured |
+| the same with the experts chosen in the expert block, aligned weights and more threads | 10.2, 11.9 and 12.6 | 366, measured |
+| the same with the joined launches of the attention | 9.9, 11.6 and 12.4 | 369, measured |
+| the same behind 400,000 tokens of context | 10.6, 12.3 and 13.0 | 340, measured |
 | kernels as good as in basalt, Strata or Arcane, full drafts | 13.9 to 14.5 | 301 to 314 |
 | the same, drafts that end early | 10.6 to 11.5, 12.3 to 13.3 and 13.0 to 14.1 | 325 to 352 |
 | floor, full drafts | 8.9 | 491 |
@@ -245,7 +356,7 @@ Two published runs of the engine basalt with this model, a DFlash-2 drafter of t
 
 A second engine gives nearly the same answer. Strata, which is also written in SYCL, spends 10.45 ms on a round with 5 verified tokens of UD-IQ4_XS on the same Arc Pro B70 ([BIB-485](bibliography/BIB-485.md)). That is 64% of the bandwidth for reads. The third one, Arcane, runs the same UD-Q4_K_XL file on the same card and publishes its rounds and rows: 15.0 ms with 7.1 verified tokens, which is 61% ([BIB-487](bibliography/BIB-487.md)). Three teams end at 61 to 66%.
 
-The last build here uses 62 to 63%, so it has reached this range. 400 tok/s need 73 to 76%, or with kernels at 61 to 66% 14 to 23% more tokens per round than now. The fairest published comparison is Arcane with 277.9 tok/s for UD-Q4_K_XL, the mean of three short prompts for code, math and prose. The highest published results with a stated prompt on cards of this class are 299.9 tok/s (Strata, UD-IQ4_XS, long prompts about a program) and 272 tok/s on a Radeon AI PRO R9700 with 640 GB/s ([STATUS.md](bibliography/STATUS.md#measured-by-others-on-this-model)). A release note of Strata also names a peak of 324.3 tok/s, without the text. A goal of 400 tok/s for one request is beyond everything published for such a card. That should be said at the start.
+On the evening of 2026-12-24 the build here used 62 to 63% and had reached this range. Commit `a29b47f16` uses 68 to 69%, and with the joined launches it is 70% (`DERIVED`, short contexts). 400 tok/s need 75 to 76%, or 8 to 9% more tokens per round at the present times. Behind 400,000 tokens of context they need rounds of 9.1, 10.4 and 11.1 ms on prose, code and math, 1.7 ms less than now, or 18% more tokens per round (`DERIVED` with the texts of the run of 10:44). The fairest published comparison is Arcane with 277.9 tok/s for UD-Q4_K_XL, the mean of three short prompts for code, math and prose. The highest published results with a stated prompt on cards of this class are 299.9 tok/s (Strata, UD-IQ4_XS, long prompts about a program) and 272 tok/s on a Radeon AI PRO R9700 with 640 GB/s ([STATUS.md](bibliography/STATUS.md#measured-by-others-on-this-model)). A release note of Strata also names a peak of 324.3 tok/s, without the text. A goal of 400 tok/s for one request is beyond everything published for such a card. That should be said at the start.
 
 The expert tiles show that a kernel can do better than those engines: one expert block alone reaches 85 to 91% of the bandwidth. When a round took 16.4 ms, the experts took 4.0 to 5.5 ms of it, depending on the text. The other 11 to 12 ms belonged to 2.7 GB that could be read in 4.5 ms. So the experts, which had been the largest item for two days, were the best part by then, and the time was in the dense matrices, the many small launches and the waits. The gains after that came from there. [STATUS.md](bibliography/STATUS.md#where-the-time-of-a-round-goes) lists each part with the time that its bytes alone would need. That table shows what a better kernel can still gain.
 
@@ -276,7 +387,10 @@ profiling/intel/host-profile.py new.txt --other out.txt      # the functions wit
 
 - Profile the host with the same care as the kernels. Here it found 1.55 ms per round for building, splitting, planning and recording graphs, after two days of work on kernels. With graphs and recordings that stay it is 0.27 ms ([BIB-491](bibliography/BIB-491.md)).
 - The time in `synchronize` is the wait for the card. Everything beside it is time in which the card has no work, unless the calls overlap with it.
-- The start of a request is in the tree too: the copy of the recurrent state to the host, the first token, short batches of the prompt. Divide such a line by the number of requests, not by the rounds.
+- The start of a request is in the tree too: the copy of the recurrent state to the host, the first token, short batches of the prompt. Divide such a line by the number of requests, not by the rounds. A line of 163 us per round looked like the largest useless wait at first. It came from 8 batches of 8.5 to 17 ms, the last ones of the 8 prompts, and no other batch had it ([BIB-500](bibliography/BIB-500.md)). So look at how a wait is spread over the batches before you repair it.
+- Then list every place where the host waits for the card, with file and line, and ask for each what it waits for. Here two of nine are needed in each round. The sampler, for example, waited for a pass of the drafter that it does not use, because all contexts share one queue ([BIB-500](bibliography/BIB-500.md)).
+
+A third table shows what a launch could do for the next one. Write down for each launch of a layer its time with the gap, and the time in which the memory bus delivers its bytes. The difference is the time in which the bus is idle. Then ask which bytes of the following launches are already known at that moment. For the three small launches in front of the experts the table shows 8.6 idle microseconds in 13.3, enough for 5 MB ([BIB-499](bibliography/BIB-499.md)). Take this as a limit and not as a forecast. In the one launch where it was tried only 0.3 to 0.85 of 2.7 idle microseconds could be used, and neither more bytes nor extra threads changed that. Use this table next to the list of the launches that can be joined. A join saves the gap and the start, about 0.7 us for each launch that goes away, but only if the new launch needs no wait between its groups.
 
 One round of UD-IQ4_XS, 20.9 ms, of which 17.5 ms are busy, in 1657 commands:
 
@@ -300,7 +414,7 @@ The same graph with two weight formats shows which format lacks a fast path. It 
 ### Order of repair
 
 1. Waiting time on the host: disk reads, synchronizations, graphs that are built again. Read the line "graphs reused" in the server log and compare it with the number of rounds before you blame a kernel. A draft of changing length made 10 to 20% of the rounds build a graph again, at about 3 ms each, and that took more than half of its gain. But find out what exactly is slow before you keep more graphs. Four things had to be right together: a recording is found by all nodes of the graph, a new graph of the same shape gets the same addresses, graphs and samplers survive a request, and the graphs have few different shapes. The first attempt had only a part of the third one and made the rounds longer. All four together save more than 1 ms per round ([BIB-491](bibliography/BIB-491.md)).
-2. Launches: a kernel that depends on the one before costs 1.1 to 1.3 us on the B70 in a recorded graph, whatever it computes, and 1.5 to 2.1 us without a graph. If the number of registers per thread changes from one kernel to the next, add 0.75 us in a chain ([BIB-476](bibliography/BIB-476.md)). Whether the same number for all kernels helps the model is not decided: small kernels lose with 256 registers, and the first test had too much noise ([BIB-488](bibliography/BIB-488.md)).
+2. Launches: a kernel that depends on the one before costs 1.1 to 1.3 us on the B70 in a recorded graph beside its reads, and 1.5 to 2.1 us without a graph. The smallest launch takes 0.68 us, and the [rules for small launches](#7-rules-for-small-launches) say what makes it longer. If the number of registers per thread changes from one kernel to the next, add 0.75 us in a chain ([BIB-476](bibliography/BIB-476.md)). Whether the same number for all kernels helps the model is not decided: small kernels lose with 256 registers, and the first test had too much noise ([BIB-488](bibliography/BIB-488.md)).
 3. Bytes that are read twice, for example an expert once per token instead of once per batch.
 4. The efficiency of the large kernels.
 
@@ -311,6 +425,7 @@ A round drafts up to 7 tokens, verifies 8 positions in one batch, and keeps the 
 - Give the drafter the features that it was trained on. This drafter needs the input of the attention block of five target layers. A GGUF without the key `dflash.target_feature_tap = attn_input` still runs, but it gave 1.65 instead of 5.28 tokens per round on a GSM8K prompt. Convert it with `convert_hf_to_gguf.py --target-model-dir <target>` and check the key. `--override-kv` does not repair an old file. Public GGUF files can lack the key too, for example the one of dymoo with blocks of 16. Then convert the `safetensors` file.
 - Measure each kind of text. The same drafter keeps 4.47 tokens per round on code and 2.12 on prose.
 - Every verified token costs time. It brings 2 to 5 new experts per layer, which is 0.3 to 0.6 ms at the full bandwidth. Here a token costs 0.71 +- 0.02 ms, in another engine on this card 0.83 to 0.87 ms ([BIB-487](bibliography/BIB-487.md)). It decides how long a draft should be. It comes from a fit over the requests of a benchmark with several draft rules, with a constant of its own for each request, and with the number of new graphs as a second value. Without that second value a part of the graphs hides in the price of a token. An older estimate from two runs, one of them without a drafter, said 1.0 ms and was wrong.
+- A row pays only if its token is kept with a chance above the time of the row multiplied by the speed. Here that is 0.746 ms x 0.340 tokens per ms = 0.25. With the builds of 2026-12-25 a row costs 0.72 ms, but the speed is higher, so it is 0.27. This one number rules out most ideas with more candidates or trees before a replay ([BIB-496](bibliography/BIB-496.md)). It also shows the better lever: 0.1 ms less per row is worth about 5% speed.
 - End the draft where the probability of its whole path falls below a limit. On prose 63% of the drafts get the first token right and only 11% the fourth, so most rows are wasted. Measured with one limit of 0.25 for all texts: +12% on prose, +2% on code, -2% on math, +2.1% on the mean ([BIB-489](bibliography/BIB-489.md)). The first replay had promised +3 to +9%, because it did not know the cost of new graphs. With that cost it gives +2.0 to +3.3%. This cost is nearly gone since then. With the present times the replay gives +6 to +7%, and no other limit is more than 0.5% better than 0.25. A limit for each single token was as good on prose and code.
 - Do not teach the limit during the answer. A calibration that learns the real chance of the drafted tokens was not better than the fixed limit in the replay: it needs 20 to 40 rounds, requests of one kind hardly differ, and even the best limit for each request would add only 1 point ([BIB-489](bibliography/BIB-489.md)).
 - Compare the probabilities of the drafter with what really happens before you set a limit. This drafter is too sure: paths to which it gives 0.25 are right in 11% of the cases.
@@ -319,7 +434,9 @@ A round drafts up to 7 tokens, verifies 8 positions in one batch, and keeps the 
 - More accepted tokens are not more speed. A drafter for blocks of 16 accepts 26% more tokens on math questions with 15 instead of 7 drafted ones, and its author measured 23% less speed. A trained drafter that raised the accepted tokens from 4.37 to 7.07 on another model was 3.6% faster in one engine and 9.3% in another ([BIB-492](bibliography/BIB-492.md)). Compare milliseconds and tokens together.
 - A shorter draft is a cheap test for text with low acceptance (`--spec-draft-n-max`). It also shortens the block that the drafter sees. That is harmless only if the drafter looks back: check `dflash.attention.causal = true` in the GGUF file. The drafter used here has it, so its first tokens stay the same, apart from rounding. For another model and drafter, [PR #35503](https://github.com/ggml-org/llama.cpp/pull/35503) reports a loss. One shorter length for all texts is no solution: 5 instead of 7 drafted tokens cost 4 to 9% in the replay, because code and math lose more than prose gains.
 - Do not search for the most probable draft. A draft counts only up to its first error, so the greedy walk through the candidates is better ([BIB-474](bibliography/BIB-474.md)). In the replay no other rule for the path was better either.
-- Look for a better drafter file before you train one or tune around a weak one. A file with the same layout needs no change of the code and cannot change the answers. Prefer comparisons by a second group: one author measured gains of 4 to 10% for an own drafter, and another group found 1 to 2% on other prompts. The winner of a public contest promised 15.9% more tokens per round and gave 2.4% on the prompts used here ([BIB-475](bibliography/BIB-475.md)). A drafter shines on the kind of text it was trained on. Six groups that fine-tuned a drafter for this model, with 3500 to 30000 answers, gained 0.4 to 3% on English, code and math, and one of them lost 5% on code and math when it was served ([BIB-475](bibliography/BIB-475.md)). So compare their files first. They show what a run of your own could bring, before you write any answers and features to the disk.
+- Look for a better drafter file before you train one or tune around a weak one. A file with the same layout needs no change of the code and cannot change the answers. Prefer comparisons by a second group: one author measured gains of 4 to 10% for an own drafter, and another group found 1 to 2% on other prompts. The winner of a public contest promised 15.9% more tokens per round and gave 2.4% on the prompts used here ([BIB-475](bibliography/BIB-475.md)). A drafter shines on the kind of text it was trained on. Six groups that fine-tuned a drafter for this model, with 3500 to 30000 answers, gained 0.4 to 3% on English, code and math, and one of them lost 5% on code and math when it was served ([BIB-475](bibliography/BIB-475.md)). So compare their files first. They show what a run of your own could bring, before you write any answers and features to the disk. The gain is large only for a kind of text that the drafter has not seen: 18 to 60% on agent sessions for a file that was not trained on them ([BIB-502](bibliography/BIB-502.md)).
+- If you do train: store the features behind the first matrix of the drafter and keep this matrix fixed. That is 4 KB instead of 20 KB per token. Use answers that the target itself wrote, and first show that the unchanged drafter accepts as many tokens in the training code as in the server. This check finds a wrong layer or position before any hours are spent ([BIB-502](bibliography/BIB-502.md)).
+- A drafter with a window cannot copy what lies in front of it. Behind a long context, first ask whether the text that the answer repeats lies in the window. Moving it there brought others more than training ([BIB-502](bibliography/BIB-502.md), section 4).
 - A smaller draft vocabulary (`--spec-draft-vocab`) never changes the output, but a token outside of it is a certain rejection. So the share of the text that the list covers multiplies the chance of every drafted token. The list here was a range of token ids that covers 91.6% of the answers, and nobody had counted it. Twice as many ids gave 5% more tokens per round and 7.4% more speed, all tokens gave 11% and 8.4%, which is more than any drafter file that was compared has gained ([BIB-482](bibliography/BIB-482.md)). Count the coverage on answers of the target before you accept a short list.
 - An approximation in the drafter is harmless, because the target checks every token. In the target it needs a proof. For the output head there is one: a copy of the matrix with 2 bits per weight, after a random rotation, has an error with a known width, so one can tell which tokens may still win and score only those exactly ([BIB-486](bibliography/BIB-486.md)). Test the copy for the drafter by all candidates that the selector gets, not only by the best one: 99.2% for the best token went together with 92.5% for all 16.
 - A tree of drafts does not need more rows than a chain. A second candidate for an unsure position can take the place of a row at the end, which is rarely reached. Another engine gained about 4% this way ([BIB-487](bibliography/BIB-487.md)). In the replay a tree brings 3% here, but only 0 to 1 point when the draft already ends by the probability of its path.
@@ -327,7 +444,46 @@ A round drafts up to 7 tokens, verifies 8 positions in one batch, and keeps the 
 - Compare with no speculation at all. With the `w09` code plain decoding was probably faster on prose than the drafter. Now the drafter gives 153.3 tok/s on prose, 171.5 with the path limit, and plain decoding 128.7.
 - Compare the drafters that you have in one run. MTP with 2 or 3 tokens gives 167 tok/s on prose, more than full DFlash-2 drafts and less than drafts with the path limit, and 203 to 221 on the mean against 272 and 277. An old calculation had said that DFlash-2 is 15% faster on prose.
 
-## 7. What worked
+## 7. Rules for small launches
+
+At the start of 2026-12-25 a pass of the target had 797 commands. The new hyper-connections and expert blocks left 660 of them, and the joined launches of the attention leave 519. Most of them compute for less than a microsecond, and what such a launch costs is not in its arithmetic. The numbers here come from launches with 32 to 1024 threads in recorded graphs on the B70, with time stamps taken inside of the threads (`rdtsc`).
+
+1. Know the smallest launch. In a chain of dependent launches it takes 0.68 us, and 0.44 us of that is the gap between the last thread of one launch and the first thread of the next. The driver keeps about 0.5 us for the barrier. So the real remedy is fewer launches, and everything above 0.7 us belongs to your code. The 1.1 to 1.3 us in other places of this file hold for launches that also wait for their first reads from the memory. Two more measurements set the limits. If no launch waits for the one before, a small launch is 0.6 to 1.6 us shorter and a large one 2.3 to 3.3 us. That is the most that any overlap can bring, about 0.7 ms per round ([BIB-490](bibliography/BIB-490.md)). And several dependent steps inside of one launch are no way around it: with a barrier over the whole card a step takes 2.49 us, a launch in a recorded graph 1.01 us ([BIB-476](bibliography/BIB-476.md)).
+2. Never index the arguments of a kernel with a value that is known only at run time. Arguments that are passed by value are nearly free as long as every index is a constant. One access with a run-time index makes the compiler copy the whole block of arguments into the private memory of each thread first, about 900 instructions with scalar stores:
+
+| Size of the arguments | Constant indices | One run-time index | Run-time index into registers |
+|---|---|---|---|
+| 128 bytes | - | 0.91 us | - |
+| 512 bytes | - | 1.30 us | - |
+| 1 KB | 0.85 us | 1.91 us | 0.96 us |
+| 1.5 KB | - | 3.27 us | - |
+| 2 KB | 0.90 us | - | - |
+
+   With 1024 threads the two larger blocks with a run-time index take 4.9 and 6.7 us. The remedy is the last column: read each field of all entries with constant indices into one register vector, and let the run-time index select from the vector. In the launch that computes all heads of an attention this saved 2.0 us with warm tables (5.1 to 3.1) and 2.9 us with cold ones (7.5 to 4.6), and 2.0 us in the drafter (3.9 to 1.9). In a launch whose time is the memory it changed nothing.
+3. Look for this copy in the machine code. Neither the source nor a timeline shows it.
+
+```sh
+SYCL_DUMP_IMAGES=1 ./test-program                                     # writes the device images to the current directory
+ocloc disasm -file IMAGE.bin -device bmg-g31 -dump OUT                # one .asm file for each kernel
+grep -c 'store.ugm.d32.a64\|store.ugm.d64.a64' OUT/.text.*.asm        # scalar stores in a kernel that has none in its source
+```
+
+4. Ask for everything before you wait for the first answer. Tables, positions and rows are separate reads. Start all of them, then use the first one. One gather with a mask replaces a loop of single loads.
+5. Join launches that read the same inputs. Several matrices with the same inputs need the inputs once and one start. In a sparse attention layer five matrices together take 49.9 us for 8 tokens, one after the other 57.9 us. In the drafter ten small matrices take 20.0 instead of 33.4 us.
+6. Give each launch enough threads. A matrix of 2048 x 2048 in Q8_0 with 8 tokens takes 20.8 us with 512 threads, each with 4 rows of 2048 inputs, and 11.8 us with 1024 threads that have 1024 inputs each. The rule in use: a thread gets as many inputs as possible, as long as at least 1024 threads remain. These are all threads of the card with 256 registers. Larger matrices have that many anyway.
+7. Put weights at multiples of 256 bytes. The memory of the card works in blocks of 256 bytes. With tensors at multiples of 128 bytes a block load touches two of them. The change saves 106 us per batch of 8 tokens in 80 dense launches, and it is one constant in the source.
+8. Compile a kernel for each number of tokens. Batches of 5 and 6 tokens had used the code for 8. With their own code a batch of 5 takes 11.57 instead of 11.98 ms and one of 6 takes 12.36 instead of 12.66 ms. A drafter with drafts of changing length makes many such batches.
+9. Let a launch fetch ahead only when its memory bus is idle, and only a little. A launch that computes at its end can bring the weights of the next one into the L2 cache: 1.5 MB for the second launch of the hyper-connections, which is in use (more than that makes the first launch slower). Measured alone and not in use yet: 2 MB of the next matrix during the delta net save 1.0 to 1.5 us, and 0.5 to 1 MB for the launch behind the hyper-connections save 0.1 to 0.4 us for the router in BF16 and 0.3 to 0.85 us for a large matrix. The second pair was measured twice with weights that are in no cache. An earlier test had given 0.8 to 1.25 us with 2 MB, but the launch behind it was a plain read and not a matrix, so test with the real kernel. With 4 MB and 5 or more tokens the pair became slower than without any request. Send requests that nobody waits for: extra threads that read the weights and wait for them were never better ([BIB-499](bibliography/BIB-499.md)).
+10. Keep an angle as an integer if positions are large. The rotation of a position is a fraction of a turn. With 64 bits for the angle of one position, whole turns drop out of the product by themselves, and no position loses digits. An FP32 angle at position 400,000 has a resolution of only 0.02 to 0.03 rad. The kernel for all heads of an attention does it this way, its rows differ from double precision by 6.5e-8 to 1.5e-7, and the rows stored in Q8_0 are equal to the reference ([BIB-497](bibliography/BIB-497.md)).
+
+What the machine and the headers do not say loudly:
+- `barrier()` of ESIMD orders only the local memory. It passes the bit `local_barrier`, and the header explains that bit as "Issue SLM memory barrier only" ([`memory.hpp`](https://github.com/intel/llvm/blob/52a346640bdd2ab238def9c098c743bf053e1f53/sycl/include/sycl/ext/intel/esimd/memory.hpp#L11988-L12041)). The sentence "Memory ordering is also guaranteed" above the function does not cover the global memory, and the machine code has only `fence.slm`. If another group stores over data that this thread loads from the global memory, make the thread use the loaded value before the barrier, or call `fence<memory_kind::global, ...>()`.
+- `reduce(v, op)` of ESIMD knows only `std::plus` and `std::multiplies`. With any other operation it compiles and returns no defined value ([`math.hpp`](https://github.com/intel/llvm/blob/52a346640bdd2ab238def9c098c743bf053e1f53/sycl/include/sycl/ext/intel/esimd/math.hpp#L1604-L1616)). For a maximum use `hmax`.
+- `imul(low, a, b)` writes the low half of the product into its first argument and returns the high half.
+- The card has no division of integers. A division by a value that is known only at run time calls a function, and about 7 of them cost 1 us per launch. For values below 2^20 a division in FP32 is exact enough: `(int) ((a + 0.5f) / b)`.
+- Atomic operations on one cache line run one after the other, about 36 clocks each. Put counters 64 bytes apart.
+
+## 8. What worked
 
 | Change | Effect | Why | Evidence |
 |---|---|---|---|
@@ -350,13 +506,58 @@ A round drafts up to 7 tokens, verifies 8 positions in one batch, and keeps the 
 | Level Zero V2 adapter | 2 to 6% less time per round | it is the default for this card, and an old setting had turned it off | alternating sessions with both targets |
 | Another drafter file (Prexon v9) | tokens per round +2.4% (+0.9 to +4.0), 184.3 to 187.6 tok/s | trained with much more data | 96 requests, paired |
 | No recorded graph | -4% time per round with the V1 adapter; with V2 a launch in a graph is cheaper | not known | alternating sessions, not repeated with V2 |
+| A list of cells for each token, the pooled keys of the blocks in a packed table, and the block selection in two launches | a batch of 8 without a drafter behind 360k tokens 18.37 to 14.25 ms. Short contexts 1.6% slower | each token takes the fast attention kernel, the keys are read in place instead of 4 times the memory, and the second launch reads only the chunks that can win | whole batches, commits `0ab2fd02c`, `203a60727`, `60cc886fa`, [BIB-495](bibliography/BIB-495.md) |
+| Attention of a few tokens split over all cores, without rounds that have no live cell | short contexts back to 11.88 ms per round, 11.92 for the build before the work on long contexts | a batch of 1 uses the whole card, and each row is read once | alternating sessions, UD-Q4_K_XL, real prompts, commits `1e3b6fe10`, `ee68f90b7` |
+| Hyper-connections in two launches with their weights in tiles, and kernels for each number of tokens | 11.87 to 11.28 ms per round, 333.9 to 357.1 tok/s. In a chain 21.7 to 13.4 us for 8 tokens, 81 times in a pass | one launch less at each place, weights in the order in which the systolic array reads them, and the first launch brings a part of the weights of the second one | same, commits `ee8ee409a`, `595cb02d8`, [BIB-493](bibliography/BIB-493.md) |
+| Experts chosen in the first launch of the expert block, tensors at multiples of 256 bytes, at least 1024 threads for a dense matrix | 11.27 to 10.96 ms per round, 357.5 to 365.8 tok/s | softmax, sort and normalization have no launches of their own, a block load touches one block of the memory, and the bus stays busy | same, commits `25cea6ce3`, `1c1fdf2f1`, `a29b47f16`, [BIB-488](bibliography/BIB-488.md) |
+| Matrices with the same inputs in one launch, and all heads of an attention in one launch | 10.95 to 10.69 ms per round, 366.0 to 369.3 tok/s. Behind 400,000 tokens 11.68 to 11.34 ms, 324.0 to 340.3 tok/s | a sparse attention layer has 7 instead of 21 launches | same, 48 and 60 different requests in two runs, 48 in the third, commits `58ee2216b` to `fc780dbb6`, [BIB-497](bibliography/BIB-497.md) |
 | Radix kernel for top-k with more than 4 results | 1587 to 25 us for 40 of 248320 values | the scan-and-merge kernel is only good for a few results | test of the single operator, one run |
 
-## 8. What did not work, and why
+### Recipes: how each gain was found, and how to repeat it
+
+The same steps led to every gain: a number that did not fit to the bytes, a small test that explains it, a kernel or a change, the small test again, and at last the server with the old and the new build in turns.
+
+| Gain | How it was found | How to repeat the measurement | What failed on the way |
+|---|---|---|---|
+| Embedding table in memory | major page faults counted during decode | column `faults` of `spec_bench.py`, also while another program takes the free memory | loading it early, host memory of SYCL, locking the mapped file |
+| Experts in tiles | trace: 7.9 ms for weights that are read in 4.4 ms | `moe-bench.cpp` for one block, then the server | 25 orders of the reads, uncached L2 hints, 128 registers |
+| Output heads in two stages | 417 MB read to find one token. The recall was tested on saved hidden states of other texts than the fit | one build with `GGML_SYCL_OUTPUT_SEARCH=0` and `1` | a bound from the norms, a low-rank copy fitted to saved inputs |
+| Drafts that end early | replay of recorded drafts on the CPU, after it had reproduced the recorded run | one build with and without `--spec-draft-p-path 0.25` | trees, other paths, a limit that learns, the running mean |
+| Shared expert, delta net | timeline: the time of each launch against its bytes plus 1.2 us | the new kernel in a chain, then the server | one stream for each core in the down projection |
+| Graphs, recordings and samplers that stay | profile of the host thread: 1.55 ms per round in which the card had no work | `host-profile.py new.txt --other old.txt`, and "graphs reused" in the server log | 32 graphs alone, one block selection with the old key |
+| Long contexts | the time per round grew by 5 to 8 ms with the context, but its extra bytes are read in 0.3 ms | whole batches at 4k, 100k and 360k tokens, `block-select-bench.cpp` for the selection alone | a fusion of the padded key store, which the packed table made useless |
+| Short contexts after that | an old build in turns with the new one: 1.6% slower | the server with short prompts after every change for long contexts | - |
+| Hyper-connections | 81 times 21.7 us in a pass, their bytes alone need a third of it | `hyper-connection-bench.cpp`, with weights that are not in the L2 cache | fetching more than 1.5 MB ahead |
+| Alignment to 256 bytes | a chain with the weights at multiples of 128 and of 256 bytes ([BIB-488](bibliography/BIB-488.md)) | the same chain, then whole batches | registers per thread and address translation as the reason |
+| Enough threads for each matrix | two matrices of the drafter took 19.8 us in the timeline, their bytes need 7.5 us | a chain with 256 to 2048 inputs for each thread and 1 to 8 tokens | - |
+| Joined launches | the list of all commands of a pass: matrices with the same inputs stand behind each other | commands per pass, then whole batches, then the server | - |
+| Arguments with constant indices | time stamps in the threads: the first own instruction came up to 2.5 us late | a chain of small launches, and the machine code ([rules](#7-rules-for-small-launches)) | the same change in the joined matrices, whose time is the memory |
+
+Commands for the last test, which decides:
+
+```sh
+source /opt/intel/oneapi/setvars.sh
+python3 -B profiling/intel/spec_bench.py real -m TARGET.gguf -d DRAFTER.gguf --blocks 2 --prompts 8 --label NAME \
+    --variant 'old bin=/builds/old -- --spec-draft-vocab 0 --spec-draft-p-path 0.25' \
+    --variant 'new bin=/builds/new -- --spec-draft-vocab 0 --spec-draft-p-path 0.25'
+python3 -B profiling/intel/spec_bench.py show profiling/intel/results/spec/FILE.json    # the report again
+```
+
+- Keep a copy of the libraries of each build that was measured, under a name that you can find again. Every row of the [speed trail](#speed-trail) compares with such a copy.
+- Whole batches are timed with a small program that is not in the repository. It fills the context with random tokens, calls `llama_decode()` with 1 to 8 tokens and `llama_synchronize()`, keeps half of the tokens, as after a rejected draft, and takes the median. No text and no drafter is involved, so it shows small steps that the server hides behind its texts.
+- One user of the card at a time. When several people or programs work on the machine, every command that uses the card goes through the same lock (`flock`), and compilers stop while a time is measured.
+- Measure a gain below 1% with whole batches first, and then together with other steps in the server.
+
+## 9. What did not work, and why
 
 | Attempt | Result | Lesson |
 |---|---|---|
 | Preload of the embedding table before the model is copied | most pages are often gone again when decoding starts | check the condition that a fix should establish |
+| `mlock` of the mapped model file | half of the pages had left the memory after 3 hours | lock memory of the process, not a mapping of a file, and count the pages that are in memory after some hours |
+| Work for long contexts without a test of short ones | short contexts 1.6% slower, 339.6 to 329.4 tok/s | both lengths belong to every comparison |
+| A repair of the results without a look at its time | the sort that made texts repeat (`9d1ccba0e`) needs 590 us in place of 19 us for each layer of a prompt, 11% of its time. It was noticed only the next day, because all benchmarks measured the decode speed ([DEF-037](DEFECTS.md)) | time the changed kernel after a repair too, and measure the speed of prompts together with every decode speed |
+| Router and first launch of the experts in one launch, or parts of the router inside the hyper-connection (on paper) | the first way saves 0.7 us and adds 0.7 us, the second one saves at most 3.0 us and adds 2 to 4 us | what replaces the border between two launches costs about as much as the border. Calculate it before you write such a kernel ([BIB-499](bibliography/BIB-499.md)) |
+| More than 1.5 MB fetched ahead by the first launch of the hyper-connections | the launch itself becomes slower | the bus is idle only for a part of a launch. Raise the number of bytes step by step |
 | Embedding table in host memory of SYCL, read by the GPU | stalls of up to 20 s | host memory of SYCL is not pinned on the xe driver |
 | One persistent kernel with barriers instead of many launches | a barrier over all work-groups costs 2.5 to 5 us, a launch in a recorded graph 1.0 to 1.3 us with its work | measure the barrier first; published gains came from another vendor |
 | The same dense kernel as a gain in speed | 17.3 to 17.5 ms per round, although about 200 launches were gone | the estimate compared a kernel alone with a kernel in the model, and it forgot the drafter |
@@ -366,6 +567,8 @@ A round drafts up to 7 tokens, verifies 8 positions in one batch, and keeps the 
 | Each core reads only one of the four streams in the down projection of the hyper-connections | 11.7 to 17.3 us instead of 9.3 | the traffic from the L2 cache to the cores was not the limit. A sum over several groups costs more than reading the inputs in every group |
 | The same number of registers per thread in all kernels | 15.62 instead of 15.80 ms per round, inside the noise; taken back until a better test | the expected gain, 0.26 ms, was calculated only after the test. The two builds wrote different texts, and that alone changes a round by more |
 | Prefetch of the next matrix into the L2 cache as a launch of its own | the kernel behind it saves 2.2 and 6.1 us, the prefetch costs 4.6 and 15.7 us | a prefetch takes as long as a read. It pays only inside a kernel that leaves the memory bus idle |
+| Extra threads beside a launch that only read the weights of the next one, 128 to 512 threads, 0.5 to 6 MB | in none of nine cases better than 0.5 to 1 MB of prefetch messages that nobody waits for | a launch ends when its last thread ends, so such threads delay their own launch by as much as they help the next one. A prefetch message does not hold its launch back |
+| Block keys of the sparse attention loaded 2 to 4 steps ahead | 0.3 to 1.5 us slower at 102,400 blocks | the threads already have enough loads on their way |
 | Transposed 2D block loads for dense weights | not faster than plain block loads | - |
 | A limit for the draft that learns during the answer | not better than the fixed limit in a replay | first ask how much a perfect choice could gain. The best limit for each request adds only 0.6 to 1.4 points |
 | MTP with 2 or 3 tokens in place of DFlash-2 | 203 and 221 against 272 tok/s, better only on prose | a drafter that drafts more tokens wins where the text is easy to guess, and the mean counts |
@@ -390,7 +593,7 @@ Two lessons of the evening of 2026-12-24 are about measuring. First, compare onl
 
 One lesson is about the work itself. In about one day the bibliography grew to 473 entries with more than 900 numbered ideas, while the few speeds behind them were single runs. Entries then quoted each other's projections as if they were results. An idea is worth writing down only with the test that would refute it, and the next step after an idea is that test, not the next idea.
 
-## 9. Traps
+## 10. Traps
 
 | Trap | What happens | Instead |
 |---|---|---|
@@ -406,9 +609,17 @@ One lesson is about the work itself. In about one day the bibliography grew to 4
 | A second graphics card that its driver no longer supports | the module is loaded and dropped in a loop, and 1.5 cores stay busy. A line `install MODULE /bin/false` does not stop it: kmod ignores the line for a module that has a `softdep` ([source](https://github.com/kmod-project/kmod/blob/v31/libkmod/libkmod-module.c#L1206)) | look at `journalctl -k` before the first measurement, and test a block with `modprobe -n -v MODULE` |
 | Batches whose size changes from round to round, for example by the draft length | each new pair of size and cache length builds a graph again, 3 ms each. The tensors then get other addresses, and a recording of the same shape must be updated launch by launch | read "graphs reused" in the server log and count the updates of recordings. Make the addresses depend only on the shape of the graph, and use few shapes: large steps for the cache size ([BIB-491](bibliography/BIB-491.md)) |
 | A key for a recorded graph that looks only at some of its nodes | graphs that differ elsewhere share one recording. It is updated again and again, or the graph runs launch by launch. The results stay right, so no test fails | a hash over all nodes and their inputs. It is needed only for a graph that the backend has not seen yet |
+| A key for a recorded graph with shapes and addresses only | it does not see a weight whose layout changed in place, nor a new buffer at the address of a freed one. The replay then gives wrong values: the drafter filled its cache with NaN and never recovered | a counter of layout changes and an id for each buffer in the key ([BIB-494](bibliography/BIB-494.md)) |
+| Memory of the backend that grows by replacing the old block | recorded launches still use the old address: SIGSEGV or faults of the GPU, long after the change | add a larger block and keep the earlier ones until the context ends |
+| A series of operator tests with recorded graphs switched on | each graph runs once, so nothing is ever recorded or replayed | `tests/test-graph-replay` |
+| A drafter that suddenly drafts nothing useful | the text stays right, only the speed falls, from about 200 to 35 tok/s here, so nobody reports a fault | watch the share of accepted tokens. `long_context.py` fails below 2% |
 | Recordings that are dropped after 120 s without use (`GGML_SYCL_GRAPH_EVICTION_TIMEOUT`) | after a longer pause the next request records all its graphs again. A benchmark without pauses does not see it | a larger value, there are only 64 places anyway. Not measured yet ([BIB-491](bibliography/BIB-491.md)) |
+| `SYCL_GRAPH_FORCE_NATIVE_RECORDING=1` with this backend | an exception at the first recording: the backend makes its graphs `updatable`, and native recording refuses that (read in the source, not tried) | leave it unset. PyTorch uses native recording on newer Intel cards and records again instead of updating |
 | A new sampler on the device for each request | the context drops all graphs, also the ones that fit | keep the sampler while the parameters stay the same |
 | A launch with fewer groups than the card has cores | the other cores have no work: 18.0 us with 16 groups, 14.4 us with 32 | at least as many groups as cores ([BIB-493](bibliography/BIB-493.md)) |
+| Arguments of a kernel that are indexed with a value from the run time | each thread copies all of them to its private memory first, up to 2.5 us per launch | constant indices into registers, then select there ([rules](#7-rules-for-small-launches)) |
+| `barrier()` of ESIMD as protection for data in the global memory | it orders only the local memory. A load can still be on its way when another group stores over its source | use the loaded value before the barrier, or a global fence ([rules](#7-rules-for-small-launches)) |
+| `reduce()` of ESIMD with a maximum | it compiles and returns no defined value | `hmax` |
 | A speed test on text that repeats itself | the same experts and table rows come back, so it is too fast | use real prompts |
 | A memory test with constant data | the card compresses it and shows more than 1 TB/s | random data and a check of the sum |
 | Waiting in a kernel with a plain block load in a loop | the kernel hangs: the compiler moves the load out of the loop | an atomic load |
@@ -428,7 +639,17 @@ One lesson is about the work itself. In about one day the bibliography grew to 4
 
 The earlier effort also kept the memory of the card below 82 C because of possible transfer errors above that. Nobody verified that limit here. The benchmark prints the temperature, and 62 C was typical.
 
-## 10. For another model or another GPU
+### Graphs that a backend keeps
+
+A recorded graph keeps addresses, sizes and layouts, and no runtime checks at a replay that they still fit. PyTorch describes what happens then: if the memory was freed, a replay "can hit an illegal memory access", and if it belongs to new tensors, the replay "can corrupt the values seen by those tensors" ([notes](https://docs.pytorch.org/docs/2.16/notes/cuda.html#graph-memory-management)). Other projects use three guards. The first is to own the memory: PyTorch takes everything that a capture allocates from a private pool, which lives as long as the graph and all tensors made during the capture. The second is to compare addresses: the graph trees of PyTorch copy changing inputs to a fixed address, check the addresses of the weights at run time, and record again when one has changed ([documentation](https://github.com/pytorch/pytorch/blob/v2.16.0/docs/source/user_guide/torch_compiler/torch.compiler_cudagraph_trees.md)). [vLLM](https://github.com/vllm-project/vllm/blob/6ddf09533610343abc106d27cc8370e9705d6737/vllm/compilation/cuda_graph.py#L393-L402), [SGLang on Intel cards](https://github.com/sgl-project/sglang/blob/b63cb83afa6856f33ccae05eeaa1560dd736d5ea/python/sglang/srt/compilation/xpu_piecewise_backend.py#L110-L119) and [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM/blob/cd49dcbf4497c3b81d82117033f08a19c7fa3e18/tensorrt_llm/_torch/compilation/piecewise_optimizer.py#L283-L290) compare the addresses of the inputs too, but only in a debug mode. The third is to let the object itself say that it is invalid: in Vulkan a command buffer becomes invalid as soon as anything that it uses is destroyed or freed ([specification](https://docs.vulkan.org/spec/latest/chapters/cmdbuffers.html#commandbuffers-lifecycle)), and Metal wants the buffers of an indirect command buffer named again for each run or kept in a residency set ([sample](https://developer.apple.com/documentation/metal/encoding-indirect-command-buffers-on-the-cpu), [residency sets](https://developer.apple.com/documentation/metal/mtlresidencyset)). SYCL and Level Zero leave all of this to the program. A command list must not be destroyed or changed while the card uses it ([`zeCommandListDestroy`, `zeCommandListUpdateMutableCommandsExp`](https://github.com/oneapi-src/level-zero/blob/61e3dd36d7ffe7ae23b2b9407f47d6056da31e12/include/ze_api.h)), and the memory behind a pointer is the business of the program. In the parts that we read, nobody looks at the layout of the data behind an address, because nobody converts weights in place after a recording. The tests of PyTorch are the model for ours: they record, then drop or change a tensor, and expect an error or a new recording ([example](https://github.com/pytorch/pytorch/blob/v2.16.0/test/inductor/test_cudagraph_trees.py#L3770-L3785)).
+
+Rules for this backend, from the three defects of [BIB-494](bibliography/BIB-494.md):
+- The key has two hashes over all nodes, one of the shapes and one of the addresses with the ids of the buffers, and next to it the counter of layout changes. Whatever else a kernel reads must be constant, or it must go into the key.
+- Memory of the backend that a recorded launch reads is never freed or moved before the recording is. A block that is too small stays, and a larger one is added. If this ever needs too much memory, a graph can hold its blocks itself: `set_destruction_callback()` of the command graph runs when the recording is destroyed, and it is in the installed oneAPI 2026.2.
+- The conversion of a weight in place counts as a layout change, and it must not happen while the queue records.
+- Each new kind of such memory or layout gets a case in `tests/test-graph-replay`.
+
+## 11. For another model or another GPU
 
 First of all, search for results with the same model on the same card, also from engines that you do not use. Look at their pull requests and changelogs, not only at papers. Here the first survey covered `llama.cpp`, vLLM, SGLang and engines for NVIDIA cards. Strata, with the same files on the same card, was found only in the third search. Arcane, which runs the same target file and publishes its rounds, was found in the fourth, in the repository of a single person. Their times per round would have been better references from the start than any projection.
 
@@ -445,7 +666,7 @@ Another GPU:
 3. Run the operator tests, then the noise test, then the first trace.
 4. Reuse the method and the questions, not the numbers. The results for the RTX 4070 in [DEFECTS.md](DEFECTS.md) list what failed there and why, which is a good source of questions.
 
-## 11. Keep the record
+## 12. Keep the record
 
 - A result goes into [STATUS.md](bibliography/STATUS.md) with its date, build and file. Failed attempts too.
 - New knowledge with a source goes into an entry of the [bibliography](bibliography/README.md). Ids are never reused or renumbered.

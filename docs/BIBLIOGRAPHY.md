@@ -506,7 +506,7 @@ Entry `BIB-033` collects numerical verification methods (certified pruning, exac
 | [BIB-483](bibliography/BIB-483.md) | More accepted tokens without training: reuse, lookup, second pass, draft length | spec | web, code, derived | |
 | [BIB-484](bibliography/BIB-484.md) | Exact ways to read fewer bytes in a verify round of a mixture of experts | spec | web, code, measured, derived | |
 | [BIB-485](bibliography/BIB-485.md) | Strata: another SYCL engine with the same model files on the same card | sycl | web, code, derived | |
-| [BIB-486](bibliography/BIB-486.md) | Two-stage output head: a 2-bit sketch, exact finalists, and a certificate | spec | measured, derived, web | |
+| [BIB-486](bibliography/BIB-486.md) | Two-stage output head: a 2-bit sketch, exact finalists, and a certificate | spec | measured, derived, code, web, candidate | `CAND-927`, `CAND-928` (implemented), `CAND-929`, `CAND-970` |
 | [BIB-487](bibliography/BIB-487.md) | Arcane and arc-engine: cost of a verified token, draft trees, kernels on Intel cards | sycl | web, derived | |
 | [BIB-488](bibliography/BIB-488.md) | Register count, alignment and cache state: why kernels are slower in the model | sycl | measured, code, web, derived | |
 | [BIB-489](bibliography/BIB-489.md) | What ends a draft on prose, code and math; how many drafted rows to verify | spec | measured, derived, code | |
@@ -514,6 +514,15 @@ Entry `BIB-033` collects numerical verification methods (certified pruning, exac
 | [BIB-491](bibliography/BIB-491.md) | Graphs that are built again when the number of verified rows changes | spec | measured, derived, code, web | |
 | [BIB-492](bibliography/BIB-492.md) | Drafts of more than 7 tokens: a second block, a longer block, or a copy of earlier text | spec | web, code, derived | |
 | [BIB-493](bibliography/BIB-493.md) | Fewer launches for each layer: shared expert, delta net and hyper-connections | sycl | measured, code, derived | |
+| [BIB-494](bibliography/BIB-494.md) | Recorded graphs that are replayed after something behind them changed: three defects, and the tests for them | sycl | measured, code | |
+| [BIB-495](bibliography/BIB-495.md) | Block selection of the sparse attention in long contexts: its cost, its floor, and exact methods | sycl | measured, code, web | `CAND-951`, `CAND-952`, `CAND-953` (implemented) |
+| [BIB-496](bibliography/BIB-496.md) | More accepted tokens per round with the same drafter: drawn drafts, second candidates, and trees with recurrent layers | spec | derived, code, web, candidate | `CAND-954`, `CAND-955` |
+| [BIB-497](bibliography/BIB-497.md) | Joined launches in the attention: matrices with the same inputs, all heads at once, and what the arguments of a kernel cost | sycl | measured, code, derived | |
+| [BIB-498](bibliography/BIB-498.md) | The drafter in detail: launches of its layers, its output search, and a selector in one launch | spec | measured, code, derived, candidate | `CAND-956`, `CAND-957`, `CAND-958`, `CAND-959`, `CAND-960` |
+| [BIB-499](bibliography/BIB-499.md) | Router and first launch of the experts: why joining them does not pay, and what the idle memory bus in front of the experts can do | sycl | measured, code, derived, candidate | `CAND-961`, `CAND-962` |
+| [BIB-500](bibliography/BIB-500.md) | Waiting between the passes of a round: where the card waits for the host, and which waits of the host are not needed | spec | measured, code, web, derived, candidate | `CAND-963`, `CAND-964`, `CAND-965` |
+| [BIB-501](bibliography/BIB-501.md) | Grouping the tokens of a prompt by expert: a sort that costs 22 ms per batch, and a schedule that needs neither atomics nor a sort | sycl | measured, code, web, derived, candidate | `CAND-966` |
+| [BIB-502](bibliography/BIB-502.md) | Training the drafter on one Arc card: public code and data, small features, and a test that decides within two hours | spec | web, code, measured, derived, candidate | `CAND-967`, `CAND-968`, `CAND-969` |
 
 ## Candidate techniques ranked for this machine
 
@@ -1079,6 +1088,26 @@ Tier 1 (B70 SYCL): lossless, highest leverage on current `8.78 ms/tok` PTI hot b
 494. `CAND-948` The hyper-connections before a block in two launches, with the norm inside the down projection (`BIB-493`).
 495. `CAND-949` An attention kernel for up to 8 tokens that stops at the last cell in use, so that the graph can always show the whole cache (`BIB-491`).
 496. `CAND-950` Recordings of graphs that survive a pause between requests, and that are made when the server starts (`BIB-491`).
+497. `CAND-951` One list of cells for each token up to 8 tokens, so that the fast attention kernel also runs in long contexts (`BIB-495`). Implemented 2026-12-25 (`0ab2fd02c`, `ee68f90b7`).
+498. `CAND-952` Exact selection of the blocks by the maxima of groups, with one read of the keys (`BIB-495`). Implemented 2026-12-25 (`60cc886fa`).
+499. `CAND-953` The visible blocks as a range for each token, and tables of the cells that stay on the card (`BIB-495`). Implemented 2026-12-25 without any table of cells (`203a60727`).
+500. `CAND-954` Drawn drafts with a rejection step for sampled requests, with the top-p of the target and a sharper distribution of the draft (`BIB-496`).
+501. `CAND-955` The same random noise for drafter and target, so that the text of a seed stays the same (`BIB-496`).
+502. `CAND-956` No output search for the first position of the drafter, whose result nobody reads (`BIB-498`).
+503. `CAND-957` A smaller safety distance in the output search of the drafter, which needs no complete list (`BIB-498`).
+504. `CAND-958` The selector of the drafter in one launch (`BIB-498`).
+505. `CAND-959` The rotation in front of the output search with 16 threads for each token (`BIB-498`).
+506. `CAND-960` The layers of the drafter in 7 instead of 15 launches, and the features copied in one launch (`BIB-498`).
+507. `CAND-961` The launch that chooses the experts loads the matrices of the shared expert into the L2 cache (`BIB-499`).
+508. `CAND-962` The threads that choose the experts ask for the first tiles of these experts (`BIB-499`).
+509. `CAND-963` A context waits only for work of its own, so the host samples while the card calculates the features (`BIB-500`).
+510. `CAND-964` The feature pass directly behind the target pass, with an event for the results of the target (`BIB-500`).
+511. `CAND-965` No wait for the second server thread if it has no task (`BIB-500`).
+512. `CAND-966` The expert schedule of a prompt by counting, with one independent thread for each expert, without the sort of today (`BIB-501`).
+513. `CAND-967` The far text that the drafter needs, found on the host or by the indexer of the target, moved into the window of the drafter (`BIB-502`).
+514. `CAND-968` The change that a drafter for agent sessions made to its base, added to version 9 with a small factor (`BIB-502`).
+515. `CAND-969` A training run from version 9 with features behind a fixed `fc`, first 1,000 steps in less than two hours (`BIB-502`).
+516. `CAND-970` The list of the best tokens from the card also for requests with tools, with the full head only for a position that the list cannot decide (`BIB-486`).
 
 Tier 2 (B70 SYCL): lossless, medium effort, MoE fusion and Level Zero / IGC polish.
 1. `CAND-46` Add `if constexpr (replay)` support to `launch_gated_delta_net_esimd` (`gated_delta_net.cpp:695`) so `K=1` GDN Replay (PR `#32944` / `ReplaySSM` arXiv:2610.13778) stays on ESIMD during `draft-mtp` verify, saving `94.5 MB` (`~0.19 ms`) of state snapshot writes per 4-token verify step (`BIB-040`).
