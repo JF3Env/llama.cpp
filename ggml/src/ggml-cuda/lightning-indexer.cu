@@ -1086,7 +1086,7 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) 
     GGML_TENSOR_LOCALS(int64_t, ne, dst, ne)
     GGML_TENSOR_LOCALS(size_t,  nb, dst, nb)
 
-    if (neq0 != 128) {
+    if (neq0 != 128 || m->type != GGML_TYPE_F16) {
         return false;
     }
 

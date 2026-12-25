@@ -208,7 +208,8 @@ bool ggml_sycl_internal_top_k_rows_supported(const ggml_tensor * op) {
         return false;
     }
     const int n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
-    return n_group >= 1 && n_group <= 32;
+    const int n_blk   = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 2);
+    return n_group >= 1 && n_group <= 32 && n_blk >= 1 && (op->src[2] == nullptr || op->src[2]->ne[0] == n_blk);
 }
 
 template <typename T, bool DUAL, bool USE_SLM>
@@ -312,7 +313,7 @@ static void top_k_rows_grouped_sycl_launch(
                     if (rows != 0) {
                         const int64_t e0 = (n_listed + rank) * n_blk;
                         for (int64_t i = 0; i < n_blk; ++i) {
-                            emit(e0 + i, blocks_d ? blocks_d[i * sb0 + p * sb1] : static_cast<int32_t>(p), rows);
+                            emit(e0 + i, blocks_d ? blocks_d[i * sb0 + p * sb1] : static_cast<int32_t>(p * n_blk + i), rows);
                         }
                     }
                     n_listed += total;
@@ -466,7 +467,7 @@ static void top_k_rows_grouped_compact_sycl_launch(
                     rows_of[p] = 0u;
                     const int64_t e0 = static_cast<int64_t>(idx) * n_blk;
                     for (int64_t i = 0; i < n_blk; ++i) {
-                        emit(e0 + i, blocks_d ? blocks_d[i * sb0 + p * sb1] : static_cast<int32_t>(p), rows);
+                        emit(e0 + i, blocks_d ? blocks_d[i * sb0 + p * sb1] : static_cast<int32_t>(p * n_blk + i), rows);
                     }
                 }
 
@@ -516,7 +517,7 @@ static void top_k_rows_grouped_sycl(ggml_backend_sycl_context & ctx, ggml_tensor
 
     const int64_t slm_limit   = n_groups == 1 ? 16384 : 8192;
     const bool    use_slm     = n_pick <= slm_limit;
-    const bool    use_compact = !use_slm && blocks != nullptr && (n_group * top_k->ne[0] <= 4096) && (n_pick > 4096);
+    const bool    use_compact = !use_slm && (n_group * top_k->ne[0] <= 4096) && (n_pick > 4096);
 
     ggml_sycl_pool_alloc<uint32_t> rows_of_alloc(ctx.pool());
     uint32_t * zeroed_rows = nullptr;
@@ -537,7 +538,7 @@ static void top_k_rows_grouped_sycl(ggml_backend_sycl_context & ctx, ggml_tensor
     int32_t       * dst_i_d  = DUAL ? static_cast<int32_t *>(dst_i32->data) : nullptr;
 
     const int64_t n_top   = top_k->ne[0];
-    const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
+    const int64_t n_blk   = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 2);
     const int64_t n_extra = extra  ? extra->ne[0]  : 0;
 
     const size_t si = sizeof(int32_t);
@@ -622,7 +623,7 @@ static void top_k_rows_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * dst, 
     const int64_t ne2     = top_k->ne[2];
     const int64_t n_top   = top_k->ne[0];
     const int64_t n_pick  = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
-    const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
+    const int64_t n_blk   = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 2);
     const int64_t n_extra = extra  ? extra->ne[0]  : 0;
 
     GGML_ASSERT(dst->nb[0] == sizeof(T));
@@ -832,7 +833,7 @@ static void top_k_rows_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * dst, 
                             if (live && score_d) {
                                 live = score_d[p * ss0 + i1 * ss1 + i2 * ss2 + i3 * ss3] > -INFINITY;
                             }
-                            int32_t c = live ? (blocks_d ? blocks_d[b * sb0 + p * sb1] : p) : -1;
+                            int32_t c = live ? (blocks_d ? blocks_d[b * sb0 + p * sb1] : (int32_t) (p * n_blk + b)) : -1;
                             if (c < 0 || c >= n_kv) {
                                 c = -1;
                             }
@@ -875,7 +876,7 @@ static void top_k_rows_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * dst, 
                                     for (int64_t b = lane; b < n_blk; b += WARP_SIZE) {
                                         const int64_t d = d0 + b;
                                         if (d < n_res) {
-                                            int32_t c = live ? (blocks_d ? blocks_d[b * sb0 + p * sb1] : (int32_t) p) : -1;
+                                            int32_t c = live ? (blocks_d ? blocks_d[b * sb0 + p * sb1] : (int32_t) (p * n_blk + b)) : -1;
                                             if (c < 0 || c >= n_kv) {
                                                 c = -1;
                                             }
@@ -986,7 +987,7 @@ static void top_k_rows_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * dst, 
                                 for (int64_t b = lane; b < n_blk; b += WARP_SIZE) {
                                     const int64_t d = d0 + b;
                                     if (d < n_res) {
-                                        int32_t c = live ? (blocks_d ? blocks_d[b * sb0 + p * sb1] : (int32_t) p) : -1;
+                                        int32_t c = live ? (blocks_d ? blocks_d[b * sb0 + p * sb1] : (int32_t) (p * n_blk + b)) : -1;
                                         if (c < 0 || c >= n_kv) {
                                             c = -1;
                                         }
@@ -1078,7 +1079,7 @@ static void top_k_rows_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * dst, 
                             live = score_d[p * ss0 + i1 * ss1 + i2 * ss2 + i3 * ss3] > -INFINITY;
                         }
                         if (live) {
-                            c = blocks_d ? blocks_d[(e % n_blk) * sb0 + p * sb1] : p;
+                            c = blocks_d ? blocks_d[(e % n_blk) * sb0 + p * sb1] : (int32_t) (p * n_blk + e % n_blk);
                         }
                     } else if (e < n_top * n_blk + n_extra) {
                         c = extra_d[(e - n_top * n_blk) * se0 + i1 * se1 + i2 * se2 + i3 * se3];

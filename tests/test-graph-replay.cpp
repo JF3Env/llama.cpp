@@ -252,7 +252,7 @@ static result test_memory_of_a_larger_graph(const backends & b) {
             ggml_tensor * args[] = { in.picks(n_top, n_tokens, n_blocks), nullptr, in.numbers(4, n_blocks), nullptr };
             ggml_tensor * out    = ggml_custom_4d(ctx, GGML_TYPE_I32, n_group * n_top * 4, (n_tokens + n_group - 1) / n_group, 1, 1, args, 4, nullptr,
                                                   GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_top_k_rows"));
-            const int32_t params[] = { n_blocks * 4, n_group };
+            const int32_t params[] = { n_blocks * 4, n_group, 4 };
             memcpy(&out->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
             return out;
         };

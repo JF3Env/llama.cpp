@@ -2,17 +2,36 @@
 #include "dequantize.hpp"
 #include "xmx.hpp"
 
+// the part of the keys that a token sees: an F16 mask that is added to the scores, or an I32 range of keys
+struct li_mask {
+    const char * data;
+    size_t       nb1;
+    size_t       nb3;
+    int64_t      ne3;
+    bool         range;
+
+    li_mask(const ggml_tensor * m, int64_t batch0) :
+        data((const char *) m->data + batch0*m->nb[1]), nb1(m->nb[1]), nb3(m->nb[3]), ne3(m->ne[3]), range(m->type == GGML_TYPE_I32) {}
+
+    float apply(float score, int64_t i_kv, int64_t i_batch, int64_t i_stream) const {
+        const char * row = data + i_batch*nb1 + (i_stream % ne3)*nb3;
+        if (range) {
+            const int32_t * keys = (const int32_t *) row;
+            return keys[0] <= i_kv && i_kv < keys[1] ? score : -INFINITY;
+        }
+        return score + static_cast<float>(((const sycl::half *) row)[i_kv]);
+    }
+};
+
 // one sub-group of 4 x WARP_SIZE work-items per row: the most rows one launch can take
 static constexpr int64_t LI_F32_MAX_ROWS = INT32_MAX / (4 * WARP_SIZE) * 4;
 
 static void lightning_indexer_f32_sycl(
-        const char * q, const char * k, const char * w, const char * m, float * dst,
+        const char * q, const char * k, const char * w, li_mask m, float * dst,
         int64_t n_embd, int64_t n_head, int64_t n_batch, int64_t n_stream, int64_t n_kv,
-        int64_t nem3,
         int64_t nbq1, int64_t nbq2, int64_t nbq3,
         int64_t nbk2, int64_t nbk3,
         int64_t nbw1, int64_t nbw3,
-        int64_t nbm1, int64_t nbm3,
         int64_t nb1, int64_t nb3,
         ggml_type k_type,
         int64_t row0,
@@ -143,11 +162,10 @@ static void lightning_indexer_f32_sycl(
             }
 
             if (lane == 0) {
-                const sycl::half * m_base = (const sycl::half *) (m + i_batch*nbm1 + (i_stream % nem3)*nbm3);
                 // flat-index store: storing through a strided base pointer
                 // hangs/misroutes writes on this stack when n_batch*n_stream > 1
                 const int64_t dst_idx = i_kv + i_batch*(nb1/sizeof(float)) + i_stream*(nb3/sizeof(float));
-                dst[dst_idx] = score + static_cast<float>(m_base[i_kv]);
+                dst[dst_idx] = m.apply(score, i_kv, i_batch, i_stream);
             }
         });
 }
@@ -200,13 +218,12 @@ static inline void li_load8_q8_0(const char * k_row, const int lane, float * out
 template <typename k_t, int NBATCH = 1, bool INDEXED = false>
 static void lightning_indexer_vec_sycl(
         const char * q, const char * k, const int32_t * k_idx,
-        const char * w, const char * m, char * dst,
-        int n_head, int n_batch, int n_stream, int n_kv, int nem3, int n_kv_groups,
+        const char * w, li_mask m, char * dst,
+        int n_head, int n_batch, int n_stream, int n_kv, int n_kv_groups,
         int64_t k_nrows, int64_t idx_ne1, size_t idx_s0, size_t idx_s1,
         size_t nbq1, size_t nbq2, size_t nbq3,
         size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw3,
-        size_t nbm1, size_t nbm3,
         size_t nb1, size_t nb3,
         queue_ptr stream) {
 
@@ -293,10 +310,9 @@ static void lightning_indexer_vec_sycl(
 #pragma unroll
                 for (int t = 0; t < NBATCH; ++t) {
                     const int i_batch = i_batch0 + t;
-                    const sycl::half * m_row = (const sycl::half *) (m + (size_t) i_batch*nbm1 + (size_t) (i_stream % nem3)*nbm3);
                     // flat-index store, as in lightning_indexer_f32_sycl
                     const size_t dst_idx = i_kv + (size_t) i_batch*(nb1/sizeof(float)) + (size_t) i_stream*(nb3/sizeof(float));
-                    ((float *) dst)[dst_idx] = score[t] + static_cast<float>(m_row[i_kv]);
+                    ((float *) dst)[dst_idx] = m.apply(score[t], i_kv, i_batch, i_stream);
                 }
             }
         });
@@ -319,13 +335,12 @@ template <typename k_t, typename S, bool DIRECT_B, bool INDEXED = false>
 static void lightning_indexer_xmx_sycl(
         ggml_backend_sycl_context & ctx,
         const char * q, const char * k, const int32_t * k_idx,
-        const char * w, const char * m, char * dst,
-        int n_head, int n_batch, int n_stream, int n_kv, int nem3,
+        const char * w, li_mask m, char * dst,
+        int n_head, int n_batch, int n_stream, int n_kv,
         int64_t k_nrows, int64_t idx_ne1, size_t idx_s0, size_t idx_s1,
         size_t nbq1, size_t nbq2, size_t nbq3,
         size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw3,
-        size_t nbm1, size_t nbm3,
         size_t nb1, size_t nb3,
         queue_ptr stream) {
 
@@ -477,9 +492,8 @@ static void lightning_indexer_xmx_sycl(
                                 for (int t = 0; t < S::TOK; ++t) {
                                     if (t < n_t) {
                                         const size_t i_batch = t0 + t;
-                                        const sycl::half * m_row = (const sycl::half *) (m + i_batch*nbm1 + (size_t) (i_stream % nem3)*nbm3);
                                         const size_t dst_idx = i_kv + i_batch*(nb1/sizeof(float)) + (size_t) i_stream*(nb3/sizeof(float));
-                                        ((float *) dst)[dst_idx] = score[t][c] + static_cast<float>(m_row[i_kv]);
+                                        ((float *) dst)[dst_idx] = m.apply(score[t][c], i_kv, i_batch, i_stream);
                                     }
                                 }
                             }
@@ -521,7 +535,6 @@ static bool lightning_indexer_fast_sycl(
     const int n_batch  = q->ne[2];
     const int n_stream = q->ne[3];
     const int n_kv     = dst->src[1]->ne[2];
-    const int nem3     = m->ne[3];
 
     const int32_t * k_idx_d = INDEXED ? (const int32_t *) k_idx->data : nullptr;
     const int64_t   k_nrows = INDEXED ? k_raw->ne[1] : n_kv;
@@ -553,10 +566,10 @@ static bool lightning_indexer_fast_sycl(
                                           S::TN == 16 && S::SG == 16;
                 lightning_indexer_xmx_sycl<k_t, S, direct_b, INDEXED>(ctx,
                     (const char *) q->data, (const char *) k->data, k_idx_d,
-                    (const char *) w->data, (const char *) m->data, (char *) dst->data,
-                    n_head, n_batch, n_stream, n_kv, nem3,
+                    (const char *) w->data, li_mask(m, 0), (char *) dst->data,
+                    n_head, n_batch, n_stream, n_kv,
                     k_nrows, idx_ne1, idx_s0, idx_s1,
-                    q->nb[1], q->nb[2], q->nb[3], nbk2, nbk3, w->nb[1], w->nb[3], m->nb[1], m->nb[3], dst->nb[1], dst->nb[3],
+                    q->nb[1], q->nb[2], q->nb[3], nbk2, nbk3, w->nb[1], w->nb[3], dst->nb[1], dst->nb[3],
                     ctx.stream());
                 launched = true;
                 }
@@ -580,10 +593,10 @@ static bool lightning_indexer_fast_sycl(
             lightning_indexer_vec_sycl<k_t, NBATCH, INDEXED>(
                 (const char *) q->data + b0*q->nb[2], (const char *) k->data, k_idx_d,
                 (const char *) w->data + b0*w->nb[1],
-                (const char *) m->data + b0*m->nb[1], (char *) dst->data + b0*dst->nb[1],
-                n_head, count, n_stream, n_kv, nem3, n_kv_groups,
+                li_mask(m, b0), (char *) dst->data + b0*dst->nb[1],
+                n_head, count, n_stream, n_kv, n_kv_groups,
                 k_nrows, idx_ne1, idx_s0, idx_s1,
-                q->nb[1], q->nb[2], q->nb[3], nbk2, nbk3, w->nb[1], w->nb[3], m->nb[1], m->nb[3], dst->nb[1], dst->nb[3],
+                q->nb[1], q->nb[2], q->nb[3], nbk2, nbk3, w->nb[1], w->nb[3], dst->nb[1], dst->nb[3],
                 ctx.stream());
         };
         if (count == 8) {
@@ -621,7 +634,7 @@ void ggml_sycl_op_lightning_indexer(ggml_backend_sycl_context & ctx, ggml_tensor
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
     GGML_ASSERT(  q->type == GGML_TYPE_F32);
     GGML_ASSERT(  w->type == GGML_TYPE_F32);
-    GGML_ASSERT(  m->type == GGML_TYPE_F16);
+    GGML_ASSERT(  m->type == GGML_TYPE_F16 || m->type == GGML_TYPE_I32);
     GGML_ASSERT(k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_BF16 ||
                 k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q5_1 || k->type == GGML_TYPE_Q5_0 ||
                 k->type == GGML_TYPE_Q4_1 || k->type == GGML_TYPE_Q4_0 || k->type == GGML_TYPE_IQ4_NL);
@@ -631,15 +644,13 @@ void ggml_sycl_op_lightning_indexer(ggml_backend_sycl_context & ctx, ggml_tensor
     GGML_TENSOR_LOCALS(int64_t, nek, k, ne);
     GGML_TENSOR_LOCALS(size_t,  nbk, k, nb);
     GGML_TENSOR_LOCALS(size_t,  nbw, w, nb);
-    GGML_TENSOR_LOCALS(int64_t, nem, m, ne);
-    GGML_TENSOR_LOCALS(size_t,  nbm, m, nb);
     GGML_TENSOR_LOCALS(int64_t, ne, dst, ne);
     GGML_TENSOR_LOCALS(size_t,  nb, dst, nb);
 
     // input rows must be contiguous
     GGML_ASSERT(nbq0 == ggml_type_size(q->type));
     GGML_ASSERT(nbk0 == ggml_type_size(k->type));
-    GGML_ASSERT(nbm0 == ggml_type_size(m->type));
+    GGML_ASSERT(m->nb[0] == ggml_type_size(m->type));
     GGML_ASSERT(nb0  == ggml_type_size(dst->type));
 
     const int64_t n_embd   = neq0;
@@ -656,9 +667,8 @@ void ggml_sycl_op_lightning_indexer(ggml_backend_sycl_context & ctx, ggml_tensor
     const bool aligned = reinterpret_cast<uintptr_t>(q->data) % 16 == 0 && k_aligned &&
                          nbq1 % 16 == 0 && nbq2 % 16 == 0 && nbq3 % 16 == 0;
     const int64_t max_index = INT32_MAX - 128;
-    const bool small_shape = n_head > 0 && n_batch > 0 && n_stream > 0 && n_kv > 0 && nem3 > 0 &&
-                             n_head <= max_index && n_batch <= max_index && n_stream <= max_index &&
-                             n_kv <= max_index && nem3 <= max_index;
+    const bool small_shape = n_head > 0 && n_batch > 0 && n_stream > 0 && n_kv > 0 &&
+                             n_head <= max_index && n_batch <= max_index && n_stream <= max_index && n_kv <= max_index;
     if (g_ggml_sycl_lightning_indexer && aligned && small_shape) {
         const int type_bit = k->type == GGML_TYPE_F32  ? GGML_SYCL_LIGHTNING_INDEXER_XMX_F32 :
                              k->type == GGML_TYPE_F16  ? GGML_SYCL_LIGHTNING_INDEXER_XMX_F16 :
@@ -686,12 +696,11 @@ void ggml_sycl_op_lightning_indexer(ggml_backend_sycl_context & ctx, ggml_tensor
     for (int64_t row0 = 0; row0 < n_batch * n_stream * n_kv; row0 += LI_F32_MAX_ROWS) {
         lightning_indexer_f32_sycl(
                 (const char *) q->data, (const char *) k->data,
-                (const char *) w->data, (const char *) m->data, (float *) dst->data,
-                n_embd, n_head, n_batch, n_stream, n_kv, nem3,
+                (const char *) w->data, li_mask(m, 0), (float *) dst->data,
+                n_embd, n_head, n_batch, n_stream, n_kv,
                 nbq1, nbq2, nbq3,
                 nbk2, nbk3,
                 nbw1, nbw3,
-                nbm1, nbm3,
                 nb1, nb3,
                 k->type,
                 row0,
@@ -708,7 +717,7 @@ void ggml_sycl_op_lightning_indexer_indexed(ggml_backend_sycl_context & ctx, ggm
     const ggml_tensor * m = dst->src[3];
 
     GGML_ASSERT(dst->type == GGML_TYPE_F32 && q->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 &&
-                m->type == GGML_TYPE_F16 && k_raw != nullptr && k_raw->type == GGML_TYPE_Q8_0 &&
+                (m->type == GGML_TYPE_F16 || m->type == GGML_TYPE_I32) && k_raw != nullptr && k_raw->type == GGML_TYPE_Q8_0 &&
                 k_idx != nullptr && k_idx->type == GGML_TYPE_I32);
 
     const int64_t n_embd   = q->ne[0];

@@ -865,9 +865,10 @@ struct test_lightning_indexer : public test_case {
 
     const ggml_type type_K;
     const int pad;
+    const bool range; // the mask is a range of keys
 
     std::string vars() override {
-        return VARS_TO_STR7(hsk, nh, kv, nb, ns, nm, type_K) + (pad ? ",pad=" + std::to_string(pad) : "");
+        return VARS_TO_STR7(hsk, nh, kv, nb, ns, nm, type_K) + (pad ? ",pad=" + std::to_string(pad) : "") + (range ? ",range=1" : "");
     }
 
     double max_nmse_err() override {
@@ -897,8 +898,9 @@ struct test_lightning_indexer : public test_case {
         return ((2 * hsk + 2) * nh + 1) * kv * nb * ns;
     }
 
-    test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16, int pad = 0)
-        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K), pad(pad) {}
+    test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16, int pad = 0,
+            bool range = false)
+        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K), pad(pad), range(range) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk + pad, nh, nb, ns);
@@ -921,8 +923,10 @@ struct test_lightning_indexer : public test_case {
         ggml_set_param(w);
         ggml_set_name(w, "w");
 
-        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, nm);
-        ggml_set_param(m);
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, range ? GGML_TYPE_I32 : GGML_TYPE_F16, range ? 2 : kv, nb, 1, nm);
+        if (!range) {
+            ggml_set_param(m);
+        }
         ggml_set_name(m, "m");
 
         ggml_tensor * out = ggml_lightning_indexer(ctx, q, k, w, m);
@@ -933,7 +937,18 @@ struct test_lightning_indexer : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
-            if (strcmp(t->name, "m") == 0) {
+            if (strcmp(t->name, "m") == 0 && range) {
+                // all the keys, no key, then random ranges
+                std::mt19937 gen(0x4C49);
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (size_t i = 0; i < data.size(); i += 2) {
+                    const int32_t a = i == 0 ? 0 : i == 2 ? kv/2 : gen() % (kv + 1);
+                    const int32_t b = i == 0 ? kv : i == 2 ? kv/2 : gen() % (kv + 1);
+                    data[i]     = std::min(a, b);
+                    data[i + 1] = std::max(a, b);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "m") == 0) {
                 init_tensor_kq_mask(t);
             } else {
                 init_tensor_uniform(t);
@@ -1140,16 +1155,17 @@ struct test_top_k_rows : public test_top_k_mask {
     const ggml_type type_res;
     const int64_t   n_pad;
     const int64_t   n_group;
+    const bool      table; // false: block p has the cells p*n_blk ... p*n_blk + n_blk - 1
 
     std::string vars() override {
-        return VARS_TO_STR11(type_res, n_kv, n_blk, n_pick, n_top, n_extra, score, nb, ns, n_pad, n_group);
+        return VARS_TO_STR12(type_res, n_kv, n_blk, n_pick, n_top, n_extra, score, nb, ns, n_pad, n_group, table);
     }
 
     test_top_k_rows(ggml_type type_res = GGML_TYPE_I32, int64_t n_kv = 256, int64_t n_blk = 4, int64_t n_pick = 64,
             int64_t n_top = 16, int64_t n_extra = 3, bool score = true, int64_t nb = 32, int64_t ns = 1, int64_t n_pad = 5,
-            bool real = false, int64_t n_group = 1)
+            bool real = false, int64_t n_group = 1, bool table = true)
         : test_top_k_mask(GGML_TYPE_F16, n_kv, n_blk, n_pick, n_top, n_extra, score, nb, 1, ns, real), type_res(type_res), n_pad(n_pad),
-          n_group(n_group) {}
+          n_group(n_group), table(table) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * top_k = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_top, nb, 1, ns);
@@ -1162,7 +1178,7 @@ struct test_top_k_rows : public test_top_k_mask {
         }
 
         ggml_tensor * blocks = nullptr;
-        if (n_blk > 0) {
+        if (n_blk > 0 && table) {
             blocks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_blk, n_pick);
             ggml_set_name(blocks, "blocks");
         }
@@ -1182,7 +1198,7 @@ struct test_top_k_rows : public test_top_k_mask {
         ggml_tensor * args[] = { top_k, s, blocks, extra };
         ggml_tensor * out = ggml_custom_4d(ctx, type_res, n_res, ne1, 1, ns, args, 4, nullptr, GGML_N_TASKS_MAX,
                 const_cast<char *>("ggml_internal_top_k_rows"));
-        const int32_t params[2] = { (int32_t) n_kv, (int32_t) n_group };
+        const int32_t params[3] = { (int32_t) n_kv, (int32_t) n_group, (int32_t) std::max<int64_t>(n_blk, 1) };
         memcpy(&out->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
         ggml_set_name(out, "out");
 
@@ -1348,6 +1364,18 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 64, 1, 232, false, 8));
         test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 16, 1, 232, true, 8));
         test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 21, 1, 232, true, 8));
+        // the cells of a block without a table
+        test_cases.emplace_back(new test_top_k_rows(type, 1001, 4, 70, 16, 3, true, 7, 1, 0, false, 1, false));
+        test_cases.emplace_back(new test_top_k_rows(type, 1024, 8, 200, 32, 5, false, 3, 2, 11, false, 1, false));
+        test_cases.emplace_back(new test_top_k_rows(type, 1024, 4, 200, 32, 5, true, 6, 2, 11, false, 3, false));
+        test_cases.emplace_back(new test_top_k_rows(type, 8192, 4, 2048, 512, 3, true, 4, 1, 253, false, 1, false));
+        // a cache of 400k cells
+        for (bool table : { true, false }) {
+            test_cases.emplace_back(new test_top_k_rows(type, 409600, 4, 104448, 512, 3, true, 1, 1, 253, true, 1, table));
+            test_cases.emplace_back(new test_top_k_rows(type, 409600, 4, 104448, 512, 3, true, 5, 1, 253, false, 1, table));
+            test_cases.emplace_back(new test_top_k_rows(type, 409600, 4, 104448, 512, 3, true, 16, 1, 232, false, 8, table));
+            test_cases.emplace_back(new test_top_k_rows(type, 409600, 4, 104448, 512, 3, true, 32, 1, 232, false, 16, table));
+        }
     }
 
 #if 0
@@ -2191,6 +2219,15 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, type_K, 16));
     }
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, GGML_TYPE_F32, 1));
+
+    // a range of keys as the mask
+    for (ggml_type type_K : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
+        for (int bs : { 1, 5, 33 }) {
+            test_cases.emplace_back(new test_lightning_indexer(128, 4, 1000, bs, 1, 1, type_K, 0, true));
+        }
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 255, 9, 2, 2, type_K, 0, true));
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 255, 9, 2, 1, type_K, 0, true));
+    }
 
     for (int kv : { 1, 64, 65, 4097 }) {
         test_cases.emplace_back(new test_lightning_indexer_get_rows(kv, 1));

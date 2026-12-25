@@ -1821,7 +1821,7 @@ struct test_hadamard_set_rows : public test_case {
     }
 };
 
-// QSA k-pool: gather kpool key rows, take their mean, RMS_NORM -> MUL -> ROPE, then store into the pooled half of the same rows
+// QSA k-pool: gather kpool key rows, take their mean, RMS_NORM -> MUL -> ROPE, then store into the table of the pooled keys
 struct test_kpool_store : public test_case {
     const ggml_type type;
     const int64_t   n;
@@ -1842,18 +1842,22 @@ struct test_kpool_store : public test_case {
     }
 
     double max_nmse_err() override {
-        // the rope angle can move one value of a quantized row to the next step
-        return ggml_is_quantized(type) ? 1e-6 : 1e-7;
+        if (!ggml_is_quantized(type)) {
+            return 1e-7;
+        }
+        // the rope angle can move one value of each new row to the next step: the new rows reach about 3, the values of the others are between -1 and 1
+        const double step = 3.0 / 127.0;
+        return n_new * step * step / (n * n_slots() / 3.0);
     }
 
     bool run_whole_graph() override { return true; }
 
     int64_t n_cells() const { return 4 * kpool * n_new; }
+    int64_t n_slots() const { return 4 * n_new; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * k = ggml_new_tensor_2d(ctx, type, 2 * n, n_cells());
-        ggml_tensor * key_gate = ggml_view_2d(ctx, k, n, n_cells(), k->nb[1], 0);
-        ggml_tensor * pooled   = ggml_view_2d(ctx, k, n, n_cells(), k->nb[1], ggml_row_size(type, n));
+        ggml_tensor * keys   = ggml_new_tensor_2d(ctx, type, n, n_cells());
+        ggml_tensor * pooled = ggml_new_tensor_2d(ctx, type, n, n_slots());
 
         ggml_tensor * src_i = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kpool * n_new);
         ggml_set_name(src_i, "src_i");
@@ -1863,7 +1867,7 @@ struct test_kpool_store : public test_case {
         ggml_set_name(pos, "pos");
         ggml_tensor * norm_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
 
-        ggml_tensor * rows = ggml_reshape_3d(ctx, ggml_get_rows(ctx, key_gate, src_i), n, kpool, n_new);
+        ggml_tensor * rows = ggml_reshape_3d(ctx, ggml_get_rows(ctx, keys, src_i), n, kpool, n_new);
         ggml_tensor * acc  = nullptr;
         for (int64_t i = 0; i < kpool; ++i) {
             ggml_tensor * slice = ggml_view_2d(ctx, rows, n, n_new, rows->nb[2], i * rows->nb[1]);
@@ -1893,7 +1897,7 @@ struct test_kpool_store : public test_case {
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int32_t));
             } else if (strcmp(t->name, "dst_i") == 0) {
-                std::vector<int64_t> rows(n_cells());
+                std::vector<int64_t> rows(n_slots());
                 std::iota(rows.begin(), rows.end(), 0);
                 std::shuffle(rows.begin(), rows.end(), rng);
                 ggml_backend_tensor_set(t, rows.data(), 0, n_new * sizeof(int64_t));

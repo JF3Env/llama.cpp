@@ -20322,9 +20322,10 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 const ggml_tensor * w = op->src[2];
                 const ggml_tensor * m = op->src[3];
 
-                // the q/w/m types and the shape relationships between q, k, w, m and dst
+                // the q/w types and the shape relationships between q, k, w, m and dst
                 // are already asserted in ggml_lightning_indexer()
-                if (!ggml_vk_lightning_indexer_k_type_supported(k->type) || !ggml_vk_lightning_indexer_shmem_support(device)) {
+                if (m->type != GGML_TYPE_F16 ||
+                    !ggml_vk_lightning_indexer_k_type_supported(k->type) || !ggml_vk_lightning_indexer_shmem_support(device)) {
                     return false;
                 }
 
@@ -20357,6 +20358,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     return false;
                 }
                 const ggml_tensor * top_k = op->src[0];
+                if (op->src[2] == nullptr && ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 2) != 1) {
+                    return false;
+                }
                 // contiguous rows everywhere, and contiguous blocks
                 if (!ggml_is_contiguous_rows(op) || !ggml_is_contiguous_rows(top_k) ||
                     (op->src[1] && !ggml_is_contiguous_rows(op->src[1])) ||

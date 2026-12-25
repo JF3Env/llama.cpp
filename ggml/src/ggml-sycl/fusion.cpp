@@ -2450,6 +2450,7 @@ int ggml_sycl_try_fuse_top_k_rows_pair(ggml_backend_sycl_context & ctx, ggml_cgr
             dst_i32->type != GGML_TYPE_I32 || (dst_mask->type != GGML_TYPE_F16 && dst_mask->type != GGML_TYPE_F32) ||
             ggml_get_op_params_i32(n0, GGML_INTERNAL_OP_PARAMS + 0) != ggml_get_op_params_i32(n1, GGML_INTERNAL_OP_PARAMS + 0) ||
             n_groups != ggml_get_op_params_i32(n1, GGML_INTERNAL_OP_PARAMS + 1) ||
+            ggml_get_op_params_i32(n0, GGML_INTERNAL_OP_PARAMS + 2) != ggml_get_op_params_i32(n1, GGML_INTERNAL_OP_PARAMS + 2) ||
             dst_mask->nb[0] != ggml_type_size(dst_mask->type) || dst_i32->nb[0] != sizeof(int32_t) ||
             dst_mask->ne[0] != dst_i32->ne[0] || dst_mask->ne[2] != dst_i32->ne[2] || dst_mask->ne[3] != dst_i32->ne[3]) {
         return 0;
