@@ -27,31 +27,41 @@ static bool is_expert_type(ggml_type type) {
     return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
 }
 
-static bool can_be_tiles(ggml_backend_sycl_context & ctx, const ggml_tensor * w) {
+bool ggml_sycl_can_be_tiles(const ggml_backend_sycl_context & ctx, const ggml_tensor * w) {
     if (ggml_sycl_is_in_tiles(w)) {
         return true;
     }
-    const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(w->extra);
-    if (extra == nullptr || extra->optimized_feature.reorder || w->buffer->buft != ggml_backend_sycl_buffer_type(ctx.device)) {
-        return false;
-    }
-    if (!ggml_is_contiguous(w) || w->ne[0] % QK_K != 0 || w->ne[1] % ROWS != 0 || w->ne[3] != 1 || w->ne[2] > GGML_SYCL_MMID_SCHED_MAX_EXPERTS || (uintptr_t) w->data % 8 != 0) {
-        return false;
-    }
-    // a tile on its way into the new layout, and the counters of the schedule
-    const size_t local_mem = ctx.stream()->get_device().get_info<sycl::info::device::local_mem_size>();
-    return ROWS * w->nb[1] <= local_mem && 3 * (w->ne[2] + 1) * sizeof(uint32_t) <= local_mem;
+    const auto * extra    = static_cast<const ggml_tensor_extra_gpu *>(w->extra);
+    const bool   has_rest = w->type == GGML_TYPE_Q8_0 && w->ne[2] == 1 && w->ne[1] % ROWS == REST;
+    return extra != nullptr && !extra->optimized_feature.reorder && w->buffer->buft == ggml_backend_sycl_buffer_type(ctx.device) && ggml_is_contiguous(w) && w->ne[0] % QK_K == 0 &&
+           (w->ne[1] % ROWS == 0 || has_rest) && w->ne[3] == 1 && (uintptr_t) w->data % 8 == 0;
 }
 
-static void make_tiles(ggml_backend_sycl_context & ctx, const ggml_tensor * w) {
+// the counters of the schedule are in the local memory
+static bool can_be_expert_tiles(ggml_backend_sycl_context & ctx, const ggml_tensor * w) {
+    return ggml_sycl_is_in_tiles(w) || (ggml_sycl_can_be_tiles(ctx, w) && w->ne[2] <= GGML_SYCL_MMID_SCHED_MAX_EXPERTS &&
+           3 * (w->ne[2] + 1) * sizeof(uint32_t) <= ctx.stream()->get_device().get_info<sycl::info::device::local_mem_size>());
+}
+
+void ggml_sycl_make_tiles(ggml_backend_sycl_context & ctx, const ggml_tensor * w) {
     if (ggml_sycl_is_in_tiles(w)) {
         return;
     }
     // a recording would convert the weight again at each replay
     GGML_ASSERT(ctx.stream()->ext_oneapi_get_state() != sycl::ext::oneapi::experimental::queue_state::recording);
     const auto convert = [&](auto tag) {
-        using block_q_t = typename decltype(tag)::block_t;
-        launch_to_tiles(*ctx.stream(), static_cast<block_q_t *>(w->data), ggml_nrows(w) / ROWS, w->ne[0]);
+        using block_q_t       = typename decltype(tag)::block_t;
+        sycl::queue & q       = *ctx.stream();
+        const size_t  n_rows  = ggml_nrows(w), n_blocks = w->nb[1] / sizeof(block_q_t);
+        const size_t  n_copy  = std::min(n_rows, std::max<size_t>(1, (32 << 20) / (ROWS * w->nb[1])) * ROWS);
+        block_q_t *   data    = static_cast<block_q_t *>(w->data);
+
+        ggml_sycl_pool_alloc<block_q_t> copy(ctx.pool(), n_copy * n_blocks);
+        for (size_t row = 0; row < n_rows; row += n_copy) {
+            const size_t n = std::min(n_copy, n_rows - row);
+            q.copy<block_q_t>(data + row * n_blocks, copy.get(), n * n_blocks);
+            launch_to_tiles(q, copy.get(), data + row * n_blocks, n, n_blocks);
+        }
     };
     if (w->type == GGML_TYPE_Q8_0) {
         convert(tile_of<block_q8_0>{});
@@ -137,7 +147,7 @@ static int match_shared_expert(ggml_backend_sycl_context & ctx, const ggml_cgrap
         return 0;
     }
     for (const ggml_tensor * node : { e.gate, e.up, e.down }) {
-        if (node->src[0]->type != GGML_TYPE_Q8_0 || node->src[0]->ne[2] != 1 || !can_be_tiles(ctx, node->src[0])) {
+        if (node->src[0]->type != GGML_TYPE_Q8_0 || node->src[0]->ne[2] != 1 || !ggml_sycl_can_be_tiles(ctx, node->src[0]) || node->src[0]->ne[1] % ROWS != 0) {
             return 0;
         }
     }
@@ -159,7 +169,7 @@ static moe_block match_block(ggml_backend_sycl_context & ctx, const ggml_cgraph 
     }
     const ggml_tensor * ids = e.gate->src[2];
     for (const ggml_tensor * node : { e.gate, e.up, e.down }) {
-        if (node->src[2] != ids || !is_expert_type(node->src[0]->type) || !can_be_tiles(ctx, node->src[0])) {
+        if (node->src[2] != ids || !is_expert_type(node->src[0]->type) || !can_be_expert_tiles(ctx, node->src[0])) {
             return {};
         }
     }
@@ -238,7 +248,7 @@ int ggml_sycl_match_moe_tiles(ggml_backend_sycl_context & ctx, const ggml_cgraph
 void ggml_sycl_prepare_moe_tiles(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
     const moe_block b = match_block(ctx, cgraph, i);
     if (b.n_nodes > 0) {
-        b.for_each_weight([&](const ggml_tensor * w) { make_tiles(ctx, w); });
+        b.for_each_weight([&](const ggml_tensor * w) { ggml_sycl_make_tiles(ctx, w); });
     }
 }
 
@@ -290,7 +300,7 @@ int ggml_sycl_try_fuse_moe_tiles(ggml_backend_sycl_context & ctx, const ggml_cgr
         return 0;
     }
     scope_op_debug_print scope_dbg_print(__func__, b.dst, /*num_src=*/2);
-    b.for_each_weight([&](const ggml_tensor * w) { make_tiles(ctx, w); });
+    b.for_each_weight([&](const ggml_tensor * w) { ggml_sycl_make_tiles(ctx, w); });
     if (b.weights != nullptr) {
         run_small(ctx, b);
     } else {
@@ -320,10 +330,18 @@ void ggml_sycl_mul_mat_tiles(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
 
     ggml_sycl_pool_alloc<packed_block> packed(ctx.pool(), (size_t) n_tokens * n_blocks);
     launch_pack(*ctx.stream(), rows(x), n_tokens, n_blocks, packed.get());
-    launch_mul_mat<tile_q8_0>(*ctx.stream(), tiles_of(w), packed.get(), n_tokens, rows(dst));
+    launch_mul_mat(*ctx.stream(), tiles_of(w), w->ne[1] % ROWS != 0, packed.get(), n_tokens, rows(dst));
 }
 
 #else
+
+bool ggml_sycl_can_be_tiles(const ggml_backend_sycl_context &, const ggml_tensor *) {
+    return false;
+}
+
+void ggml_sycl_make_tiles(ggml_backend_sycl_context &, const ggml_tensor *) {
+    GGML_ABORT("built without XMX");
+}
 
 int ggml_sycl_match_moe_tiles(ggml_backend_sycl_context &, const ggml_cgraph *, int) {
     return 0;

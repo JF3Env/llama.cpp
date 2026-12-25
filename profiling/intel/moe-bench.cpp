@@ -61,6 +61,15 @@ struct bench {
         return p;
     }
 
+    template <typename block_q_t> block_q_t * to_tiles(const std::vector<block_q_t> & weights, int n_per_row) {
+        block_q_t * gguf  = to_device(weights);
+        block_q_t * tiles = sycl::malloc_device<block_q_t>(weights.size(), q);
+        launch_to_tiles(q, gguf, tiles, weights.size() * QK_K / n_per_row, n_per_row / QK_K);
+        q.wait();
+        sycl::free(gguf, q);
+        return tiles;
+    }
+
     // Every token uses N_USED different experts, together they use n_distinct. Some experts are more popular than others.
     std::vector<int32_t> random_ids() {
         std::vector<int> pool(N_EXPERTS);
@@ -233,13 +242,9 @@ struct bench {
         }
         const std::vector<gate_q> gate_host = random_weights<gate_q>(N_FF, N_EMBD), up_host = random_weights<gate_q>(N_FF, N_EMBD);
         const std::vector<down_q> down_host = random_weights<down_q>(N_EMBD, N_FF);
-        gate_q *                  gate_data = to_device(gate_host);
-        gate_q *                  up_data   = to_device(up_host);
-        down_q *                  down_data = to_device(down_host);
-        launch_to_tiles(q, gate_data, N_EXPERTS * N_FF / ROWS, N_EMBD);
-        launch_to_tiles(q, up_data, N_EXPERTS * N_FF / ROWS, N_EMBD);
-        launch_to_tiles(q, down_data, N_EXPERTS * N_EMBD / ROWS, N_FF);
-        q.wait();
+        gate_q *                  gate_data = to_tiles(gate_host, N_EMBD);
+        gate_q *                  up_data   = to_tiles(up_host, N_EMBD);
+        down_q *                  down_data = to_tiles(down_host, N_FF);
         const size_t       gate_stride = sizeof(gate_q) * gate_host.size() / N_EXPERTS, down_stride = sizeof(down_q) * down_host.size() / N_EXPERTS;
         const auto   tiles       = [](auto * data, size_t bytes, int n_rows, int n_per_row) {
             return expert_tiles{ reinterpret_cast<const uint8_t *>(data), bytes, bytes / (n_rows / ROWS), n_rows / ROWS, n_per_row / QK_K };

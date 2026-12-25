@@ -14,6 +14,8 @@ Source the oneAPI environment first: `source /opt/intel/oneapi/setvars.sh`. Resu
 | `mem-bench.cpp` | how fast the GPU can read its memory, and which load pattern reaches that rate |
 | `submit-bench.cpp` | what one kernel launch costs on the CPU and between two kernels, for each Level Zero adapter |
 | `moe-bench.cpp` | time the MoE kernels of `moe-tiles-kernels.hpp` alone, on random weights, with a check of the result |
+| `hyper-connection-bench.cpp` | the same for the hyper-connections, `hyper-connection-kernels.hpp`, with weights that are not in the L2 |
+| `block-select-bench.cpp` | the same for the block selection of the sparse attention, `block-select-kernels.hpp`, for contexts of up to 1M tokens |
 
 ```sh
 python3 -B profiling/intel/spec_bench.py fetch   # once: the prompts, evaluation license, keep them out of the repository

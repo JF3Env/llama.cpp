@@ -76,6 +76,7 @@
 #include "ggml-sycl/fused-gemm.hpp"
 #include "ggml-sycl/gemm.hpp"
 #include "ggml-sycl/getrows.hpp"
+#include "ggml-sycl/hyper-connection.hpp"
 #include "ggml-sycl/mem.hpp"
 #include "ggml-sycl/mmvq.hpp"
 #include "ggml-sycl/moe-tiles.hpp"
@@ -7922,9 +7923,13 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             continue;
         }
 
-        if (const int n = ggml_sycl_try_fuse_delta_net(*sycl_ctx, cgraph, i)) {
-            forget_written(i, i + n - 1);
-            i += n - 1;
+        int n_fused = ggml_sycl_try_fuse_delta_net(*sycl_ctx, cgraph, i);
+        if (n_fused == 0) {
+            n_fused = ggml_sycl_try_fuse_hyper_connection(*sycl_ctx, cgraph, i);
+        }
+        if (n_fused > 0) {
+            forget_written(i, i + n_fused - 1);
+            i += n_fused - 1;
             continue;
         }
 
@@ -8061,7 +8066,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                     return;
                 }
                 ggml_sycl_moe_weighted_reduction_match moe_red;
-                if (ggml_sycl_match_moe_weighted_reduction(cgraph, idx, moe_red)) {
+                if (ggml_sycl_match_moe_weighted_reduction(cgraph, idx, moe_red) && moe_red.is_dst_disjoint()) {
                     ggml_sycl_op_moe_weighted_reduction(*sycl_ctx, moe_red.experts, moe_red.experts_add,
                                                         moe_red.expert_scale, moe_red.weights, moe_red.dst);
                     idx += moe_red.node_count - 1;
@@ -8376,6 +8381,8 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
             return false;
         }
 
+        ggml_sycl_prepare_hyper_connection(*ctx, cgraph, i);
+
         // Change the layout of expert weights before recording, so the state that
         // ggml_sycl_mul_mat_id_needs_sync() sees is the one the recorded graph runs with.
         if (node_op == GGML_OP_MUL_MAT_ID) {
@@ -8656,10 +8663,10 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
     };
     for (int i = 0; i < cgraph->n_nodes; ++i) {
-        i = std::max(i, ggml_sycl_gather_delta_net(ctx, cgraph, i, params));
+        i = std::max({ i, ggml_sycl_gather_delta_net(ctx, cgraph, i, params), ggml_sycl_gather_hyper_connection(ctx, cgraph, i, params) });
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
-        if (const int n = ggml_sycl_match_delta_net(ctx, cgraph, i)) {
+        if (const int n = std::max(ggml_sycl_match_delta_net(ctx, cgraph, i), ggml_sycl_match_hyper_connection(ctx, cgraph, i))) {
             i += n - 1;
             continue;
         }

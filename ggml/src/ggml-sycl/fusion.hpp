@@ -29,13 +29,17 @@ bool ggml_sycl_is_idle(const ggml_tensor * node);
 
 struct ggml_backend_graph_optimize_params;
 
+// source i of the node, or the owner of its memory if it is a view. Null if this tensor is not the result of `op`.
+const ggml_tensor * ggml_sycl_source(const ggml_tensor * node, int i, ggml_op op);
+const ggml_tensor * ggml_sycl_source(const ggml_tensor * node, int i, ggml_unary_op op);
+
 // A launch can compute nodes that are not neighbors. graph_optimize moves them into one run, with the views of their results, and the launch is found again at the first node of the run.
-// `nodes` has all nodes that the launch computes. The rest of the graph reads only the result of the last one and what the nodes store into other tensors.
+// `nodes` has all nodes that the launch computes, the last one in the graph is the last one here. The rest of the graph reads only `outputs`, a part of them, and what the nodes store into other tensors.
 //
-// ggml_sycl_gather_run() returns the index of the last node, -1 if the nodes cannot be moved.
-// ggml_sycl_match_run() returns the number of nodes in the run that starts at node i, 0 if these are not the nodes or the last result overwrites an input.
-int ggml_sycl_gather_run(ggml_cgraph * cgraph, const std::vector<const ggml_tensor *> & nodes, ggml_backend_graph_optimize_params * params);
-int ggml_sycl_match_run(const ggml_cgraph * cgraph, int i, const std::vector<const ggml_tensor *> & nodes);
+// ggml_sycl_gather_run() returns the index of the last node of the run, -1 if the nodes cannot be moved.
+// ggml_sycl_match_run() returns the number of nodes in the run that starts at node i, 0 if these are not the nodes or an output overlaps an input or another output.
+int ggml_sycl_gather_run(ggml_cgraph * cgraph, const std::vector<const ggml_tensor *> & nodes, const std::vector<const ggml_tensor *> & outputs, ggml_backend_graph_optimize_params * params);
+int ggml_sycl_match_run(const ggml_cgraph * cgraph, int i, const std::vector<const ggml_tensor *> & nodes, const std::vector<const ggml_tensor *> & outputs);
 
 struct ggml_sycl_moe_weighted_reduction_match {
     const ggml_tensor * experts      = nullptr;
@@ -44,6 +48,9 @@ struct ggml_sycl_moe_weighted_reduction_match {
     const ggml_tensor * weights      = nullptr;
     ggml_tensor *       dst          = nullptr;
     int                 node_count   = 0;
+
+    // needed by a kernel that writes the sum of a token while it still reads the other tokens
+    bool is_dst_disjoint() const;
 };
 
 bool ggml_sycl_match_moe_weighted_reduction(const ggml_cgraph * cgraph, int node_idx,

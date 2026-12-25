@@ -242,7 +242,6 @@ static ESIMD_INLINE void shared_glu_rows(const shared_expert & shared, const pac
         constexpr int T = lanes;
         simd<uint32_t, T>     token(0, 1);
         simd<float, T * ROWS> g = 0.0f, u = 0.0f;
-        token.merge(simd<uint32_t, T>(0u), token >= (uint32_t) n_tokens);
         for (int b = member * n_blocks / 2; b < (member + 1) * n_blocks / 2; ++b) {
             shared_expert::tile_t w;
             block_input<T>        in;
@@ -293,8 +292,6 @@ static sycl::event launch_glu(sycl::queue & q, const expert_tiles & gate, const 
         if (c.n_pairs == 0) {
             return;
         }
-        // the lanes without a pair repeat the first token
-        c.token.merge(simd<uint32_t, MAX_CHUNK>((uint32_t) c.token[0]), simd<int, MAX_CHUNK>(0, 1) >= c.n_pairs);
         simd<float, MAX_CHUNK * ROWS> y;
         with_constant<MAX_CHUNK>(c.n_pairs, [&](auto lanes) SYCL_ESIMD_FUNCTION { glu_rows<tile_t, lanes>(gate.tile(c.expert, i), up.tile(c.expert, i), x, c.token, n_blocks, y); });
         for (int m = 0; m < c.n_pairs; ++m) {
@@ -469,26 +466,34 @@ static sycl::event launch_down_sum(sycl::queue & q, const expert_tiles & down, c
     });
 }
 
-// Weights without experts: out[token][row]. A thread for each tile and each 8 tokens.
-template <typename tile_t> static sycl::event launch_mul_mat(sycl::queue & q, const expert_tiles & w, const packed_block * x, int n_tokens, const token_rows & out) {
+// A Q8_0 weight without experts: out[token][row]. A thread for each tile and each 8 tokens. With has_rest there is a tile of REST rows behind the others.
+static sycl::event launch_mul_mat(sycl::queue & q, const expert_tiles & w, bool has_rest, const packed_block * x, int n_tokens, const token_rows & out) {
     const int n_blocks = w.n_blocks;
-    return launch<256>(q, sycl::range<2>((n_tokens + MAX_CHUNK - 1) / MAX_CHUNK, w.n_tiles), [=](sycl::nd_item<2> it) SYCL_ESIMD_FUNCTION {
-        const int first = it.get_group(0) * MAX_CHUNK, i = it.get_group(1);
-        const int n     = n_tokens - first < MAX_CHUNK ? n_tokens - first : MAX_CHUNK;
-        with_constant<MAX_CHUNK>(n, [&](auto lanes) SYCL_ESIMD_FUNCTION {
+    return launch<256>(q, sycl::range<2>((n_tokens + MAX_CHUNK - 1) / MAX_CHUNK, w.n_tiles + has_rest), [=](sycl::nd_item<2> it) SYCL_ESIMD_FUNCTION {
+        const int  first = it.get_group(0) * MAX_CHUNK, i = it.get_group(1);
+        const bool is_rest = i == w.n_tiles;
+        with_constant<MAX_CHUNK>(n_tokens - first < MAX_CHUNK ? n_tokens - first : MAX_CHUNK, [&](auto lanes) SYCL_ESIMD_FUNCTION {
             constexpr int T = lanes;
             simd<uint32_t, T>     token(first, 1);
             simd<float, T * ROWS> y = 0.0f;
-            token.merge(simd<uint32_t, T>((uint32_t) first), token >= (uint32_t) n_tokens);
             for (int b = 0; b < n_blocks; ++b) {
-                tile_t         tile;
+                tile_q8_0      tile;
                 block_input<T> in;
-                tile.read(w.tile(0, i), n_blocks, b);
+                if (is_rest) {
+                    tile.read_rest(w.tile(0, i), b);
+                } else {
+                    tile.read(w.tile(0, i), n_blocks, b);
+                }
                 in.read(x, token, n_blocks, b);
                 tile.template add<T>(in, y);
             }
-            for (int t = 0; t < n; ++t) {
-                block_store<float, ROWS>(out.row(first + t, 0) + i * ROWS, y.template select<ROWS, 1>(t * ROWS));
+            for (int t = 0; t < T; ++t) {
+                float * to = out.row(first + t, 0) + i * ROWS;
+                if (is_rest) {
+                    block_store<float, REST>(to, y.template select<REST, 1>(t * ROWS));
+                } else {
+                    block_store<float, ROWS>(to, y.template select<ROWS, 1>(t * ROWS));
+                }
             }
         });
     });

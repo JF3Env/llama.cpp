@@ -18,6 +18,10 @@ int ggml_sycl_try_fuse_moe_tiles(ggml_backend_sycl_context & ctx, const ggml_cgr
 void ggml_sycl_mul_mat_id_tiles(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 void ggml_sycl_mul_mat_tiles(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 
+// Moves a weight into tiles. From then on every MUL_MAT_ID or MUL_MAT must know the layout.
+bool ggml_sycl_can_be_tiles(const ggml_backend_sycl_context & ctx, const ggml_tensor * weight);
+void ggml_sycl_make_tiles(ggml_backend_sycl_context & ctx, const ggml_tensor * weight);
+
 inline bool ggml_sycl_is_in_tiles(const ggml_tensor * weight) {
     const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(weight->extra);
     return extra != nullptr && extra->optimized_feature.tiles;

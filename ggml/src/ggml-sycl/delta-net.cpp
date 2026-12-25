@@ -52,37 +52,26 @@ struct core_nodes {
     }
 };
 
-// the node behind the views of a source, if it has this operator
-static const ggml_tensor * source(const ggml_tensor * node, int i, ggml_op op) {
-    const ggml_tensor * t = node != nullptr && node->src[i] != nullptr ? ggml_sycl_view_root(node->src[i]) : nullptr;
-    return t != nullptr && t->op == op ? t : nullptr;
-}
-
-static const ggml_tensor * source(const ggml_tensor * node, int i, ggml_unary_op op) {
-    const ggml_tensor * t = source(node, i, GGML_OP_UNARY);
-    return t != nullptr && ggml_get_unary_op(t) == op ? t : nullptr;
-}
-
 static bool find_nodes(const ggml_cgraph * cgraph, int i_net, core_nodes & c) {
     c                = {};
     c.net            = cgraph->nodes[i_net];
-    c.q              = source(c.net, 0, GGML_OP_SCALE);
-    c.q_norm         = source(c.q, 0, GGML_OP_RMS_NORM);
-    c.k              = source(c.net, 1, GGML_OP_SCALE);
-    c.k_norm         = source(c.k, 0, GGML_OP_RMS_NORM);
-    c.qkv            = source(c.net, 2, GGML_UNARY_OP_SILU);
-    c.conv           = source(c.qkv, 0, GGML_OP_SSM_CONV);
-    c.conv_in        = source(c.conv, 0, GGML_OP_CONT);
-    c.columns        = source(c.conv_in, 0, GGML_OP_CONCAT);
-    c.window         = source(c.columns, 0, GGML_OP_GET_ROWS);
-    c.gate           = source(c.net, 3, GGML_OP_MUL);
-    c.alpha_softplus = source(c.gate, 0, GGML_UNARY_OP_SOFTPLUS);
-    c.alpha          = source(c.alpha_softplus, 0, GGML_OP_ADD);
-    c.beta           = source(c.net, 4, GGML_UNARY_OP_SIGMOID);
-    c.beta_alpha     = source(c.beta, 0, GGML_OP_MUL_MAT);
-    c.pending_k      = source(c.net, 6, GGML_OP_GET_ROWS);
-    c.pending_v      = source(c.net, 7, GGML_OP_GET_ROWS);
-    c.pending_gate   = source(c.net, 8, GGML_OP_GET_ROWS);
+    c.q              = ggml_sycl_source(c.net, 0, GGML_OP_SCALE);
+    c.q_norm         = ggml_sycl_source(c.q, 0, GGML_OP_RMS_NORM);
+    c.k              = ggml_sycl_source(c.net, 1, GGML_OP_SCALE);
+    c.k_norm         = ggml_sycl_source(c.k, 0, GGML_OP_RMS_NORM);
+    c.qkv            = ggml_sycl_source(c.net, 2, GGML_UNARY_OP_SILU);
+    c.conv           = ggml_sycl_source(c.qkv, 0, GGML_OP_SSM_CONV);
+    c.conv_in        = ggml_sycl_source(c.conv, 0, GGML_OP_CONT);
+    c.columns        = ggml_sycl_source(c.conv_in, 0, GGML_OP_CONCAT);
+    c.window         = ggml_sycl_source(c.columns, 0, GGML_OP_GET_ROWS);
+    c.gate           = ggml_sycl_source(c.net, 3, GGML_OP_MUL);
+    c.alpha_softplus = ggml_sycl_source(c.gate, 0, GGML_UNARY_OP_SOFTPLUS);
+    c.alpha          = ggml_sycl_source(c.alpha_softplus, 0, GGML_OP_ADD);
+    c.beta           = ggml_sycl_source(c.net, 4, GGML_UNARY_OP_SIGMOID);
+    c.beta_alpha     = ggml_sycl_source(c.beta, 0, GGML_OP_MUL_MAT);
+    c.pending_k      = ggml_sycl_source(c.net, 6, GGML_OP_GET_ROWS);
+    c.pending_v      = ggml_sycl_source(c.net, 7, GGML_OP_GET_ROWS);
+    c.pending_gate   = ggml_sycl_source(c.net, 8, GGML_OP_GET_ROWS);
 
     // the readers of the results
     for (int j = std::max(0, i_net - SEARCH); j < std::min(cgraph->n_nodes, i_net + SEARCH); ++j) {
@@ -104,7 +93,7 @@ static bool find_nodes(const ggml_cgraph * cgraph, int i_net, core_nodes & c) {
             c.out = node;
         }
     }
-    c.z = source(c.out, 1, GGML_UNARY_OP_SIGMOID);
+    c.z = ggml_sycl_source(c.out, 1, GGML_UNARY_OP_SIGMOID);
 
     const auto nodes = c.all();
     return std::find(nodes.begin(), nodes.end(), nullptr) == nodes.end();
@@ -211,7 +200,7 @@ static bool can_run(const ggml_backend_sycl_context & ctx, const core_nodes & c)
 
 int ggml_sycl_gather_delta_net(const ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i, ggml_backend_graph_optimize_params * params) {
     core_nodes c;
-    return cgraph->nodes[i]->op == GGML_OP_GATED_DELTA_NET && find_nodes(cgraph, i, c) && can_run(ctx, c) ? ggml_sycl_gather_run(cgraph, c.all(), params) : -1;
+    return cgraph->nodes[i]->op == GGML_OP_GATED_DELTA_NET && find_nodes(cgraph, i, c) && can_run(ctx, c) ? ggml_sycl_gather_run(cgraph, c.all(), { c.out }, params) : -1;
 }
 
 static int match_core(const ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i, core_nodes & c) {
@@ -223,7 +212,7 @@ static int match_core(const ggml_backend_sycl_context & ctx, const ggml_cgraph *
     while (j < cgraph->n_nodes && j < i + SEARCH && cgraph->nodes[j]->op != GGML_OP_GATED_DELTA_NET) {
         ++j;
     }
-    return j < cgraph->n_nodes && j < i + SEARCH && find_nodes(cgraph, j, c) && can_run(ctx, c) ? ggml_sycl_match_run(cgraph, i, c.all()) : 0;
+    return j < cgraph->n_nodes && j < i + SEARCH && find_nodes(cgraph, j, c) && can_run(ctx, c) ? ggml_sycl_match_run(cgraph, i, c.all(), { c.out }) : 0;
 }
 
 int ggml_sycl_match_delta_net(const ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {

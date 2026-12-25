@@ -7,6 +7,7 @@
 #include "ggml-backend-impl.h"
 #include "lightning-indexer.hpp"
 #include "mmvq.hpp"
+#include "moe-tiles.hpp"
 #include "norm.hpp"
 #include "rope.hpp"
 #include "set_rows.hpp"
@@ -65,7 +66,23 @@ static int sycl_node_idx(const ggml_cgraph * cgraph, const ggml_tensor * t, int 
     return -1;
 }
 
-int ggml_sycl_gather_run(ggml_cgraph * cgraph, const std::vector<const ggml_tensor *> & nodes, ggml_backend_graph_optimize_params * params) {
+const ggml_tensor * ggml_sycl_source(const ggml_tensor * node, int i, ggml_op op) {
+    const ggml_tensor * t = node != nullptr && node->src[i] != nullptr ? ggml_sycl_view_root(node->src[i]) : nullptr;
+    return t != nullptr && t->op == op ? t : nullptr;
+}
+
+const ggml_tensor * ggml_sycl_source(const ggml_tensor * node, int i, ggml_unary_op op) {
+    const ggml_tensor * t = ggml_sycl_source(node, i, GGML_OP_UNARY);
+    return t != nullptr && ggml_get_unary_op(t) == op ? t : nullptr;
+}
+
+static bool sycl_is_store(const ggml_tensor * node) {
+    return !ggml_sycl_is_idle(node) && node->view_src != nullptr;
+}
+
+int ggml_sycl_gather_run(ggml_cgraph * cgraph, const std::vector<const ggml_tensor *> & nodes, const std::vector<const ggml_tensor *> & outputs, ggml_backend_graph_optimize_params * params) {
+    using tensor_set = std::unordered_set<const ggml_tensor *>;
+
     const int last  = sycl_node_idx(cgraph, nodes.back(), 0, cgraph->n_nodes);
     int       first = last;
     for (const ggml_tensor * t : nodes) {
@@ -76,43 +93,63 @@ int ggml_sycl_gather_run(ggml_cgraph * cgraph, const std::vector<const ggml_tens
         first = std::min(first, j);
     }
 
-    std::unordered_set<const ggml_tensor *> members(nodes.begin(), nodes.end());
-    std::unordered_set<const ggml_tensor *> touched;  // the memory that the run has used so far
-    std::vector<ggml_tensor *>              run, others;
-    for (int j = first; j <= last; ++j) {
-        ggml_tensor * t         = cgraph->nodes[j];
-        const bool    is_reader = std::any_of(t->src, t->src + GGML_MAX_SRC, [&](const ggml_tensor * src) { return src != nullptr && members.count(src) > 0; });
-        if (members.count(t) == 0 && !is_reader) {
-            // it will run before the nodes of the run that are in front of it now
-            if (!ggml_sycl_is_idle(t) && t->view_src != nullptr && touched.count(ggml_sycl_view_root(t)) > 0) {
-                return -1;
-            }
-            others.push_back(t);
-            continue;
-        }
-        if (members.insert(t).second && !ggml_sycl_is_idle(t)) {
-            return -1;
-        }
-        run.push_back(t);
+    const auto reads = [](const ggml_tensor * t, const tensor_set & set) {
+        return std::any_of(t->src, t->src + GGML_MAX_SRC, [&](const ggml_tensor * src) { return src != nullptr && set.count(src) > 0; });
+    };
+    const auto add_memory = [](const ggml_tensor * t, tensor_set & set) {
         for (const ggml_tensor * src : t->src) {
             if (src != nullptr) {
-                touched.insert(ggml_sycl_view_root(src));
+                set.insert(ggml_sycl_view_root(src));
             }
+        }
+    };
+    tensor_set                 members(nodes.begin(), nodes.end()), readable(outputs.begin(), outputs.end()), late;
+    tensor_set                 run_memory, late_memory;  // that the nodes so far have read
+    std::vector<ggml_tensor *> before, run, after;
+    for (int j = first; j <= last; ++j) {
+        ggml_tensor * t = cgraph->nodes[j];
+        if (members.count(t) == 0 && ggml_sycl_is_idle(t) && reads(t, members) && !reads(t, late)) {
+            members.insert(t);
+            if (reads(t, readable)) {
+                readable.insert(t);
+            }
+        }
+        if (members.count(t) > 0) {
+            if (reads(t, late) || (sycl_is_store(t) && late_memory.count(ggml_sycl_view_root(t)) > 0)) {
+                return -1;
+            }
+            run.push_back(t);
+            add_memory(t, run_memory);
+        } else if (reads(t, members) || reads(t, late)) {
+            // this node reads a result of the run, so it moves behind it
+            const bool allowed = std::all_of(t->src, t->src + GGML_MAX_SRC, [&](const ggml_tensor * src) { return src == nullptr || members.count(src) == 0 || readable.count(src) > 0; });
+            if (!allowed || sycl_is_store(t)) {
+                return -1;
+            }
+            after.push_back(t);
+            late.insert(t);
+            add_memory(t, late_memory);
+        } else {
+            if (sycl_is_store(t) && (run_memory.count(ggml_sycl_view_root(t)) > 0 || late_memory.count(ggml_sycl_view_root(t)) > 0)) {
+                return -1;
+            }
+            before.push_back(t);
         }
     }
 
-    std::copy(others.begin(), others.end(), cgraph->nodes + first);
-    std::copy(run.begin(), run.end(), cgraph->nodes + first + others.size());
-    for (const ggml_tensor * t : touched) {
+    ggml_tensor ** to = cgraph->nodes + first;
+    for (const auto * part : { &before, &run, &after }) {
+        to = std::copy(part->begin(), part->end(), to);
+    }
+    for (const ggml_tensor * t : run_memory) {
         if (members.count(t) == 0) {
             params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), run.back());
         }
     }
-    return last;
+    return last - (int) after.size();
 }
 
-int ggml_sycl_match_run(const ggml_cgraph * cgraph, int i, const std::vector<const ggml_tensor *> & nodes) {
-    const ggml_tensor *                          out = nodes.back();
+int ggml_sycl_match_run(const ggml_cgraph * cgraph, int i, const std::vector<const ggml_tensor *> & nodes, const std::vector<const ggml_tensor *> & outputs) {
     std::unordered_map<const ggml_tensor *, int> uses;  // of the results in the run
     size_t                                       n_found = 0;
     int                                          end     = i;
@@ -131,19 +168,27 @@ int ggml_sycl_match_run(const ggml_cgraph * cgraph, int i, const std::vector<con
             const auto it = uses.find(src);
             if (it != uses.end()) {
                 ++it->second;
-            } else if (!ggml_sycl_spans_disjoint(out, src)) {
+            } else if (!std::all_of(outputs.begin(), outputs.end(), [&](const ggml_tensor * out) { return ggml_sycl_spans_disjoint(out, src); })) {
                 return 0;
             }
         }
         uses.emplace(t, 0);
     }
-    for (int j = i; j < end - 1; ++j) {
+    for (size_t a = 0; a < outputs.size(); ++a) {
+        for (size_t b = a + 1; b < outputs.size(); ++b) {
+            if (!ggml_sycl_spans_disjoint(outputs[a], outputs[b])) {
+                return 0;
+            }
+        }
+    }
+    const auto is_output = [&](const ggml_tensor * t) { return std::find(outputs.begin(), outputs.end(), ggml_sycl_view_root(t)) != outputs.end(); };
+    for (int j = i; j < end; ++j) {
         const ggml_tensor * t = cgraph->nodes[j];
-        if (t == out || (t->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || uses[t] != ggml_node_get_use_count(cgraph, j)) {
+        if (!is_output(t) && ((t->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || uses[t] != ggml_node_get_use_count(cgraph, j))) {
             return 0;
         }
     }
-    return cgraph->nodes[end - 1] == out ? end - i : 0;
+    return end - i;
 }
 
 static bool sycl_same_or_disjoint(const ggml_tensor * a, const ggml_tensor * b) {
@@ -793,21 +838,17 @@ bool ggml_sycl_match_moe_weighted_reduction(const ggml_cgraph * cgraph, int node
         return false;
     }
 
-    ggml_tensor * dst = cgraph->nodes[output_idx];
-    // the kernel writes the sum of a token while it still reads the other tokens
-    for (const ggml_tensor * src : { experts, experts_add, expert_scale, weights }) {
-        if (!ggml_sycl_spans_disjoint(dst, src)) {
-            return false;
-        }
-    }
-
     match.experts      = experts;
     match.experts_add  = experts_add;
     match.expert_scale = expert_scale;
     match.weights      = weights;
-    match.dst          = dst;
+    match.dst          = cgraph->nodes[output_idx];
     match.node_count   = node_count;
     return true;
+}
+
+bool ggml_sycl_moe_weighted_reduction_match::is_dst_disjoint() const {
+    return ggml_sycl_spans_disjoint(dst, experts) && ggml_sycl_spans_disjoint(dst, experts_add) && ggml_sycl_spans_disjoint(dst, expert_scale) && ggml_sycl_spans_disjoint(dst, weights);
 }
 
 static const ggml_tensor * sycl_other_src(const ggml_tensor * bin, const ggml_tensor * known) {
@@ -2204,7 +2245,7 @@ static bool sycl_match_hc_pre_from_mm(
         if (w == nullptr || act == nullptr || x == nullptr) {
             return false;
         }
-        if ((w->type != GGML_TYPE_Q6_K && w->type != GGML_TYPE_Q8_0) || w->ne[0] != QK_K || w->ne[2] != 1 || w->ne[3] != 1) {
+        if ((w->type != GGML_TYPE_Q6_K && w->type != GGML_TYPE_Q8_0) || w->ne[0] != QK_K || w->ne[2] != 1 || w->ne[3] != 1 || ggml_sycl_is_in_tiles(w)) {
             return false;
         }
         if (act->type != GGML_TYPE_F32 || act->ne[0] != QK_K || act->ne[1] < 1 || act->ne[1] > 16 ||
