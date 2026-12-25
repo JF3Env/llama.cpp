@@ -560,7 +560,10 @@ void add_eval_cases_conv(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_pool2d(GGML_OP_POOL_AVG, GGML_TYPE_F32, {48, 48, 768, 1}, 3, 3, 3, 3, 0, 0));
     test_cases.emplace_back(new test_pool2d(GGML_OP_POOL_MAX, GGML_TYPE_F32, {21, 15, 2, 1}, 3, 3, 3, 3, 0, 0));
     test_cases.emplace_back(new test_pool2d_masked_view());
-    test_cases.emplace_back(new test_pool2d(GGML_OP_POOL_AVG, GGML_TYPE_F16, {10, 10, 3, 1}));
+    for (ggml_op_pool pool_type : {GGML_OP_POOL_AVG, GGML_OP_POOL_MAX}) {
+        test_cases.emplace_back(new test_pool2d(pool_type, GGML_TYPE_F16, {10, 10, 3, 1}));
+        test_cases.emplace_back(new test_pool1d(pool_type, GGML_TYPE_F16));
+    }
 
     for (ggml_type type_input : {GGML_TYPE_F32}) {
         for (ggml_op_pool pool_type : {GGML_OP_POOL_AVG, GGML_OP_POOL_MAX}) {
