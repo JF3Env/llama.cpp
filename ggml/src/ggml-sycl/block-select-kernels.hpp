@@ -129,7 +129,7 @@ template <int GROUPS> static sycl::event launch_scores(sycl::queue & queue, cons
                 visible.template select<2, 1>(2 * t) = block_load<int32_t, 2>(s.visible + 2 * t);
             }
         }
-        team_barrier();
+        barrier();
         simd<uint32_t, GROUPS * GROUP_WORDS> query = load_slm<GROUPS * GROUP_WORDS, uint32_t>(0);
         simd<float, GROUPS * LANES>          scale = load_slm<GROUPS * LANES>(GROUPS * GROUP_WORDS);
 
@@ -316,7 +316,7 @@ struct search_team {
         turn ^= 1;
         simd<uint32_t, WORDS> words = row.template bit_cast_view<uint32_t>();
         slm_block_store<uint32_t, WORDS>(table + member * WORDS * 4, words);
-        team_barrier();
+        barrier();
         simd<uint32_t, MEMBERS * WORDS> all = load_slm<MEMBERS * WORDS, uint32_t>(table / 4);
         return all.template bit_cast_view<T>();
     }
@@ -408,7 +408,7 @@ struct search_team {
             slm_scatter<int32_t, LANES>(at, simd<int32_t, LANES>(first + R), is_one != 0);
             place += is_one;
         });
-        team_barrier();
+        barrier();
         return total;
     }
 };

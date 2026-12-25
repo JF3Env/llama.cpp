@@ -64,12 +64,6 @@ template <int N, typename T = float> static ESIMD_INLINE simd<T, N> load_slm(int
     return v;
 }
 
-// A barrier for data in the local memory. barrier() of ESIMD also waits for all loads and stores of the thread in the global memory.
-static ESIMD_INLINE void team_barrier() {
-    fence<memory_kind::local, fence_flush_op::none, fence_scope::group>();
-    __esimd_barrier();
-}
-
 // the sums over SIZE neighbours, SIZE is a power of 2
 template <int COUNT, int SIZE, typename T = float> static ESIMD_INLINE simd<T, COUNT> sum_neighbours(simd<T, COUNT * SIZE> v) {
     if constexpr (SIZE == 1) {
