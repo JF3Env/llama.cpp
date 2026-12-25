@@ -91,7 +91,8 @@ static bool feeds_glu(const ggml_cgraph * cgraph, int i) {
 
 static bool can_share_launch(const ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
     const ggml_tensor * t = cgraph->nodes[i];
-    return ggml_sycl_can_mul_mat_dense(ctx, t) && (t->src[0]->type == GGML_TYPE_Q8_0 || t->src[0]->type == GGML_TYPE_BF16) && !ggml_sycl_is_in_tiles(t->src[0]) && !feeds_glu(cgraph, i);
+    return ggml_sycl_can_mul_mat_dense(ctx, t) && (t->src[0]->type == GGML_TYPE_Q8_0 || t->src[0]->type == GGML_TYPE_BF16) && !ggml_sycl_is_in_tiles(t->src[0]) && !ggml_sycl_has_scale(t) &&
+           !feeds_glu(cgraph, i);
 }
 
 static bool have_same_inputs(const ggml_tensor * a, const ggml_tensor * b) {
@@ -110,7 +111,8 @@ int ggml_sycl_gather_mul_mats(const ggml_backend_sycl_context & ctx, ggml_cgraph
         if (!ggml_sycl_is_idle(t) && ggml_sycl_view_root(t) == inputs) {
             break;  // from here on the inputs have other values
         }
-        if (can_share_launch(ctx, cgraph, j) && have_same_inputs(first, t)) {
+        const auto writes_weight = [&](const ggml_tensor * node) { return !ggml_sycl_is_idle(node) && ggml_sycl_view_root(node) == ggml_sycl_view_root(t->src[0]); };
+        if (can_share_launch(ctx, cgraph, j) && have_same_inputs(first, t) && std::none_of(cgraph->nodes + last + 1, cgraph->nodes + j, writes_weight)) {
             std::rotate(cgraph->nodes + last + 1, cgraph->nodes + j, cgraph->nodes + j + 1);
             ++last;
         }

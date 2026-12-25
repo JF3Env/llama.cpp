@@ -118,7 +118,7 @@ bool describe(const branch_nodes & nodes, head_branch & b, int max_dims) {
         b.steps.gamma = static_cast<const float *>(gamma->src[1]->data);
         b.steps.eps   = ggml_get_op_params_f32(norm, 0);
     }
-    if (rope != nullptr && !is_rope_supported(rope)) {
+    if (rope != nullptr && (!is_rope_supported(rope) || rope->ne[0] != b.n_dims || rope->ne[1] != b.n_heads || rope->ne[2] != b.n_tokens || rope->ne[3] != 1)) {
         return false;
     }
     if (hadamard != nullptr) {

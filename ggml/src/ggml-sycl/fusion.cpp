@@ -212,6 +212,10 @@ int ggml_sycl_match_run(const ggml_cgraph * cgraph, int i, const std::vector<con
     return end - i;
 }
 
+bool ggml_sycl_has_scale(const ggml_tensor * mul_mat) {
+    return ggml_get_src_scale(mul_mat, 0) != nullptr || ggml_get_src_scale(mul_mat, 1) != nullptr;
+}
+
 bool ggml_sycl_same_or_disjoint(const ggml_tensor * a, const ggml_tensor * b) {
     return a->data == b->data || ggml_sycl_spans_disjoint(a, b);
 }

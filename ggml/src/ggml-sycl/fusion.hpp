@@ -22,6 +22,9 @@ bool ggml_sycl_spans_disjoint(const ggml_tensor * a, const ggml_tensor * b);
 // for kernels that can work in place
 bool ggml_sycl_same_or_disjoint(const ggml_tensor * a, const ggml_tensor * b);
 
+// true if a product has a factor that the kernel must apply (ggml_mul_mat_ext)
+bool ggml_sycl_has_scale(const ggml_tensor * mul_mat);
+
 template <typename T> T * ggml_sycl_data_of(const ggml_tensor * t) {
     return static_cast<T *>(t->data);
 }

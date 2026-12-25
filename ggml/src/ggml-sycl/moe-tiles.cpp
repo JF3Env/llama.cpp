@@ -100,7 +100,7 @@ static bool find_expert(const ggml_tensor * down, ggml_op op, expert_nodes & e) 
         return false;
     }
     for (const ggml_tensor * node : { e.gate, e.up, e.down }) {
-        if (node->type != GGML_TYPE_F32 || ggml_get_src_scale(node, 0) != nullptr || ggml_get_src_scale(node, 1) != nullptr || !ggml_sycl_src1_f16_ok(node)) {
+        if (node->type != GGML_TYPE_F32 || ggml_sycl_has_scale(node) || !ggml_sycl_src1_f16_ok(node)) {
             return false;
         }
     }
@@ -140,7 +140,7 @@ static bool find_shared_expert(const ggml_tensor * scaled, moe_block & b) {
     for (int i = 0; scaled != nullptr && i < 2; ++i) {
         const ggml_tensor * sigmoid = source(scaled, i, GGML_OP_UNARY);
         const ggml_tensor * dot     = source(sigmoid, 0, GGML_OP_MUL_MAT);
-        if (dot != nullptr && ggml_get_unary_op(sigmoid) == GGML_UNARY_OP_SIGMOID && find_expert(scaled->src[1 - i], GGML_OP_MUL_MAT, b.shared) &&
+        if (dot != nullptr && !ggml_sycl_has_scale(dot) && ggml_get_unary_op(sigmoid) == GGML_UNARY_OP_SIGMOID && find_expert(scaled->src[1 - i], GGML_OP_MUL_MAT, b.shared) &&
                 without_reshape(dot->src[1]) == without_reshape(b.shared.gate->src[1])) {
             b.scale = dot->src[0];
             b.add({ scaled, sigmoid, dot });
@@ -166,7 +166,7 @@ static bool find_router(const ggml_backend_sycl_context & ctx, moe_block & b) {
         return false;
     }
     const int64_t n_experts = logits->ne[0], n_used = ids->ne[0];
-    if (n_experts != b.experts.gate->src[0]->ne[2] || n_experts > MAX_ROUTED || n_experts % 64 != 0 || n_used > MAX_USED || ggml_is_quantized(logits->src[0]->type) || !ggml_sycl_can_mul_mat_dense(ctx, logits) ||
+    if (n_experts != b.experts.gate->src[0]->ne[2] || n_experts > MAX_ROUTED || n_experts % 64 != 0 || n_used > MAX_USED || ggml_is_quantized(logits->src[0]->type) || ggml_sycl_has_scale(logits) || !ggml_sycl_can_mul_mat_dense(ctx, logits) ||
             probs->src[1] != nullptr || probs->src[2] != nullptr || ggml_get_op_params_f32(probs, 0) != 1.0f || ggml_get_op_params_i32(order, 0) != GGML_SORT_ORDER_DESC || ids->view_offs != 0 ||
             ids->nb[1] != order->nb[1] || sum->ne[1] != ids->ne[1] || ggml_get_op_params_f32(clamp, 0) * n_experts > n_used || ggml_get_op_params_f32(clamp, 1) < 1.0f) {
         return false;
