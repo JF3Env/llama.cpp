@@ -3,7 +3,7 @@
 
 // Softmax attention of a few tokens over the live cells of a KV cache, in one launch.
 //
-// A work group has one token and HEADS of its heads that share a head of K and V. In a round a thread computes the scores of CELLS cells on the systolic array and the team exchanges the maxima. Then two threads share the values of 2 * CELLS cells, each adds up one half of the dimensions. The rounds end at the last live cell of the token, so the unused part of a cache costs nothing.
+// A work group has one token and HEADS of its heads that share a head of K and V. In a round a thread computes the scores of CELLS cells on the systolic array and the team exchanges the maxima. Then two threads share the values of 2 * CELLS cells, each adds up one half of the dimensions. A round without a live cell is left out, so the unused part of a cache costs nothing.
 
 #include "xe2.hpp"
 
@@ -113,8 +113,8 @@ template <typename row_t> struct local_memory {
     static constexpr int SLICES  = row_t::DIM / 2 / SLICE * HEADS;                   // of the output of a thread
     static constexpr int QUERY   = 0;                                                // [segment][word][head]
     static constexpr int SCALES  = QUERY + row_t::SEGMENTS * WORDS * HEADS;          // [segment][head]
-    static constexpr int END     = SCALES + row_t::SEGMENTS * HEADS;                 // [thread]: the last live entry that it found, plus 1
-    static constexpr int PEAKS   = END + TEAM;                                       // [odd round][thread][head]
+    static constexpr int ROUNDS  = SCALES + row_t::SEGMENTS * HEADS;                 // [thread]: the rounds in which it found a live entry, a bit for each
+    static constexpr int PEAKS   = ROUNDS + TEAM;                                    // [odd round][thread][head]
     static constexpr int SCORES  = PEAKS + 2 * TEAM * HEADS;                         // [odd round][thread][cell][head]
     static constexpr int SUMS    = SCORES + 2 * TEAM * CELLS * HEADS;                // [tile][head]
     static constexpr int OUT     = SUMS + TILES * HEADS;                             // [tile][half][slice]
@@ -167,19 +167,34 @@ template <int COUNT> static ESIMD_INLINE simd<float, COUNT> mask_of(const attent
     return convert<float>(load<sycl::half, COUNT>(a.mask + (size_t) token * a.n_entries + entry, properties{ alignment<4> }));
 }
 
-// the last live entry of the part of the mask that belongs to a thread, plus 1
-static ESIMD_INLINE int live_end(const attention & a, int token, int member) {
-    simd<int32_t, ENTRIES> index(1, 1);
-    int                    end = 0;
+// the mask of a tile of a round, dead behind the last entry
+static ESIMD_INLINE simd<float, TILE> mask_of_tile(const attention & a, int token, int round, int tile) {
+    simd<float, TILE> mask  = -std::numeric_limits<float>::infinity();
+    const int         entry = round * ROUND + tile * TILE;
+    if (round >= 0 && entry < a.n_entries) {
+        mask = mask_of<TILE>(a, token, entry);
+    }
+    return mask;
+}
+
+// the rounds with a live entry in the part of the mask that belongs to a thread
+static ESIMD_INLINE uint32_t live_rounds(const attention & a, int token, int member) {
+    uint32_t rounds = 0;
     for (int at = member * ENTRIES; at < a.n_entries; at += TEAM * ENTRIES) {
-        simd<int32_t, ENTRIES> live = 0;
-        live.merge(index, mask_of<ENTRIES>(a, token, at) > LOWEST);
-        const int last = hmax<int32_t>(live);
-        if (last > 0) {
-            end = at + last;
+        if ((mask_of<ENTRIES>(a, token, at) > LOWEST).any()) {
+            rounds |= 1u << at / ROUND;
         }
     }
-    return end;
+    return rounds;
+}
+
+// reduce() of ESIMD has only sums and products, with another operation it returns garbage
+template <int N> static ESIMD_INLINE uint32_t union_of(simd<uint32_t, N> bits) {
+    if constexpr (N == 1) {
+        return bits[0];
+    } else {
+        return union_of<N / 2>(simd<uint32_t, N / 2>(bits.template select<N / 2, 1>(0) | bits.template select<N / 2, 1>(N / 2)));
+    }
 }
 
 // an entry without a cell is dead in the mask too, it takes any cell
@@ -284,7 +299,7 @@ template <typename row_t> static sycl::event launch_attention(sycl::queue & queu
         // the first cells are on their way during the preparations, then always the ones of the next round
         cell_rows<row_t, SEGMENTS, CELLS>    keys;
         cell_rows<row_t, SEGMENTS / 2, TILE> values;
-        simd<float, TILE>                    of_tile    = mask_of<TILE>(a, token, tile * TILE);
+        simd<float, TILE>                    of_tile    = mask_of_tile(a, token, 0, tile);
         simd<float, CELLS>                   mask       = of_tile.template select<CELLS, 1>(half * CELLS);
         bool                                 has_keys   = (mask > LOWEST).any();
         bool                                 has_values = (of_tile > LOWEST).any();
@@ -297,37 +312,39 @@ template <typename row_t> static sycl::event launch_attention(sycl::queue & queu
         if (member < HEADS) {
             prepare_query<row_t>(a, token, first_head, member);
         }
-        slm_block_store<int32_t, 1>((local::END + member) * 4, simd<int32_t, 1>(live_end(a, token, member)));
+        slm_block_store<uint32_t, 1>((local::ROUNDS + member) * 4, simd<uint32_t, 1>(live_rounds(a, token, member)));
         barrier();
         queries<row_t> q;
         read_queries(q);
-        const int end = hmax<int32_t>(load_slm<TEAM, int32_t>(local::END));
+        const uint32_t rounds = union_of<TEAM>(load_slm<TEAM, uint32_t>(local::ROUNDS));
 
         simd<float, row_t::DIM / 2 * HEADS> out  = 0.0f;
         simd<float, HEADS>                  sum  = 0.0f;
         simd<float, HEADS>                  peak = LOWEST;
+        int                                 odd  = 0;
 #pragma unroll 1
-        for (int first = 0; first < end; first += ROUND) {
+        for (int round = 0; round >= 0; odd ^= 1) {
             // a fast thread writes the scores of the next round while others still read the ones of this round
-            const int                  odd       = first / ROUND % 2;
             const int                  at_peaks  = local::PEAKS + odd * TEAM * HEADS;
             const int                  at_scores = local::SCORES + odd * TEAM * CELLS * HEADS;
-            const int                  next      = first + ROUND;
+            const uint32_t             rest      = rounds >> round >> 1;
+            const int                  next      = rest != 0 ? round + 1 + (int) fbl(rest) : -1;
             simd<float, CELLS * HEADS> score     = LOWEST;
             if (has_keys) {
                 score = scores<row_t>(q, keys) + mask.template replicate_vs_w_hs<CELLS, 1, HEADS, 0>(0);
             }
             slm_block_store<float, CELLS * HEADS>((at_scores + member * CELLS * HEADS) * 4, score);
             slm_block_store<float, HEADS>((at_peaks + member * HEADS) * 4, max_rows<CELLS, HEADS>(score));
-            has_keys = next + member * CELLS < end;
+            of_tile  = mask_of_tile(a, token, next, tile);
+            mask     = of_tile.template select<CELLS, 1>(half * CELLS);
+            has_keys = (mask > LOWEST).any();
             if (has_keys) {
-                mask = mask_of<CELLS>(a, token, next + member * CELLS);
-                keys.read(k, a.k_cell, cells_of<CELLS>(a, token, next + member * CELLS));
+                keys.read(k, a.k_cell, cells_of<CELLS>(a, token, next * ROUND + member * CELLS));
             }
             barrier();
 
             simd<float, HEADS> top = max<float>(max_rows<TEAM, HEADS>(load_slm<TEAM * HEADS>(at_peaks)), peak);
-            if (first > 0) {
+            if (round > 0) {
                 simd<float, HEADS> shrink = exp2(simd<float, HEADS>((peak - top) * LOG2_E));
                 sum *= shrink;
 #pragma unroll
@@ -347,10 +364,11 @@ template <typename row_t> static sycl::event launch_attention(sycl::queue & queu
                 }
                 add_values<row_t>(values, weight, out);
             }
-            has_values = next + tile * TILE < end;
+            has_values = (of_tile > LOWEST).any();
             if (has_values) {
-                values.read(v, a.v_cell, cells_of<TILE>(a, token, next + tile * TILE));
+                values.read(v, a.v_cell, cells_of<TILE>(a, token, next * ROUND + tile * TILE));
             }
+            round = next;
         }
 
         // add up the tiles
