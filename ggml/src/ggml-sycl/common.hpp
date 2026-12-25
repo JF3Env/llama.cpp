@@ -412,7 +412,7 @@ static inline bool ggml_sycl_xmx_enabled(int device) {
     return g_ggml_sycl_enable_xmx_esimd && ggml_sycl_xmx_supports_arch(ggml_sycl_info().devices[device].hw_info.arch);
 }
 
-static constexpr size_t SYCL_BUFFER_ALIGNMENT = 128;
+static constexpr size_t SYCL_BUFFER_ALIGNMENT = 256;
 
 struct ggml_sycl_pool {
     virtual ~ggml_sycl_pool() = default;
