@@ -1829,6 +1829,32 @@ struct test_hyper_connection : public test_case {
     }
 };
 
+static void init_tensor_hadamard(ggml_tensor * t) {
+    const int64_t      n     = t->ne[0];
+    const float        scale = 1.0f / sqrtf((float) n);
+    std::vector<float> data(n * n);
+    for (int64_t r = 0; r < n; ++r) {
+        for (int64_t i = 0; i < n; ++i) {
+            data[r * n + i] = __builtin_popcountll(r & i) % 2 == 0 ? scale : -scale;
+        }
+    }
+    ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+}
+
+// different rows of a table with n_rows rows
+static void init_tensor_rows(ggml_tensor * t, int64_t n_rows) {
+    static std::default_random_engine rng(std::random_device{}());
+    std::vector<int64_t>              rows(n_rows);
+    std::iota(rows.begin(), rows.end(), 0);
+    std::shuffle(rows.begin(), rows.end(), rng);
+    if (t->type == GGML_TYPE_I64) {
+        ggml_backend_tensor_set(t, rows.data(), 0, ggml_nbytes(t));
+    } else {
+        const std::vector<int32_t> short_rows(rows.begin(), rows.end());
+        ggml_backend_tensor_set(t, short_rows.data(), 0, ggml_nbytes(t));
+    }
+}
+
 // K-cache store of rotated keys: MUL_MAT(Hadamard) -> RESHAPE -> VIEW -> SET_ROWS
 struct test_hadamard_set_rows : public test_case {
     const ggml_type type_dst;
@@ -1878,14 +1904,7 @@ struct test_hadamard_set_rows : public test_case {
                 continue;
             }
             if (strcmp(t->name, "rot") == 0) {
-                std::vector<float> data(n * n);
-                const float scale = 1.0f / sqrtf((float) n);
-                for (int64_t r = 0; r < n; ++r) {
-                    for (int64_t i = 0; i < n; ++i) {
-                        data[r * n + i] = (__builtin_popcountll(r & i) % 2 == 0) ? scale : -scale;
-                    }
-                }
-                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+                init_tensor_hadamard(t);
             } else if (strcmp(t->name, "idxs") == 0) {
                 std::vector<int64_t> rows(4 * n_tokens);
                 std::iota(rows.begin(), rows.end(), 0);
@@ -1933,6 +1952,144 @@ struct test_shared_inputs : public test_case {
             ggml_build_forward_expand(gf, outputs.back());
         }
         return outputs.back();
+    }
+};
+
+// The way of the heads of a sparse attention from the projections to the attention kernel: norm, rope, Hadamard transform and the stores in the cache, together with the new block keys of a k-pool indexer
+struct test_attention_heads : public test_case {
+    static constexpr int64_t N_DIMS = 256, N_HEADS = 16, N_KV_HEADS = 2, N_INDEXER_DIMS = 128, N_INDEXER_HEADS = 4, N_CELLS = 64, N_MEMBERS = 4;
+
+    const int64_t   n_tokens;
+    const int64_t   n_new;      // block keys, 0 for an attention without an indexer
+    const int       mode;       // of the rope
+    const int       n_rot;
+    const bool      hadamard;
+    const ggml_type type_kv;
+
+    std::vector<ggml_tensor *> outputs;
+
+    test_attention_heads(int64_t n_tokens, int64_t n_new = 1, int mode = GGML_ROPE_TYPE_IMROPE, int n_rot = 64, bool hadamard = true, ggml_type type_kv = GGML_TYPE_Q8_0)
+        : n_tokens(n_tokens), n_new(n_new), mode(mode), n_rot(n_rot), hadamard(hadamard), type_kv(type_kv) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ATTENTION_HEADS";
+    }
+
+    std::string vars() override { return VARS_TO_STR6(n_tokens, n_new, mode, n_rot, hadamard, type_kv); }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return outputs; }
+
+    // the angle of a rope can move a value of a Q8_0 row to the next step
+    double max_nmse_err() override { return 2e-5; }
+
+    int n_axes() const { return mode == GGML_ROPE_TYPE_NEOX ? 1 : 4; }
+
+    ggml_tensor * add(ggml_tensor * t, const char * name) {
+        ggml_set_name(t, name);
+        ggml_build_forward_expand(gf, t);
+        outputs.push_back(t);
+        return t;
+    }
+
+    ggml_tensor * norm_and_rope(ggml_context * ctx, ggml_tensor * x, ggml_tensor * pos) {
+        x = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, x->ne[0]));
+        if (mode == GGML_ROPE_TYPE_NEOX) {
+            return ggml_rope_ext(ctx, x, pos, nullptr, n_rot, mode, 0, 1e7f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+        }
+        int sections[GGML_MROPE_SECTIONS] = { n_rot / 2 - n_rot / 6 - n_rot / 6, n_rot / 6, n_rot / 6, 0 };
+        return ggml_rope_multi(ctx, x, pos, nullptr, n_rot, sections, mode, 0, 1e7f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+    }
+
+    static ggml_tensor * rotate(ggml_context * ctx, ggml_tensor * x, ggml_tensor * rot) {
+        ggml_tensor * out = ggml_mul_mat(ctx, rot, ggml_reshape_2d(ctx, x, rot->ne[0], ggml_nelements(x) / rot->ne[0]));
+        ggml_mul_mat_set_hint(out, GGML_HINT_SRC0_IS_HADAMARD);
+        return ggml_reshape_3d(ctx, out, x->ne[0], x->ne[1], x->ne[2]);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        outputs.clear();
+        const auto new_input = [&](ggml_type type, int64_t ne0, int64_t ne1, const char * name) {
+            ggml_tensor * t = ggml_new_tensor_2d(ctx, type, ne0, ne1);
+            ggml_set_name(t, name);
+            return t;
+        };
+        ggml_tensor * pos   = new_input(GGML_TYPE_I32, n_tokens * n_axes(), 1, "pos");
+        ggml_tensor * cells = new_input(GGML_TYPE_I64, n_tokens, 1, "cells");
+
+        if (n_new > 0) {
+            ggml_tensor * raw     = new_input(type_kv, N_INDEXER_DIMS, N_CELLS, "raw");
+            ggml_tensor * members = new_input(GGML_TYPE_I32, N_MEMBERS * n_new, 1, "members");
+            ggml_tensor * slots   = new_input(GGML_TYPE_I64, n_new, 1, "slots");
+            ggml_tensor * stored  = add(ggml_set_rows(ctx, raw, new_input(GGML_TYPE_F32, N_INDEXER_DIMS, n_tokens, "raw_new"), cells), "raw_stored");
+            ggml_tensor * rows    = ggml_reshape_3d(ctx, ggml_get_rows(ctx, stored, members), N_INDEXER_DIMS, N_MEMBERS, n_new);
+            ggml_tensor * sum     = nullptr;
+            for (int64_t m = 0; m < N_MEMBERS; ++m) {
+                ggml_tensor * member = ggml_view_2d(ctx, rows, N_INDEXER_DIMS, n_new, rows->nb[2], m * rows->nb[1]);
+                sum = sum == nullptr ? ggml_cont(ctx, member) : ggml_add(ctx, sum, member);
+            }
+            sum = ggml_mul(ctx, ggml_rms_norm(ctx, ggml_scale(ctx, sum, 1.0f / N_MEMBERS), 1e-6f), new_input(GGML_TYPE_F32, N_INDEXER_DIMS, 1, "gamma"));
+            sum = ggml_rope_ext(ctx, ggml_reshape_3d(ctx, sum, N_INDEXER_DIMS, 1, n_new), new_input(GGML_TYPE_I32, n_new, 1, "pos_block"), nullptr, n_rot, GGML_ROPE_TYPE_NEOX, 0, 1e7f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            add(ggml_set_rows(ctx, new_input(type_kv, N_INDEXER_DIMS, N_CELLS, "pooled"), ggml_reshape_2d(ctx, sum, N_INDEXER_DIMS, n_new), slots), "pooled_stored");
+        }
+
+        // the queries are the first half of each row, the gate is the other one
+        ggml_tensor * q_and_gate = new_input(GGML_TYPE_F32, 2 * N_DIMS * N_HEADS, n_tokens, "q_and_gate");
+        ggml_tensor * q          = ggml_view_3d(ctx, q_and_gate, N_DIMS, N_HEADS, n_tokens, 2 * N_DIMS * sizeof(float), q_and_gate->nb[1], 0);
+        ggml_tensor * k          = ggml_reshape_3d(ctx, new_input(GGML_TYPE_F32, N_DIMS * N_KV_HEADS, n_tokens, "k"), N_DIMS, N_KV_HEADS, n_tokens);
+        ggml_tensor * v          = new_input(GGML_TYPE_F32, N_DIMS * N_KV_HEADS, n_tokens, "v");
+        ggml_tensor * rot_k      = new_input(GGML_TYPE_F32, 256, 256, "rot_k");
+        ggml_tensor * rot_v      = new_input(GGML_TYPE_F32, 64, 64, "rot_v");
+
+        q = norm_and_rope(ctx, q, pos);
+        add(hadamard ? rotate(ctx, q, rot_k) : q, "q_out");
+        if (hadamard) {
+            v = rotate(ctx, v, rot_v);
+            ggml_build_forward_expand(gf, v);
+        }
+        k = norm_and_rope(ctx, k, pos);
+        k = hadamard ? rotate(ctx, k, rot_k) : k;
+        add(ggml_set_rows(ctx, new_input(type_kv, N_DIMS * N_KV_HEADS, N_CELLS, "cache_k"), ggml_reshape_2d(ctx, k, N_DIMS * N_KV_HEADS, n_tokens), cells), "k_stored");
+        ggml_tensor * out = add(ggml_set_rows(ctx, new_input(type_kv, N_DIMS * N_KV_HEADS, N_CELLS, "cache_v"), ggml_reshape_2d(ctx, v, N_DIMS * N_KV_HEADS, n_tokens), cells), "v_stored");
+        if (n_new > 0) {
+            out = add(norm_and_rope(ctx, ggml_reshape_3d(ctx, new_input(GGML_TYPE_F32, N_INDEXER_DIMS * N_INDEXER_HEADS, n_tokens, "q_indexer"), N_INDEXER_DIMS, N_INDEXER_HEADS, n_tokens), pos), "q_indexer_out");
+        }
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::vector<int32_t> cells(n_tokens);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
+            const std::string name = t->name;
+            if (name == "rot_k" || name == "rot_v") {
+                init_tensor_hadamard(t);
+            } else if (name == "cells" || name == "slots" || name == "members") {
+                init_tensor_rows(t, N_CELLS);
+                if (name == "cells") {
+                    std::vector<int64_t> data(n_tokens);
+                    ggml_backend_tensor_get(t, data.data(), 0, ggml_nbytes(t));
+                    std::copy(data.begin(), data.end(), cells.begin());
+                } else if (name == "members") {
+                    // each block has a token of this batch
+                    for (int64_t b = 0; b < n_new; ++b) {
+                        ggml_backend_tensor_set(t, &cells[b % n_tokens], (b * N_MEMBERS + b % N_MEMBERS) * sizeof(int32_t), sizeof(int32_t));
+                    }
+                }
+            } else if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (size_t i = 0; i < data.size(); ++i) {
+                    data[i] = (int32_t) (300 + 7 * i);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
     }
 };
 
@@ -5389,7 +5546,20 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         for (const char * rows : { "b128/8192/512/512/b512", "2048/256/256", "b2048/b512", "256/256/256/256/256/256/256/256/256/256/256" }) {
             test_cases.emplace_back(new test_shared_inputs(rows, n_tokens));
         }
+        for (int64_t n_new : { 0, 1, 3 }) {
+            test_cases.emplace_back(new test_attention_heads(n_tokens, n_new));
+        }
     }
+    for (int mode : { GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_IMROPE }) {
+        for (int n_rot : { 64, 128 }) {
+            for (bool hadamard : { false, true }) {
+                test_cases.emplace_back(new test_attention_heads(5, 2, mode, n_rot, hadamard));
+            }
+        }
+    }
+    test_cases.emplace_back(new test_attention_heads( 5, 2, GGML_ROPE_TYPE_IMROPE, 64, true, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_attention_heads(40, 0, GGML_ROPE_TYPE_IMROPE, 64, true, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_attention_heads(40, 0, GGML_ROPE_TYPE_NEOX,  128, false, GGML_TYPE_F32));
     for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
         for (int64_t n_new : { 1, 5 }) {
             for (int mode : { GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX }) {

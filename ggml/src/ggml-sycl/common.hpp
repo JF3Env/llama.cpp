@@ -566,6 +566,9 @@ struct ggml_backend_sycl_context {
         for (const auto & [sizes, info] : gemm_batch_infos) {
             sycl::free(info, *stream());
         }
+        for (const auto & [parameters, table] : rope_tables) {
+            sycl::free(table, *stream());
+        }
         if (moe_dedup_buf != nullptr && moe_dedup_q != nullptr) {
             try {
                 sycl::free(moe_dedup_buf, *moe_dedup_q);
@@ -741,6 +744,9 @@ struct ggml_backend_sycl_context {
         }
         return info;
     }
+
+    // The angles of a rope in device memory, by the parameters of the rope. See heads.cpp.
+    std::map<std::array<int32_t, 8>, void *> rope_tables;
 
     void *                     moe_dedup_buf          = nullptr;
     sycl::queue *              moe_dedup_q            = nullptr;

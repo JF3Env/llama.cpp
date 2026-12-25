@@ -92,6 +92,17 @@ template <typename T, int N> static ESIMD_INLINE simd<T, N> load(const void * fr
     return load<T, N>(from, properties{ alignment<8> });
 }
 
+template <typename T> static ESIMD_INLINE T load_one(const T * from) {
+    simd<T, 1> v = block_load<T, 1>(from);
+    return v[0];
+}
+
+// N values with a fixed distance in one message, `other` from value n on
+template <int N, typename T> static ESIMD_INLINE simd<T, N> load_some(const T * from, int first, int distance, int n, T other) {
+    simd<uint32_t, N> i(0, 1);
+    return gather<T, N>(from, simd<uint32_t, N>((i * distance + first) * sizeof(T)), simd_mask<N>(i < (uint32_t) n), simd<T, N>(other));
+}
+
 // weights are used once, they stay out of L1
 template <int WORDS> static ESIMD_INLINE simd<uint32_t, WORDS> load_weights(const void * from) {
     return load<uint32_t, WORDS>(from, properties{ cache_hint_L1<cache_hint::uncached>, cache_hint_L2<cache_hint::cached>, alignment<8> });
@@ -175,6 +186,21 @@ template <int N> static ESIMD_INLINE simd<float, N> sigmoid(simd<float, N> x) {
 template <int N> static ESIMD_INLINE simd<float, N> softplus(simd<float, N> x) {
     simd<float, N> small = log2(simd<float, N>(1.0f + exp2(simd<float, N>(abs<float>(x) * -LOG2_E)))) * LN_2;
     return small + max<float>(x, simd<float, N>(0.0f));
+}
+
+// The Hadamard transform of each block of `size` values, a power of 2. Every step takes the lowest bit of the index and puts it on top, so after all bits the values are in their order again.
+template <int N> static ESIMD_INLINE void hadamard(simd<float, N> & v, int size) {
+    for (int step = 1; step < N; step *= 2) {
+        simd<float, N / 2> even = v.template select<N / 2, 2>(0), odd = v.template select<N / 2, 2>(1);
+        if (step < size) {
+            v.template select<N / 2, 1>(0)     = even + odd;
+            v.template select<N / 2, 1>(N / 2) = even - odd;
+        } else {
+            v.template select<N / 2, 1>(0)     = even;
+            v.template select<N / 2, 1>(N / 2) = odd;
+        }
+    }
+    v *= (float) rsqrt(simd<float, 1>((float) size))[0];
 }
 
 // rows [n_inputs, n_tokens]

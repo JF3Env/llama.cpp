@@ -76,6 +76,7 @@
 #include "ggml-sycl/fused-gemm.hpp"
 #include "ggml-sycl/gemm.hpp"
 #include "ggml-sycl/getrows.hpp"
+#include "ggml-sycl/heads.hpp"
 #include "ggml-sycl/hyper-connection.hpp"
 #include "ggml-sycl/mem.hpp"
 #include "ggml-sycl/mmvq.hpp"
@@ -7933,6 +7934,9 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         if (n_fused == 0) {
             n_fused = ggml_sycl_try_fuse_mul_mats(*sycl_ctx, cgraph, i);
         }
+        if (n_fused == 0) {
+            n_fused = ggml_sycl_try_fuse_heads(*sycl_ctx, cgraph, i);
+        }
         if (n_fused > 0) {
             forget_written(i, i + n_fused - 1);
             i += n_fused - 1;
@@ -8669,6 +8673,11 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         if (const int n = std::max(ggml_sycl_match_delta_net(ctx, cgraph, i), ggml_sycl_match_hyper_connection(ctx, cgraph, i))) {
+            i += n - 1;
+            continue;
+        }
+        if (const int n = ggml_sycl_match_heads(ctx, cgraph, i)) {
+            add_alloc_deps(i, i + n - 1);
             i += n - 1;
             continue;
         }
