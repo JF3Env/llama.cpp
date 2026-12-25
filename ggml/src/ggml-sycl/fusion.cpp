@@ -153,7 +153,10 @@ int ggml_sycl_gather_run(ggml_cgraph * cgraph, const std::vector<const ggml_tens
     return last - (int) after.size();
 }
 
-int ggml_sycl_match_run(const ggml_cgraph * cgraph, int i, const std::vector<const ggml_tensor *> & nodes, const std::vector<const ggml_tensor *> & outputs, const ggml_tensor * updated) {
+int ggml_sycl_match_run(const ggml_cgraph * cgraph, int i, const std::vector<const ggml_tensor *> & nodes, const std::vector<const ggml_tensor *> & outputs, const ggml_tensor * updated, const std::vector<const ggml_tensor *> & scratch) {
+    std::vector<const ggml_tensor *> written = outputs;
+    written.insert(written.end(), scratch.begin(), scratch.end());
+
     std::unordered_map<const ggml_tensor *, int> uses;  // of the nodes in the run
     size_t                                       n_found = 0;
     int                                          end     = i;
@@ -182,15 +185,15 @@ int ggml_sycl_match_run(const ggml_cgraph * cgraph, int i, const std::vector<con
             if (is_idle || is_target || memory == updated || uses.count(memory) > 0) {
                 continue;
             }
-            if (!std::all_of(outputs.begin(), outputs.end(), [&](const ggml_tensor * out) { return ggml_sycl_spans_disjoint(out, src); })) {
+            if (!std::all_of(written.begin(), written.end(), [&](const ggml_tensor * out) { return ggml_sycl_spans_disjoint(out, src); })) {
                 return 0;
             }
         }
         uses.emplace(t, 0);
     }
-    for (size_t a = 0; a < outputs.size(); ++a) {
-        for (size_t b = a + 1; b < outputs.size(); ++b) {
-            if (!ggml_sycl_spans_disjoint(outputs[a], outputs[b])) {
+    for (size_t a = 0; a < written.size(); ++a) {
+        for (size_t b = a + 1; b < written.size(); ++b) {
+            if (!ggml_sycl_spans_disjoint(written[a], written[b])) {
                 return 0;
             }
         }

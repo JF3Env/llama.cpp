@@ -4,18 +4,14 @@
 
 #include "fusion.hpp"
 #include "ggml-impl.h"
-#include "heads-kernels.hpp"
+#include "head-nodes.hpp"
 
 #include <algorithm>
-#include <array>
 #include <vector>
 
-using namespace ggml_sycl_heads;
+namespace ggml_sycl_heads {
 
-// the nodes of a branch, in this order
-enum head_step { STEP_NORM, STEP_GAMMA, STEP_ROPE, STEP_HADAMARD, STEP_STORE, N_STEPS };
-
-static int step_of(const ggml_tensor * node) {
+int step_of(const ggml_tensor * node) {
     switch (node->op) {
         case GGML_OP_RMS_NORM: return STEP_NORM;
         case GGML_OP_MUL:      return STEP_GAMMA;
@@ -30,32 +26,26 @@ static const ggml_tensor * input_of(const ggml_tensor * node) {
     return node->src[node->op == GGML_OP_MUL_MAT ? 1 : 0];
 }
 
-struct branch_nodes {
-    std::array<const ggml_tensor *, N_STEPS> step = {};
+int branch_nodes::first_step() const {
+    return std::find_if(step.begin(), step.end(), [](const ggml_tensor * t) { return t != nullptr; }) - step.begin();
+}
 
-    int first_step() const { return std::find_if(step.begin(), step.end(), [](const ggml_tensor * t) { return t != nullptr; }) - step.begin(); }
-    int last_step() const { return N_STEPS - 1 - (std::find_if(step.rbegin(), step.rend(), [](const ggml_tensor * t) { return t != nullptr; }) - step.rbegin()); }
+int branch_nodes::last_step() const {
+    return N_STEPS - 1 - (std::find_if(step.rbegin(), step.rend(), [](const ggml_tensor * t) { return t != nullptr; }) - step.rbegin());
+}
 
-    const ggml_tensor * input() const { return input_of(step[first_step()]); }
-    const ggml_tensor * output() const { return step[last_step()]; }
-};
+const ggml_tensor * branch_nodes::input() const {
+    return input_of(step[first_step()]);
+}
 
-// a run of nodes for one launch
-struct head_nodes {
-    std::vector<branch_nodes>        branches;
-    ggml_sycl_kpool_nodes            blocks = {};
-    const branch_nodes *             raw    = nullptr;  // the branch that stores raw keys for the blocks
-    std::vector<const ggml_tensor *> nodes;
-    std::vector<const ggml_tensor *> outputs;
-
-    bool has_blocks() const { return blocks.store != nullptr; }
-
-    // true if t is a result of the run, or memory that the run stores to
-    bool writes(const ggml_tensor * t) const {
-        const ggml_tensor * memory = ggml_sycl_view_root(t);
-        return std::any_of(nodes.begin(), nodes.end(), [&](const ggml_tensor * node) { return ggml_sycl_view_root(node) == memory; });
+bool branch_nodes::add(const ggml_tensor * node) {
+    const int next = step_of(node), last = last_step();
+    if (next == N_STEPS || next <= last || (last == STEP_NORM) != (next == STEP_GAMMA) || (last >= 0 && !ggml_sycl_is_whole(input_of(node), output()))) {
+        return false;
     }
-};
+    step[next] = node;
+    return true;
+}
 
 static bool is_block_load(const ggml_tensor * t) {
     return t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float) && t->nb[1] % 8 == 0 && t->nb[2] % 8 == 0 && (uintptr_t) t->data % 8 == 0;
@@ -90,8 +80,7 @@ static bool is_store_supported(const ggml_tensor * store, int64_t n_tokens) {
            store->ne[2] == 1 && store->ne[3] == 1 && rows->type == GGML_TYPE_I64 && ggml_is_contiguous(rows) && rows->ne[0] == n_tokens && ggml_nrows(rows) == 1;
 }
 
-// the shape of a branch and where its data are, without the tables of the rope. Returns false if there is no kernel for it.
-static bool describe(const branch_nodes & nodes, head_branch & b) {
+bool describe(const branch_nodes & nodes, head_branch & b, int max_dims) {
     const auto [norm, gamma, rope, hadamard, store] = nodes.step;
     const ggml_tensor * x = nodes.input();
     if (!is_block_load(x)) {
@@ -107,9 +96,8 @@ static bool describe(const branch_nodes & nodes, head_branch & b) {
             return false;
         }
     } else {
-        // no step looks at a whole head, so the rows are cut into parts
         const int64_t row = store != nullptr ? store->ne[0] : ggml_nelements(x);
-        b.n_dims          = row % 256 == 0 ? 256 : 128;
+        b.n_dims          = row % 256 == 0 && max_dims >= 256 ? 256 : 128;
         b.n_heads         = row / b.n_dims;
         b.n_tokens        = ggml_nelements(x) / row;
         b.head_stride     = b.n_dims;
@@ -154,6 +142,64 @@ static bool describe(const branch_nodes & nodes, head_branch & b) {
     }
     return out->type == GGML_TYPE_F32 && ggml_is_contiguous(out);
 }
+
+// The axis of the positions that turns a pair, see ggml_mrope_cache_init of the CPU backend
+static int axis_of(int pair, int mode, const int32_t * sections) {
+    if (mode == GGML_ROPE_TYPE_NEOX) {
+        return 0;
+    }
+    const int sector = pair % (sections[0] + sections[1] + sections[2] + sections[3]);
+    if (mode == GGML_ROPE_TYPE_IMROPE) {
+        const int axis = sector % 3;
+        return sector < 3 * sections[axis] ? axis : 3;
+    }
+    int axis = 0;
+    for (int end = sections[0]; axis < 3 && sector >= end; end += sections[axis]) {
+        ++axis;
+    }
+    return axis;
+}
+
+void set_rope(ggml_backend_sycl_context & ctx, const ggml_tensor * rope, head_steps & s) {
+    const int       mode = ggml_get_op_params_i32(rope, 2);
+    const int32_t * p    = rope->op_params;
+    s.n_pairs            = p[1] / 2;
+    s.n_axes             = mode == GGML_ROPE_TYPE_NEOX ? 1 : 4;
+    s.positions          = static_cast<const int32_t *>(rope->src[1]->data);
+
+    void *& table = ctx.rope_tables[{ p[1], p[2], p[5], p[6], p[11], p[12], p[13], p[14] }];
+    if (table == nullptr) {
+        rope_table   t    = {};
+        const double base = ggml_get_op_params_f32(rope, 5), scale = ggml_get_op_params_f32(rope, 6);
+        for (int i = 0; i < s.n_pairs; ++i) {
+            t.set(i, scale * std::pow(base, -(double) i / s.n_pairs), axis_of(i, mode, p + 11));
+        }
+        table = sycl::malloc_device(sizeof(t), *ctx.stream());
+        ctx.stream()->memcpy(table, &t, sizeof(t)).wait();
+    }
+    s.rope = static_cast<const rope_table *>(table);
+}
+
+}  // namespace ggml_sycl_heads
+
+using namespace ggml_sycl_heads;
+
+// a run of nodes for one launch
+struct head_nodes {
+    std::vector<branch_nodes>        branches;
+    ggml_sycl_kpool_nodes            blocks = {};
+    const branch_nodes *             raw    = nullptr;  // the branch that stores raw keys for the blocks
+    std::vector<const ggml_tensor *> nodes;
+    std::vector<const ggml_tensor *> outputs;
+
+    bool has_blocks() const { return blocks.store != nullptr; }
+
+    // true if t is a result of the run, or memory that the run stores to
+    bool writes(const ggml_tensor * t) const {
+        const ggml_tensor * memory = ggml_sycl_view_root(t);
+        return std::any_of(nodes.begin(), nodes.end(), [&](const ggml_tensor * node) { return ggml_sycl_view_root(node) == memory; });
+    }
+};
 
 // the new keys of the blocks, without the table of the rope
 static bool describe(const head_nodes & h, block_keys & k) {
@@ -228,11 +274,8 @@ static bool add_node(head_nodes & h, const ggml_tensor * node) {
         }
         h.branches.push_back({});
         h.branches.back().step[step] = node;
-    } else {
-        if (step <= last->last_step() || (last->last_step() == STEP_NORM) != (step == STEP_GAMMA)) {
-            return false;
-        }
-        last->step[step] = node;
+    } else if (!last->add(node)) {
+        return false;
     }
     h.nodes.push_back(node);
     return true;
@@ -295,43 +338,6 @@ static bool is_enabled(const ggml_backend_sycl_context & ctx) {
 int ggml_sycl_match_heads(const ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
     head_nodes h;
     return is_enabled(ctx) ? match(cgraph, i, h) : 0;
-}
-
-// The axis of the positions that turns a pair, see ggml_mrope_cache_init of the CPU backend
-static int axis_of(int pair, int mode, const int32_t * sections) {
-    if (mode == GGML_ROPE_TYPE_NEOX) {
-        return 0;
-    }
-    const int sector = pair % (sections[0] + sections[1] + sections[2] + sections[3]);
-    if (mode == GGML_ROPE_TYPE_IMROPE) {
-        const int axis = sector % 3;
-        return sector < 3 * sections[axis] ? axis : 3;
-    }
-    int axis = 0;
-    for (int end = sections[0]; axis < 3 && sector >= end; end += sections[axis]) {
-        ++axis;
-    }
-    return axis;
-}
-
-static void set_rope(ggml_backend_sycl_context & ctx, const ggml_tensor * rope, head_steps & s) {
-    const int       mode = ggml_get_op_params_i32(rope, 2);
-    const int32_t * p    = rope->op_params;
-    s.n_pairs            = p[1] / 2;
-    s.n_axes             = mode == GGML_ROPE_TYPE_NEOX ? 1 : 4;
-    s.positions          = static_cast<const int32_t *>(rope->src[1]->data);
-
-    void *& table = ctx.rope_tables[{ p[1], p[2], p[5], p[6], p[11], p[12], p[13], p[14] }];
-    if (table == nullptr) {
-        rope_table   t    = {};
-        const double base = ggml_get_op_params_f32(rope, 5), scale = ggml_get_op_params_f32(rope, 6);
-        for (int i = 0; i < s.n_pairs; ++i) {
-            t.set(i, scale * std::pow(base, -(double) i / s.n_pairs), axis_of(i, mode, p + 11));
-        }
-        table = sycl::malloc_device(sizeof(t), *ctx.stream());
-        ctx.stream()->memcpy(table, &t, sizeof(t)).wait();
-    }
-    s.rope = static_cast<const rope_table *>(table);
 }
 
 int ggml_sycl_try_fuse_heads(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {

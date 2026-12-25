@@ -547,8 +547,8 @@ static sycl::event launch_down_sum(sycl::queue & q, const expert_tiles & down, c
     });
 }
 
-// A Q8_0 weight without experts: out[token][row]. A thread for each tile and each 8 tokens. With has_rest there is a tile of REST rows behind the others.
-static sycl::event launch_mul_mat(sycl::queue & q, const expert_tiles & w, bool has_rest, const packed_block * x, int n_tokens, const token_rows & out) {
+// A weight without experts: out[token][row]. A thread for each tile and each 8 tokens. With has_rest there is a tile of REST rows behind the others.
+template <typename tile_t> static sycl::event launch_mul_mat(sycl::queue & q, const expert_tiles & w, bool has_rest, const packed_block * x, int n_tokens, const token_rows & out) {
     const int n_blocks = w.n_blocks;
     return launch<256>(q, sycl::range<2>((n_tokens + MAX_CHUNK - 1) / MAX_CHUNK, w.n_tiles + has_rest), [=](sycl::nd_item<2> it) SYCL_ESIMD_FUNCTION {
         const int  first = it.get_group(0) * MAX_CHUNK, i = it.get_group(1);
@@ -558,10 +558,14 @@ static sycl::event launch_mul_mat(sycl::queue & q, const expert_tiles & w, bool 
             simd<uint32_t, T>     token(first, 1);
             simd<float, T * ROWS> y = 0.0f;
             for (int b = 0; b < n_blocks; ++b) {
-                tile_q8_0      tile;
+                tile_t         tile;
                 block_input<T> in;
-                if (is_rest) {
-                    tile.read_rest(w.tile(0, i), b);
+                if constexpr (std::is_same_v<tile_t, tile_q8_0>) {
+                    if (is_rest) {
+                        tile.read_rest(w.tile(0, i), b);
+                    } else {
+                        tile.read(w.tile(0, i), n_blocks, b);
+                    }
                 } else {
                     tile.read(w.tile(0, i), n_blocks, b);
                 }

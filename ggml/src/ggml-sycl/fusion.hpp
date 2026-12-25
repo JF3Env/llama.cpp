@@ -41,8 +41,9 @@ bool ggml_sycl_is_whole(const ggml_tensor * t, const ggml_tensor * of);
 //
 // ggml_sycl_gather_run() returns the index of the last node of the run, -1 if the nodes cannot be moved.
 // ggml_sycl_match_run() returns the number of nodes in the run that starts at node i, 0 if these are not the nodes or an output overlaps an input or another output. Only the memory of `updated` may be an input and an output.
+// The launch can use the memory of `scratch` for other data. These are results that only the run reads.
 int ggml_sycl_gather_run(ggml_cgraph * cgraph, const std::vector<const ggml_tensor *> & nodes, const std::vector<const ggml_tensor *> & outputs, ggml_backend_graph_optimize_params * params);
-int ggml_sycl_match_run(const ggml_cgraph * cgraph, int i, const std::vector<const ggml_tensor *> & nodes, const std::vector<const ggml_tensor *> & outputs, const ggml_tensor * updated = nullptr);
+int ggml_sycl_match_run(const ggml_cgraph * cgraph, int i, const std::vector<const ggml_tensor *> & nodes, const std::vector<const ggml_tensor *> & outputs, const ggml_tensor * updated = nullptr, const std::vector<const ggml_tensor *> & scratch = {});
 
 struct ggml_sycl_moe_weighted_reduction_match {
     const ggml_tensor * experts      = nullptr;

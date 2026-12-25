@@ -6,27 +6,9 @@
 #include "fused-gemm.hpp"
 #include "fusion.hpp"
 #include "ggml-backend-impl.h"
-#include "moe-tiles-kernels.hpp"
+#include "tile-weights.hpp"
 
 using namespace ggml_sycl_tiles;
-
-// f(tag) with the tile type of a weight type
-template <typename F> static void with_tile_type(ggml_type type, const F & f) {
-    switch (type) {
-        case GGML_TYPE_Q4_K:
-            return f(tile_of<block_q4_K>{});
-        case GGML_TYPE_Q5_K:
-            return f(tile_of<block_q5_K>{});
-        case GGML_TYPE_Q6_K:
-            return f(tile_of<block_q6_K>{});
-        default:
-            GGML_ABORT("%s has no tiles", ggml_type_name(type));
-    }
-}
-
-static bool is_expert_type(ggml_type type) {
-    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
-}
 
 bool ggml_sycl_can_be_tiles(const ggml_backend_sycl_context & ctx, const ggml_tensor * w) {
     if (ggml_sycl_is_in_tiles(w)) {
@@ -64,11 +46,7 @@ void ggml_sycl_make_tiles(ggml_backend_sycl_context & ctx, const ggml_tensor * w
             launch_to_tiles(q, copy.get(), data + row * n_blocks, n, n_blocks);
         }
     };
-    if (w->type == GGML_TYPE_Q8_0) {
-        convert(tile_of<block_q8_0>{});
-    } else {
-        with_tile_type(w->type, convert);
-    }
+    with_tile_type(w->type, convert);
     static_cast<ggml_tensor_extra_gpu *>(w->extra)->optimized_feature.tiles = true;
     ++g_ggml_sycl_layout_changes;
 }
@@ -300,10 +278,6 @@ int ggml_sycl_match_moe_tiles(ggml_backend_sycl_context & ctx, const ggml_cgraph
     return n == 0 && match_experts(ctx, cgraph, i, e) ? N_EXPERT_NODES : n;
 }
 
-static expert_tiles tiles_of(const ggml_tensor * w) {
-    return { static_cast<const uint8_t *>(w->data), w->nb[2], ROWS * w->nb[1], (int) w->ne[1] / ROWS, (int) w->ne[0] / QK_K };
-}
-
 static expert_ids ids_of(const ggml_tensor * ids) {
     return { static_cast<const int32_t *>(ids->data), ids->nb[1], (int) ids->ne[0], (int) ids->ne[1] };
 }
@@ -328,7 +302,7 @@ struct moe_schedule {
 };
 
 template <typename batch_t> static void run_glu(sycl::queue & q, const expert_nodes & e, const packed_block * x, const batch_t & batch, packed_halves * hidden, const shared_expert & shared = {}) {
-    with_tile_type(e.gate->src[0]->type, [&](auto tag) {
+    with_expert_type(e.gate->src[0]->type, [&](auto tag) {
         using tile_t = typename decltype(tag)::type;
         launch_glu<tile_t>(q, tiles_of(e.gate->src[0]), tiles_of(e.up->src[0]), x, batch, hidden, shared);
     });
@@ -337,7 +311,7 @@ template <typename batch_t> static void run_glu(sycl::queue & q, const expert_no
 static void run_down(ggml_backend_sycl_context & ctx, const packed_halves * x, int x_rows, const large_batch & batch, const ggml_tensor * dst) {
     const ggml_tensor * ids = dst->src[2];
     ggml_sycl_zero_skipped_rows({ static_cast<char *>(dst->data), nullptr, dst->ne[1], dst->nb[1], dst->nb[2] }, dst->ne[0], static_cast<const int32_t *>(ids->data), ids->nb[1], ids->ne[0], ids->ne[1], ctx.stream());
-    with_tile_type(dst->src[0]->type, [&](auto tag) {
+    with_expert_type(dst->src[0]->type, [&](auto tag) {
         using tile_t = typename decltype(tag)::type;
         launch_down<tile_t>(*ctx.stream(), tiles_of(dst->src[0]), x, x_rows, batch, (int) ids->ne[0], rows_of(dst));
     });
@@ -398,7 +372,7 @@ static void run_small(ggml_backend_sycl_context & ctx, const moe_block & b) {
     }
     launch_start(q, rows_of(x), n_blocks, packed.get(), router, ids, static_cast<const float *>(b.weights->data), scale, table.get());
     run_glu(q, b.experts, packed.get(), small_batch(table.get(), ids), hidden.get(), shared);
-    with_tile_type(b.experts.down->src[0]->type, [&](auto tag) {
+    with_expert_type(b.experts.down->src[0]->type, [&](auto tag) {
         using tile_t = typename decltype(tag)::type;
         launch_down_sum<tile_t>(q, tiles_of(b.experts.down->src[0]), hidden.get(), table.get(), ids, static_cast<float *>(b.out()->data), shared);
     });
@@ -456,13 +430,16 @@ void ggml_sycl_mul_mat_tiles(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
     const ggml_tensor * w        = dst->src[0];
     const ggml_tensor * x        = dst->src[1];
     const int           n_tokens = ggml_nrows(x), n_blocks = x->ne[0] / QK_K;
-    GGML_ASSERT(w->type == GGML_TYPE_Q8_0 && x->type == GGML_TYPE_F32 && x->ne[1] == n_tokens);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[1] == n_tokens);
 
     const auto rows = [](const ggml_tensor * t) { return token_rows{ static_cast<uint8_t *>(t->data), 0, t->nb[1], 1 }; };
 
     ggml_sycl_pool_alloc<packed_block> packed(ctx.pool(), (size_t) n_tokens * n_blocks);
     launch_pack(*ctx.stream(), rows(x), n_tokens, n_blocks, packed.get());
-    launch_mul_mat(*ctx.stream(), tiles_of(w), w->ne[1] % ROWS != 0, packed.get(), n_tokens, rows(dst));
+    with_tile_type(w->type, [&](auto tag) {
+        using tile_t = typename decltype(tag)::type;
+        launch_mul_mat<tile_t>(*ctx.stream(), tiles_of(w), w->ne[1] % ROWS != 0, packed.get(), n_tokens, rows(dst));
+    });
 }
 
 #else
