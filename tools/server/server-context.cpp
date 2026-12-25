@@ -1236,6 +1236,14 @@ private:
 
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
+    // true if one of the contexts cannot take back n_draft tokens, then both go back to the checkpoint
+    bool needs_spec_ckpt(size_t n_draft) const {
+        const auto needs_ckpt = [&](const llama_context * ctx, common_context_seq_rm_type type) {
+            return type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL || (type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx));
+        };
+        return needs_ckpt(ctx_tgt, ctx_tgt_seq_rm_type) || (ctx_dft != nullptr && needs_ckpt(ctx_dft, ctx_dft_seq_rm_type));
+    }
+
     // a new task can wait for a busy slot with the same prompt prefix and copy it, see find_donor()
     bool can_share_prompt = false;
 
@@ -4342,9 +4350,7 @@ private:
             }
 
             if (!draft.empty()) {
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                   (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt));
+                const bool use_ckpt_tgt = needs_spec_ckpt(draft.size());
 
                 const bool use_ckpt_dft =
                    (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft));
@@ -5437,9 +5443,7 @@ private:
 
             // verify and try to accept the draft
             {
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+                const bool use_ckpt_tgt = needs_spec_ckpt(n_draft);
                 common_sampler_ptr smpl_save(use_ckpt_tgt ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
