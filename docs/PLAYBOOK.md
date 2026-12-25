@@ -59,6 +59,30 @@ UD-Q4_K_XL on one Arc Pro B70, a server with `-c 409600`, the DFlash-2 drafter i
 - By kind of text behind 400,000 tokens: prose 221.6, code 370.2 and math 429.1 tok/s with `fc780dbb6`, and 161.9, 253.3 and 298.2 with the build of the service.
 - Not measured yet: the divergence of the new builds from the reference, a conversation that grows above 400,500 tokens or takes turns, and `fc780dbb6` with short prompts. The rows of 08:14 and 08:29 used its launches without the last change of their arguments.
 
+**With tools and temperature 1.0: the real use.** The table above has no tools and temperature 0. These numbers are the reference for a coding agent: 167 answers on 2026-12-25, tools in each request, temperature 1.0, build `fc780dbb6`, the drafter in Q4_K with its cache in Q8_0 (`MEASURED_LOCAL`, timing lines of the server):
+
+| Context: median, range | Answers | Generated tokens | tok/s | ms per round | Tokens per round |
+|---|---|---|---|---|---|
+| 54k, 39k to 99k | 10 | 68,010 | 216.8 | 12.67 | 2.75 |
+| 156k, 101k to 196k | 65 | 122,023 | 237.4 | 13.09 | 3.11 |
+| 262k, 200k to 299k | 74 | 159,605 | 239.4 | 13.20 | 3.16 |
+| 334k, 300k to 357k | 18 | 88,397 | 244.2 | 13.20 | 3.22 |
+| 230k, 39k to 357k | 167 | 438,035 | **236.0** | 13.08 | 3.09 |
+
+- The evening before, the same kind of use ran at 193.7 tok/s and 18.08 ms per round with 275k to 360k tokens (`bd70d5f36`). The benchmark with tools at temperature 0 gives 291.1 tok/s, 12.71 ms and 3.28 tokens per round behind 400,000 tokens. So most of the difference between the benchmark and the real use are fewer accepted tokens: at temperature 1.0 the target does not always take its best token.
+- The length of the context does not show any more: 0.04 +- 0.04 ms per round for each 100,000 tokens in a fit (`DERIVED`).
+- 13% of the waiting time is the reading of new text. 527,673 new tokens took 277 s, the median request has 456. Less than 100 new tokens run at 332 tok/s, 100 to 700 at 1,106, 700 to 7,000 at 1,626, and more at 2,157. In a stretch of short tool calls the reading takes longer than the answers: 26,343 tokens in 14.6 s against 1,414 tokens in 7.7 s. So the speed of short prompts counts as well.
+- The requests of this table still paid for the full output head ([DEF-038](DEFECTS.md)). That is repaired now, the next table shows it. Take the numbers of the real use again.
+
+**With tools at temperature 0, behind 400,000 tokens.** 64 requests with 8 prompts per category, one run of each build right after the other, the drafter in Q4_K with its cache in Q8_0 (`MEASURED_LOCAL`, `20261225-174452-merged-tools-greedy.json`):
+
+| Build | tok/s | ms per round | Prose | Code | Math | Tasks with tool calls |
+|---|---|---|---|---|---|---|
+| `fc780dbb6` | 290.2 | 12.551 | 194.3 | 329.7 | 346.7 | 298.7 |
+| `59d81259c` | **340.6** | 10.809 | 220.0 | 385.1 | 416.7 | 339.2 |
+
+- A round takes 14.7% less time (95% interval 14.4 to 15.3%). Between the two builds are the best tokens from the card also with a grammar (`5e3ef90fe`), the layers of the drafter in few launches (`0535995b2`), its pair scores in one op (`8e41d8d18`) and shorter waits of the host (`e1319816b`, `0aeaa6936`). Their single shares were not measured.
+
 What a long context costs is measured with whole batches without a drafter (random tokens, median ms, table in memory). The old build is the one that was in use on 2026-12-24:
 
 | Context | Build | 1 token | 2 tokens | 5 tokens | 8 tokens |
@@ -120,6 +144,7 @@ profiling/intel/run.sh env JOBS=8 profiling/intel/build.sh jit   # compiled by t
 ```
 
 - Use the ahead-of-time build for measurements. With the JIT build the first run also measures the compiler.
+- All work goes into the branch `master` of the fork, since 2026-12-25. There are no long-lived side branches any more. A branch name in an older text tells where something happened then.
 - `run.sh` mounts one fixed checkout (`REPO` in the script). Change it when you work in another worktree, or you build the wrong sources.
 - Before a result that matters, rebuild and compare the time of the libraries with the time of the sources. Here six source files had been edited after the last link of the handed-over build, so none of its numbers belonged to that code. `spec_bench.py` stores the sha256 of the libraries with each result.
 - Leave `SYCL_UR_USE_LEVEL_ZERO_V2` unset. The V2 adapter is the default for this card and 2 to 6% faster than V1.
@@ -148,7 +173,7 @@ Rules that came out of mistakes:
 3. Compare variants block by block and give an interval, not only a mean.
 4. Look for time that does not belong to the code: disk reads, clock, memory temperature, other programs. The next section shows a case that made each round 25% longer. The column `other cores` of the benchmark must be near 0. Here it was never below 1.46, because of a [driver loop](bibliography/STATUS.md#a-driver-loop-keeps-the-host-busy).
 5. Say which prompts you used. Published lengths for the same kind of drafter are 5.4 to 5.8 tokens per round on GSM8K and 3.5 on the math prompts of SPEED-Bench.
-6. Make sure that the test takes the path of a user. A logit bias, and `ignore_eos` is one, turns the short sampling path off and copies 7.9 MB of logits in each round. The tools of a coding agent do the same, because the server creates a grammar for them. All speeds of the benchmark up to 2026-12-25 were measured without tools. With them (`--tools`) the same 48 prompts behind 400,000 tokens ran at 291 instead of 346 tok/s, and with 5 verified rows a round took 14% longer ([DEF-038](DEFECTS.md)). So send what the real client sends: tools, temperature, thinking mode, and the length of its context.
+6. Make sure that the test takes the path of a user. A logit bias, and `ignore_eos` is one, turns the short sampling path off and copies 7.9 MB of logits in each round. The tools of a coding agent do the same, because the server creates a grammar for them. All speeds of the benchmark up to 2026-12-25 were measured without tools. With them (`--tools`) the same 48 prompts behind 400,000 tokens ran at 291 instead of 346 tok/s, and with 5 verified rows a round took 14% longer ([DEF-038](DEFECTS.md)). The real use at temperature 1.0 gives 236 tok/s ([speed trail](#speed-trail)). So send what the real client sends: tools, temperature, thinking mode, and the length of its context.
 7. When a run stalls, record the whole system and not only the program: clock and power of the card, major page faults, swap, kernel workers, other processes. Full clock with low power means that the GPU waits.
 
 ### Benchmarks of the card and of one kernel
@@ -437,6 +462,9 @@ A round drafts up to 7 tokens, verifies 8 positions in one batch, and keeps the 
 - Look for a better drafter file before you train one or tune around a weak one. A file with the same layout needs no change of the code and cannot change the answers. Prefer comparisons by a second group: one author measured gains of 4 to 10% for an own drafter, and another group found 1 to 2% on other prompts. The winner of a public contest promised 15.9% more tokens per round and gave 2.4% on the prompts used here ([BIB-475](bibliography/BIB-475.md)). A drafter shines on the kind of text it was trained on. Six groups that fine-tuned a drafter for this model, with 3500 to 30000 answers, gained 0.4 to 3% on English, code and math, and one of them lost 5% on code and math when it was served ([BIB-475](bibliography/BIB-475.md)). So compare their files first. They show what a run of your own could bring, before you write any answers and features to the disk. The gain is large only for a kind of text that the drafter has not seen: 18 to 60% on agent sessions for a file that was not trained on them ([BIB-502](bibliography/BIB-502.md)).
 - If you do train: store the features behind the first matrix of the drafter and keep this matrix fixed. That is 4 KB instead of 20 KB per token. Use answers that the target itself wrote, and first show that the unchanged drafter accepts as many tokens in the training code as in the server. This check finds a wrong layer or position before any hours are spent ([BIB-502](bibliography/BIB-502.md)).
 - A drafter with a window cannot copy what lies in front of it. Behind a long context, first ask whether the text that the answer repeats lies in the window. Moving it there brought others more than training ([BIB-502](bibliography/BIB-502.md), section 4).
+- Copies of the context have two ways: a lookup of equal tokens on the host, or the far text in the window of the drafter. Before you build one of them, ask for the same edits twice, once as they are and once with the old code quoted again at the end. If the second form does not accept more tokens per round, the drafter already knows the far text and neither way brings much. Text that the drafter can see it copies nearly without errors, better than a lookup, which does not know where a copy ends ([BIB-503](bibliography/BIB-503.md)).
+- The longest draft that a server may make sets the size of its buffers. With more than 7 tokens the joined kernel of the delta net does not run any more, in short rounds either, and saved states do not fit ([BIB-503](bibliography/BIB-503.md), section 5). After each change of `--spec-type` or `--spec-draft-n-max` compare the time of a round that has the same number of rows.
+- Choose the benchmark for the question. The prompts for prose, code and math repeat almost no far text, so they cannot show a gain from copying. 39% of the tokens in steps of coding agents are copies ([BIB-503](bibliography/BIB-503.md)).
 - A smaller draft vocabulary (`--spec-draft-vocab`) never changes the output, but a token outside of it is a certain rejection. So the share of the text that the list covers multiplies the chance of every drafted token. The list here was a range of token ids that covers 91.6% of the answers, and nobody had counted it. Twice as many ids gave 5% more tokens per round and 7.4% more speed, all tokens gave 11% and 8.4%, which is more than any drafter file that was compared has gained ([BIB-482](bibliography/BIB-482.md)). Count the coverage on answers of the target before you accept a short list.
 - An approximation in the drafter is harmless, because the target checks every token. In the target it needs a proof. For the output head there is one: a copy of the matrix with 2 bits per weight, after a random rotation, has an error with a known width, so one can tell which tokens may still win and score only those exactly ([BIB-486](bibliography/BIB-486.md)). Test the copy for the drafter by all candidates that the selector gets, not only by the best one: 99.2% for the best token went together with 92.5% for all 16.
 - A tree of drafts does not need more rows than a chain. A second candidate for an unsure position can take the place of a row at the end, which is rarely reached. Another engine gained about 4% this way ([BIB-487](bibliography/BIB-487.md)). In the replay a tree brings 3% here, but only 0 to 1 point when the draft already ends by the probability of its path.

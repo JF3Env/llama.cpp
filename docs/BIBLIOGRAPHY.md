@@ -523,6 +523,7 @@ Entry `BIB-033` collects numerical verification methods (certified pruning, exac
 | [BIB-500](bibliography/BIB-500.md) | Waiting between the passes of a round: where the card waits for the host, and which waits of the host are not needed | spec | measured, code, web, derived, candidate | `CAND-963`, `CAND-964`, `CAND-965` |
 | [BIB-501](bibliography/BIB-501.md) | Grouping the tokens of a prompt by expert: a sort that costs 22 ms per batch, and a schedule that needs neither atomics nor a sort | sycl | measured, code, web, derived, candidate | `CAND-966` |
 | [BIB-502](bibliography/BIB-502.md) | Training the drafter on one Arc card: public code and data, small features, and a test that decides within two hours | spec | web, code, measured, derived, candidate | `CAND-967`, `CAND-968`, `CAND-969` |
+| [BIB-503](bibliography/BIB-503.md) | Copying from the context: far text in the window of the drafter, or a lookup beside it, a replay on steps of agents, and a test without new code | spec | web, code, derived, candidate | `CAND-971`, `CAND-972` |
 
 ## Candidate techniques ranked for this machine
 
@@ -1104,10 +1105,12 @@ Tier 1 (B70 SYCL): lossless, highest leverage on current `8.78 ms/tok` PTI hot b
 510. `CAND-964` The feature pass directly behind the target pass, with an event for the results of the target (`BIB-500`).
 511. `CAND-965` No wait for the second server thread if it has no task (`BIB-500`).
 512. `CAND-966` The expert schedule of a prompt by counting, with one independent thread for each expert, without the sort of today (`BIB-501`).
-513. `CAND-967` The far text that the drafter needs, found on the host or by the indexer of the target, moved into the window of the drafter (`BIB-502`).
+513. `CAND-967` The far text that the drafter needs, found on the host or by the indexer of the target, moved into the window of the drafter (`BIB-502`, `BIB-503`).
 514. `CAND-968` The change that a drafter for agent sessions made to its base, added to version 9 with a small factor (`BIB-502`).
 515. `CAND-969` A training run from version 9 with features behind a fixed `fc`, first 1,000 steps in less than two hours (`BIB-502`).
-516. `CAND-970` The list of the best tokens from the card also for requests with tools, with the full head only for a position that the list cannot decide (`BIB-486`).
+516. `CAND-970` The list of the best tokens from the card also for requests with tools. When the grammar rejects a token, all scores of this one row are calculated on demand from its kept state (`BIB-486`).
+517. `CAND-971` An index of runs of 5 tokens for each conversation on the host. After 15 equal tokens a copy of the context is checked in place of a draft (`BIB-503`).
+518. `CAND-972` Counters in the server for the share of copied tokens in the real use, without storing text (`BIB-503`).
 
 Tier 2 (B70 SYCL): lossless, medium effort, MoE fusion and Level Zero / IGC polish.
 1. `CAND-46` Add `if constexpr (replay)` support to `launch_gated_delta_net_esimd` (`gated_delta_net.cpp:695`) so `K=1` GDN Replay (PR `#32944` / `ReplaySSM` arXiv:2610.13778) stays on ESIMD during `draft-mtp` verify, saving `94.5 MB` (`~0.19 ms`) of state snapshot writes per 4-token verify step (`BIB-040`).
