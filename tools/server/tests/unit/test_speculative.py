@@ -92,6 +92,25 @@ def test_different_draft_min_draft_max():
         last_content = res.body["content"]
 
 
+@pytest.mark.parametrize("samplers", [["top_k", "temperature"], ["temperature", "top_k"]])
+def test_probabilistic_draft_with_one_candidate(samplers):
+    global server
+    server.spec_draft_sampling = "probabilistic"
+    server.start()
+    contents = []
+    for temperature in (0.0, 1.0):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": "I believe the meaning of life is",
+            "temperature": temperature,
+            "top_k": 1,
+            "samplers": samplers,
+            "n_predict": 16,
+        })
+        assert res.status_code == 200
+        contents.append(res.body["content"])
+    assert contents[0] == contents[1]
+
+
 def test_synth_is_deterministic():
     global server
     assert server.spec_draft_n_max is not None
@@ -322,7 +341,7 @@ def test_draft_after_other_requests(n_slots: int):
         except requests.exceptions.ReadTimeout:
             pass # expected
 
-    stories = [make_story("Lily", 16), make_story("Mia", 20), make_story("Emma", 12)]
+    stories = [make_story("Lily", 4), make_story("Mia", 5), make_story("Emma", 3)]  # the model has a context of 256 tokens
     expected = []
     for story in stories:
         new_server()
@@ -337,6 +356,6 @@ def test_draft_after_other_requests(n_slots: int):
 
     new_server()
     for i in range(4):
-        cancel(make_story("Rose", 18 + i), 0.02 * (i + 1))
+        cancel(make_story("Rose", 3 + i), 0.02 * (i + 1))
         check([complete(story) for story in stories])
         check(parallel_function_calls([(complete, (story,)) for story in stories]))

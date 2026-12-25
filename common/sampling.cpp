@@ -726,6 +726,10 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         cur_p = { nullptr, 0, -1, false };
         if (llama_get_sampled_probs_ith(ctx, idx) || llama_get_sampled_logits_ith(ctx, idx)) {
             gsmpl->set_logits(ctx, idx);
+        } else {
+            // a greedy backend sampler returns only the token
+            gsmpl->cur.assign(1, { id, 0.0f, 1.0f });
+            cur_p = { gsmpl->cur.data(), 1, 0, true };
         }
 
         for (size_t i = 0; i < cur_p.size; ++i) {
