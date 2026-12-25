@@ -238,6 +238,34 @@ static server_prompt_cache_state make_cache_state(size_t n_tokens, llama_token l
     return res;
 }
 
+static void test_server_prompt_cache_find_better(testing & t) {
+    const size_t n_tok   = 138;
+    const auto   request = make_cache_state(n_tok, 2, 0).prompt.tokens;
+
+    server_prompt_cache cache(0, 0);
+    cache.states.push_back(make_cache_state(n_tok, 1, 1000));
+
+    // the slot has a prompt that shares n_shared tokens with the request and n_other tokens with nothing
+    const auto finds = [&](size_t n_shared, size_t n_other) {
+        server_prompt slot;
+        slot.tokens = request.clone();
+        slot.tokens.keep_first(n_shared);
+        for (size_t i = 0; i < n_other; i++) {
+            slot.tokens.push_back(9);
+        }
+
+        int   lcp    = 0;
+        float f_keep = 0.0f;
+        return cache.find_better(slot, request, {}, lcp, f_keep) != cache.states.end();
+    };
+
+    t.assert_true("empty slot",                 finds(0, 0));
+    t.assert_true("other prompt",               finds(10, 100));
+    t.assert_true("the slot keeps all tokens",  finds(10, 0));
+    t.assert_true("same prefix",               !finds(n_tok - 1, 0));
+    t.assert_true("same prefix, longer slot",  !finds(n_tok - 1, 100));
+}
+
 static void test_server_prompt_cache_disk(testing & t) {
     namespace fs = std::filesystem;
 
@@ -525,6 +553,9 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_true("has_better, gain is too small", !disk.has_better(request.prompt.tokens, 50, 200, 0.5f));
         t.assert_true("load, gain is too small", !disk.load(request.prompt.tokens, 50, 200, loaded, 0.5f));
         t.assert_equal("gain is too small, no disk reads", (uint64_t) 1, disk.get_stats().n_loads);
+        disk.min_tokens = 0;
+        t.assert_true("short prompt that is kept whole, long match", disk.has_better(request.prompt.tokens, 10, 200, 1.0f));
+        t.assert_true("short prompt that is kept whole, same prefix", !disk.has_better(request.prompt.tokens, 100, 200, 1.0f));
     }
 
     {
@@ -1893,6 +1924,7 @@ int main(int argc, char ** argv) {
 
     t.test("server_tokens",                   test_server_tokens);
     t.test("server_slot_sched",               test_server_slot_sched);
+    t.test("server_prompt_cache_find_better", test_server_prompt_cache_find_better);
     t.test("server_prompt_cache_disk",        test_server_prompt_cache_disk);
     t.test("utf8",                            test_utf8);
     t.test("sse",                             test_sse);
