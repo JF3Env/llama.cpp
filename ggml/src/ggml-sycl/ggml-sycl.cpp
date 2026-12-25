@@ -8015,13 +8015,6 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                     return;
                 }
             }
-            if (cur_node->op == GGML_OP_FILL) {
-                const int cf_sr_skip = ggml_sycl_try_fuse_concat_fill_set_rows(*sycl_ctx, cgraph, idx);
-                if (cf_sr_skip > 0) {
-                    idx += cf_sr_skip;
-                    return;
-                }
-            }
             if (cur_node->op == GGML_OP_GET_ROWS) {
                 const int li_skip = ggml_sycl_try_fuse_get_rows_lightning_indexer(*sycl_ctx, cgraph, idx);
                 if (li_skip > 0) {
@@ -8771,14 +8764,6 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
         if (g_ggml_sycl_enable_fusion && cgraph->nodes[i]->op == GGML_OP_MUL) {
             ggml_sycl_gather_rms_norm_mul_gate(cgraph, i, params);
-        }
-        if (g_ggml_sycl_enable_fusion && cgraph->nodes[i]->op == GGML_OP_FILL) {
-            const int idx_sr = ggml_sycl_match_concat_fill_set_rows(cgraph, i);
-            if (idx_sr > i) {
-                add_alloc_deps(i, idx_sr);
-                i = idx_sr;
-                continue;
-            }
         }
         if (g_ggml_sycl_enable_fusion && cgraph->nodes[i]->op == GGML_OP_SET_ROWS) {
             ggml_sycl_gather_rope_set_rows(cgraph, i, params);

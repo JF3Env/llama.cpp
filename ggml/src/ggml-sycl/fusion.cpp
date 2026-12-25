@@ -1696,47 +1696,6 @@ static int sycl_match_set_rows_tail(const ggml_cgraph * cgraph, int i, int k) {
     return sycl_can_fuse_range(cgraph, i, idx_sr - i + 1, outs + !reshape, 1 + reshape) ? idx_sr : -1;
 }
 
-int ggml_sycl_match_concat_fill_set_rows(const ggml_cgraph * cgraph, int i) {
-    if (!g_ggml_sycl_enable_fusion || cgraph->nodes[i]->op != GGML_OP_FILL || i + 4 >= cgraph->n_nodes ||
-            cgraph->nodes[i + 1]->op != GGML_OP_CONCAT || cgraph->nodes[i + 2]->op != GGML_OP_RESHAPE ||
-            cgraph->nodes[i + 3]->op != GGML_OP_VIEW) {
-        return -1;
-    }
-    return sycl_match_set_rows_tail(cgraph, i, i + 4);
-}
-
-int ggml_sycl_try_fuse_concat_fill_set_rows(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i) {
-    const int idx_sr = ggml_sycl_match_concat_fill_set_rows(cgraph, i);
-    if (idx_sr < 0) {
-        return 0;
-    }
-    const ggml_tensor * fill   = cgraph->nodes[i];
-    const ggml_tensor * concat = cgraph->nodes[i + 1];
-    const ggml_tensor * view   = cgraph->nodes[i + 3];
-    ggml_tensor *       sr     = cgraph->nodes[idx_sr];
-    const ggml_tensor * src0   = concat->src[0];
-    const ggml_tensor * idxs   = sr->src[1];
-    const bool dst_type_ok = sr->type == GGML_TYPE_F16 ||
-        (sr->type == GGML_TYPE_Q8_0 && src0->ne[0] % QK8_0 == 0 && fill->ne[0] % QK8_0 == 0 &&
-         sr->nb[1] % sizeof(block_q8_0) == 0);
-    if (ggml_get_op_params_i32(concat, 0) != 0 || concat->src[1] != fill || src0 == fill ||
-            cgraph->nodes[i + 2]->src[0] != concat || view->src[0] != cgraph->nodes[i + 2] || sr->src[0] != view ||
-            fill->type != GGML_TYPE_F32 || src0->type != GGML_TYPE_F32 || concat->type != GGML_TYPE_F32 ||
-            view->type != GGML_TYPE_F32 || !dst_type_ok || idxs->type != GGML_TYPE_I64 || !ggml_is_contiguous(idxs) ||
-            src0->nb[0] != sizeof(float) || src0->ne[2] != 1 || src0->ne[3] != 1 ||
-            fill->ne[1] != src0->ne[1] || fill->ne[2] != 1 || fill->ne[3] != 1 ||
-            !ggml_is_contiguous(view) || view->ne[0] != src0->ne[0] + fill->ne[0] ||
-            view->ne[1] != src0->ne[1] || view->ne[2] != 1 || view->ne[3] != 1 ||
-            idxs->ne[0] != src0->ne[1] || ggml_nrows(idxs) != 1 ||
-            sr->ne[0] != view->ne[0] || sr->ne[2] != 1 || sr->ne[3] != 1 ||
-            sr->nb[0] != ggml_type_size(sr->type) || src0->ne[1] <= 0 || src0->ne[1] > 65535 ||
-            !ggml_sycl_spans_disjoint(sr, src0) || !ggml_sycl_spans_disjoint(sr, idxs)) {
-        return 0;
-    }
-    ggml_sycl_op_set_rows_concat_fill(ctx, src0, ggml_get_op_params_f32(fill, 0), fill->ne[0], idxs, sr);
-    return idx_sr - i;
-}
-
 int ggml_sycl_match_kpool_rope_set_rows(const ggml_cgraph * cgraph, int i) {
     if (!g_ggml_sycl_enable_fusion || i + 12 >= cgraph->n_nodes) {
         return -1;

@@ -2039,60 +2039,6 @@ struct test_shexp_gate_add : public test_case {
     }
 };
 
-// Indexer key store: FILL -> CONCAT(k, fill) -> RESHAPE -> VIEW -> SET_ROWS
-struct test_concat_fill_set_rows : public test_case {
-    const ggml_type type_dst;
-    const int64_t   n;
-    const int64_t   n_tokens;
-
-    test_concat_fill_set_rows(ggml_type type_dst = GGML_TYPE_Q8_0, int64_t n = 64, int64_t n_tokens = 1)
-        : type_dst(type_dst), n(n), n_tokens(n_tokens) {}
-
-    std::string op_desc(ggml_tensor * t) override {
-        GGML_UNUSED(t);
-        return "CONCAT_FILL_SET_ROWS";
-    }
-
-    std::string vars() override {
-        return VARS_TO_STR3(type_dst, n, n_tokens);
-    }
-
-    bool run_whole_graph() override { return true; }
-
-    ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * k    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n_tokens);
-        ggml_tensor * zero = ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n_tokens), 0.0f);
-        ggml_tensor * packed = ggml_reshape_3d(ctx, ggml_concat(ctx, k, zero, 0), 2 * n, 1, n_tokens);
-        packed = ggml_view_2d(ctx, packed, 2 * n, n_tokens, packed->nb[2], 0);
-
-        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type_dst, 2 * n, 4 * n_tokens);
-        ggml_tensor * idxs  = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_tokens);
-        ggml_set_name(idxs, "idxs");
-
-        ggml_tensor * out = ggml_set_rows(ctx, cache, packed, idxs);
-        ggml_set_name(out, "out");
-        return out;
-    }
-
-    void initialize_tensors(ggml_context * ctx) override {
-        std::random_device rd;
-        std::default_random_engine rng(rd());
-        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            if (t->op != GGML_OP_NONE) {
-                continue;
-            }
-            if (strcmp(t->name, "idxs") == 0) {
-                std::vector<int64_t> rows(4 * n_tokens);
-                std::iota(rows.begin(), rows.end(), 0);
-                std::shuffle(rows.begin(), rows.end(), rng);
-                ggml_backend_tensor_set(t, rows.data(), 0, n_tokens * sizeof(int64_t));
-            } else {
-                init_tensor_uniform(t);
-            }
-        }
-    }
-};
-
 // GGML_OP_SSM_CONV + GGML_OP_ADD (channel-wise bias, optional) + GGML_OP_UNARY(SILU) (fused operation)
 struct test_ssm_conv_bias_silu : public test_case {
     const ggml_type type;
@@ -5146,8 +5092,6 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_hadamard_set_rows(GGML_TYPE_Q8_0, 256, 2, n_tokens));
         test_cases.emplace_back(new test_hadamard_set_rows(GGML_TYPE_Q8_0,  64, 1, n_tokens));
         test_cases.emplace_back(new test_hadamard_set_rows(GGML_TYPE_F16,  128, 2, n_tokens));
-        test_cases.emplace_back(new test_concat_fill_set_rows(GGML_TYPE_Q8_0, 128, n_tokens));
-        test_cases.emplace_back(new test_concat_fill_set_rows(GGML_TYPE_F16,  64, n_tokens));
     }
     for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
         for (int64_t n_new : { 1, 5 }) {

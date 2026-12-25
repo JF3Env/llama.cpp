@@ -75,9 +75,6 @@ int  ggml_sycl_match_rms_norm_mul_gate(const ggml_cgraph * cgraph, int i);
 int  ggml_sycl_try_fuse_rms_norm_mul_gate(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i);
 void ggml_sycl_gather_rms_norm_mul_gate(ggml_cgraph * cgraph, int mul_idx, ggml_backend_graph_optimize_params * params);
 
-int  ggml_sycl_match_concat_fill_set_rows(const ggml_cgraph * cgraph, int i);
-int  ggml_sycl_try_fuse_concat_fill_set_rows(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i);
-
 int  ggml_sycl_match_kpool_rope_set_rows(const ggml_cgraph * cgraph, int i);
 int  ggml_sycl_try_fuse_kpool_rope_set_rows(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i);
 
