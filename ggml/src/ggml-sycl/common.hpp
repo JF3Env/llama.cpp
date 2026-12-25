@@ -732,8 +732,7 @@ struct ggml_backend_sycl_context {
         return top_k_rows_bufs.empty() ? nullptr : top_k_rows_bufs.back();
     }
 
-    // Sizes of the grouped gemm_batch calls, in host memory. oneMKL reads them after the call returned, and a recorded graph
-    // reads them on each replay, so each set of sizes has its own block that lives as long as the context.
+    // Sizes of the grouped gemm_batch calls, in host memory. oneMKL reads them after the call returned, and a recorded graph reads them on each replay, so each set of sizes has its own block that lives as long as the context.
     using gemm_batch_sizes = std::array<int64_t, 7>; // m, n, k, lda, ldb, ldc, batch size
 
     std::map<gemm_batch_sizes, matrix_info_t<float> *> gemm_batch_infos;

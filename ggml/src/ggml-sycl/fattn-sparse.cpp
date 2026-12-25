@@ -74,7 +74,6 @@ static void sparse_fa_compact_mask(sycl::queue * stream,
             sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(WG)),
             [=](sycl::nd_item<1> item) {
                 const int64_t i     = (int64_t) item.get_global_id(0);
-                const size_t  tid   = item.get_local_id(0);
                 const int32_t valid = (i < n_kv && sycl::isfinite((float) mask[i])) ? 1 : 0;
                 const auto    sg    = item.get_sub_group();
                 const int32_t sg_exc = sycl::exclusive_scan_over_group(sg, valid, sycl::plus<int32_t>());

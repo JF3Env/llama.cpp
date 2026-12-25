@@ -15,11 +15,16 @@
 bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializer_list<enum ggml_op> ops,
                         std::initializer_list<enum ggml_unary_op> unary_ops);
 
-// A fused kernel reads its inputs later than the first node of the sequence. ggml_backend_sycl_graph_optimize() adds
-// allocation dependencies that keep the inputs in memory, but not every caller runs it (e.g. the meta backend), so each
-// fusion also checks that its outputs and the nodes in between do not overwrite an input.
+// A fused kernel reads its inputs later than the first node of the sequence. ggml_backend_sycl_graph_optimize() adds allocation dependencies that keep the inputs in memory, but not every caller runs it (e.g. the meta backend), so each fusion also checks that its outputs and the nodes in between do not overwrite an input.
 // Tensors without memory count as disjoint: graph_optimize runs before the allocation.
 bool ggml_sycl_spans_disjoint(const ggml_tensor * a, const ggml_tensor * b);
+
+// for kernels that can work in place
+bool ggml_sycl_same_or_disjoint(const ggml_tensor * a, const ggml_tensor * b);
+
+template <typename T> T * ggml_sycl_data_of(const ggml_tensor * t) {
+    return static_cast<T *>(t->data);
+}
 
 // the tensor that owns the memory of t
 const ggml_tensor * ggml_sycl_view_root(const ggml_tensor * t);

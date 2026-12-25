@@ -158,10 +158,6 @@ void ggml_sycl_prepare_hyper_connection(ggml_backend_sycl_context & ctx, const g
     }
 }
 
-template <typename T> static T * data_of(const ggml_tensor * t) {
-    return static_cast<T *>(t->data);
-}
-
 int ggml_sycl_try_fuse_hyper_connection(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i) {
     ggml_sycl_prepare_hyper_connection(ctx, cgraph, i);
     connection_nodes c;
@@ -175,28 +171,28 @@ int ggml_sycl_try_fuse_hyper_connection(ggml_backend_sycl_context & ctx, ggml_cg
     hc.n_tokens         = (int) c.norm->ne[2];
     if (c.x != nullptr) {
         const ggml_tensor * out = c.x->src[0], * post = c.sigmoid->src[0];
-        hc.residual    = data_of<const float>(c.x->src[1]);
-        hc.out         = data_of<const float>(out);
+        hc.residual    = ggml_sycl_data_of<const float>(c.x->src[1]);
+        hc.out         = ggml_sycl_data_of<const float>(out);
         hc.out_stride  = out->nb[1] / sizeof(float);
-        hc.post        = data_of<const float>(post);
+        hc.post        = ggml_sycl_data_of<const float>(post);
         hc.post_stride = post->nb[1] / sizeof(float);
         hc.factor      = ggml_get_op_params_f32(c.weight, 0);
-        hc.x           = data_of<float>(c.x);
+        hc.x           = ggml_sycl_data_of<float>(c.x);
     } else {
-        hc.residual = data_of<const float>(c.norm->src[0]);
-        hc.x        = data_of<float>(c.norm->src[0]);
+        hc.residual = ggml_sycl_data_of<const float>(c.norm->src[0]);
+        hc.x        = ggml_sycl_data_of<float>(c.norm->src[0]);
     }
-    hc.gamma    = data_of<const float>(c.xn->src[1]);
+    hc.gamma    = ggml_sycl_data_of<const float>(c.xn->src[1]);
     hc.eps      = ggml_get_op_params_f32(c.norm, 0);
     hc.scale    = ggml_get_op_params_f32(c.mixed, 0);
-    hc.down     = data_of<const uint8_t>(c.down->src[0]);
+    hc.down     = ggml_sycl_data_of<const uint8_t>(c.down->src[0]);
     hc.has_rest = c.has_rest();
-    hc.up       = data_of<const uint8_t>(c.up->src[0]);
+    hc.up       = ggml_sycl_data_of<const uint8_t>(c.up->src[0]);
     if (hc.has_rest) {
-        hc.low        = data_of<float>(c.low);
+        hc.low        = ggml_sycl_data_of<float>(c.low);
         hc.low_stride = c.low->nb[1] / sizeof(float);
     }
-    hc.mixed        = data_of<float>(c.mixed);
+    hc.mixed        = ggml_sycl_data_of<float>(c.mixed);
     hc.mixed_stride = c.mixed->nb[1] / sizeof(float);
 
     ggml_sycl_pool_alloc<float> inverse_rms(ctx.pool(), STREAMS * MAX_TOKENS);

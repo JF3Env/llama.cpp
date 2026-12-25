@@ -110,10 +110,6 @@ static bool is_part(const ggml_tensor * part, const ggml_tensor * t, size_t firs
     return ggml_sycl_view_root(part) == t && part->view_offs == first * sizeof(float) && has_shape(part, ne, stride);
 }
 
-static bool is_same_or_disjoint(const ggml_tensor * a, const ggml_tensor * b) {
-    return a->data == b->data || ggml_sycl_spans_disjoint(a, b);
-}
-
 static bool can_run(const ggml_backend_sycl_context & ctx, const core_nodes & c) {
     const ggml_tensor * v          = c.net->src[2];
     const ggml_tensor * x          = c.columns->src[1];
@@ -136,7 +132,7 @@ static bool can_run(const ggml_backend_sycl_context & ctx, const core_nodes & c)
             ggml_get_op_params_i32(c.columns, 0) != 1 || c.columns->src[0] != c.window || c.conv_in->src[0]->op != GGML_OP_TRANSPOSE || c.conv_in->src[0]->src[0] != c.columns ||
             x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || !has_shape(history, { n_channels, history->ne[1], 1 }, 0) || c.window->src[1]->type != GGML_TYPE_I32 ||
             ggml_nelements(c.window->src[1]) != WINDOW || !is_part(tail, c.columns, (n_columns - n_kept) * n_channels, { n_channels, n_kept, 1 }, 0) ||
-            !has_shape(next, { n_channels, n_kept, 1 }, 0) || !is_same_or_disjoint(next, history)) {
+            !has_shape(next, { n_channels, n_kept, 1 }, 0) || !ggml_sycl_same_or_disjoint(next, history)) {
         return false;
     }
 
@@ -186,7 +182,7 @@ static bool can_run(const ggml_backend_sycl_context & ctx, const core_nodes & c)
     const ggml_tensor * state = c.net->src[5];
     const size_t        n_out = n_tokens * n_heads * DIM;
     if (state->type != GGML_TYPE_F32 || !ggml_is_contiguous(state) || c.store_state->src[1]->type != GGML_TYPE_F32 || !ggml_is_contiguous(c.store_state->src[1]) ||
-            c.store_state->src[0]->view_offs != n_out * sizeof(float) || ggml_nelements(c.store_state) != n_heads * DIM * DIM || !is_same_or_disjoint(c.store_state->src[1], state)) {
+            c.store_state->src[0]->view_offs != n_out * sizeof(float) || ggml_nelements(c.store_state) != n_heads * DIM * DIM || !ggml_sycl_same_or_disjoint(c.store_state->src[1], state)) {
         return false;
     }
 
@@ -220,10 +216,6 @@ int ggml_sycl_match_delta_net(const ggml_backend_sycl_context & ctx, const ggml_
     return match_core(ctx, cgraph, i, c);
 }
 
-template <typename T> static T * data_of(const ggml_tensor * t) {
-    return static_cast<T *>(t->data);
-}
-
 int ggml_sycl_try_fuse_delta_net(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i) {
     core_nodes c;
     const int  n = match_core(ctx, cgraph, i, c);
@@ -242,36 +234,36 @@ int ggml_sycl_try_fuse_delta_net(ggml_backend_sycl_context & ctx, ggml_cgraph * 
     delta_net net     = {};
     net.n_k_heads     = (int) c.net->src[1]->ne[1];
     net.n_tokens      = (int) c.net->src[2]->ne[2];
-    net.x             = data_of<const float>(c.columns->src[1]);
+    net.x             = ggml_sycl_data_of<const float>(c.columns->src[1]);
     net.x_stride      = c.columns->src[1]->nb[1] / sizeof(float);
-    net.conv          = data_of<const float>(c.conv->src[1]);
-    net.history       = data_of<const float>(c.window->src[0]);
-    net.window        = data_of<const int32_t>(c.window->src[1]);
-    net.next_history  = data_of<float>(c.store_history->src[1]);
+    net.conv          = ggml_sycl_data_of<const float>(c.conv->src[1]);
+    net.history       = ggml_sycl_data_of<const float>(c.window->src[0]);
+    net.window        = ggml_sycl_data_of<const int32_t>(c.window->src[1]);
+    net.next_history  = ggml_sycl_data_of<float>(c.store_history->src[1]);
     net.beta_alpha    = ggml_sycl_dense::q8_0_matrix(w->data, (int) w->ne[0], (int) w->ne[1]);
-    net.inputs        = { data_of<const float>(inputs), inputs->nb[1] / sizeof(float), net.n_tokens };
-    net.alpha_bias    = data_of<const float>(c.alpha->src[1]);
-    net.alpha_factor  = data_of<const float>(c.gate->src[1]);
+    net.inputs        = { ggml_sycl_data_of<const float>(inputs), inputs->nb[1] / sizeof(float), net.n_tokens };
+    net.alpha_bias    = ggml_sycl_data_of<const float>(c.alpha->src[1]);
+    net.alpha_factor  = ggml_sycl_data_of<const float>(c.gate->src[1]);
     net.eps           = ggml_get_op_params_f32(c.q_norm, 0);
     net.unit          = ggml_get_op_params_f32(c.q, 0);
-    net.cell          = data_of<const int32_t>(c.pending_k->src[1]);
-    net.n_replay      = data_of<const int32_t>(c.net->src[9]);
+    net.cell          = ggml_sycl_data_of<const int32_t>(c.pending_k->src[1]);
+    net.n_replay      = ggml_sycl_data_of<const int32_t>(c.net->src[9]);
     net.n_slots       = ggml_get_op_params_i32(c.net, 1);
-    net.pending_k     = data_of<const float>(c.pending_k->src[0]);
-    net.pending_v     = data_of<const float>(c.pending_v->src[0]);
-    net.pending_gate  = data_of<const float>(c.pending_gate->src[0]);
-    net.next_k        = data_of<float>(c.store_k->src[1]);
-    net.next_v        = data_of<float>(c.store_v->src[1]);
-    net.next_gate     = data_of<float>(c.store_gate->src[1]);
-    net.state         = data_of<const float>(c.net->src[5]);
-    net.next_state    = data_of<float>(c.store_state->src[1]);
+    net.pending_k     = ggml_sycl_data_of<const float>(c.pending_k->src[0]);
+    net.pending_v     = ggml_sycl_data_of<const float>(c.pending_v->src[0]);
+    net.pending_gate  = ggml_sycl_data_of<const float>(c.pending_gate->src[0]);
+    net.next_k        = ggml_sycl_data_of<float>(c.store_k->src[1]);
+    net.next_v        = ggml_sycl_data_of<float>(c.store_v->src[1]);
+    net.next_gate     = ggml_sycl_data_of<float>(c.store_gate->src[1]);
+    net.state         = ggml_sycl_data_of<const float>(c.net->src[5]);
+    net.next_state    = ggml_sycl_data_of<float>(c.store_state->src[1]);
     net.keep          = ggml_get_op_params_i32(c.net, 2) != 0;
-    net.weight        = data_of<const float>(c.out_weighted->src[1]);
+    net.weight        = ggml_sycl_data_of<const float>(c.out_weighted->src[1]);
     net.weight_stride = c.out_weighted->src[1]->ne[1] > 1 ? DIM : 0;
     net.out_eps       = ggml_get_op_params_f32(c.out_norm, 0);
-    net.z             = data_of<const float>(c.z->src[0]);
+    net.z             = ggml_sycl_data_of<const float>(c.z->src[0]);
     net.z_stride      = c.z->src[0]->nb[2] / sizeof(float);
-    net.out           = data_of<float>(c.out);
+    net.out           = ggml_sycl_data_of<float>(c.out);
     net.readers       = ctx.get_group_counters(ctx.stream())->delta_net_readers;
 
     with_constant<MAX_TOKENS>(net.n_tokens, [&](auto tokens) { launch_delta_net<tokens>(*ctx.stream(), net); });

@@ -8453,8 +8453,7 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
         ggml_sycl_prepare_hyper_connection(*ctx, cgraph, i);
         ggml_sycl_prepare_dflash(*ctx, cgraph, i);
 
-        // Change the layout of expert weights before recording, so the state that
-        // ggml_sycl_mul_mat_id_needs_sync() sees is the one the recorded graph runs with.
+        // Change the layout of expert weights before recording, so the state that ggml_sycl_mul_mat_id_needs_sync() sees is the one the recorded graph runs with.
         if (node_op == GGML_OP_MUL_MAT_ID) {
             ggml_sycl_prepare_moe_tiles(*ctx, cgraph, i);
             if (mul_mat_id_reorders_src0(node)) {
@@ -8675,8 +8674,7 @@ static bool ggml_sycl_replay_graph(ggml_backend_sycl_context & ctx, ggml_cgraph 
 static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     auto * sycl_ctx = static_cast<ggml_backend_sycl_context *>(backend->context);
 
-    // set the device on every call: a graph replay does not go through
-    // ggml_backend_sycl_graph_compute_impl()
+    // set the device on every call: a graph replay does not go through ggml_backend_sycl_graph_compute_impl()
     ggml_sycl_set_main_device(sycl_ctx->device);
     sycl::queue & queue = queue_to_submit(sycl_ctx);
     sycl_ctx->get_moe_dedup_buf(&queue);

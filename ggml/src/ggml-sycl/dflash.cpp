@@ -119,7 +119,6 @@ void ggml_sycl_op_dflash2_conv(ggml_backend_sycl_context & ctx, ggml_tensor * ds
 
 #include "dflash-kernels.hpp"
 #include "fusion.hpp"
-#include "ggml-backend-impl.h"
 #include "head-nodes.hpp"
 #include "moe-tiles.hpp"
 #include "tile-weights.hpp"
@@ -300,10 +299,6 @@ static bool is_dense(const ggml_tensor * t, int64_t n, int64_t n_tokens) {
     return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && t->ne[0] == n && t->ne[1] == n_tokens && ggml_nrows(t) == n_tokens && (uintptr_t) t->data % 8 == 0;
 }
 
-template <typename T> static T * data_of(const ggml_tensor * t) {
-    return static_cast<T *>(t->data);
-}
-
 static constexpr int SELECTOR_K = 16, SELECTOR_RANK = 256;
 
 bool ggml_sycl_internal_dflash2_selector_supported(const ggml_tensor * op, int device) {
@@ -318,13 +313,13 @@ bool ggml_sycl_internal_dflash2_selector_supported(const ggml_tensor * op, int d
 void ggml_sycl_op_dflash2_selector(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/6);
     selector s;
-    s.tokens           = data_of<const int32_t>(dst->src[0]);
-    s.candidates       = data_of<const int32_t>(dst->src[1]);
-    s.logits           = data_of<const float>(dst->src[2]);
-    s.gate             = data_of<const float>(dst->src[3]);
-    s.previous         = data_of<const uint8_t>(dst->src[4]);
-    s.next             = data_of<const uint8_t>(dst->src[5]);
-    s.out              = data_of<float>(dst);
+    s.tokens           = ggml_sycl_data_of<const int32_t>(dst->src[0]);
+    s.candidates       = ggml_sycl_data_of<const int32_t>(dst->src[1]);
+    s.logits           = ggml_sycl_data_of<const float>(dst->src[2]);
+    s.gate             = ggml_sycl_data_of<const float>(dst->src[3]);
+    s.previous         = ggml_sycl_data_of<const uint8_t>(dst->src[4]);
+    s.next             = ggml_sycl_data_of<const uint8_t>(dst->src[5]);
+    s.out              = ggml_sycl_data_of<float>(dst);
     s.width            = dst->ne[0];
     s.tokens_per_block = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS);
     s.n_blocks         = ggml_nelements(dst->src[0]) / s.tokens_per_block;
@@ -487,21 +482,21 @@ int ggml_sycl_try_fuse_dflash(ggml_backend_sycl_context & ctx, const ggml_cgraph
     if (n.features != nullptr) {
         const ggml_tensor * from     = n.features->src[0];
         const expert_tiles  w        = tiles_of(n.merged->src[0]);
-        auto *              features = data_of<packed_segments>(n.features);
-        auto *              hidden   = data_of<packed_segments>(n.x);
+        auto *              features = ggml_sycl_data_of<packed_segments>(n.features);
+        auto *              hidden   = ggml_sycl_data_of<packed_segments>(n.x);
         auto *              squares  = reinterpret_cast<float *>(hidden + n_tokens * WIDTH);
-        launch_pack_rows(q, data_of<const float>(from), from->nb[1] / sizeof(float), data_of<const int32_t>(n.features->src[1]), n_tokens, w.n_blocks, features);
-        with_tile_type(n.merged->src[0]->type, [&](auto tag) { launch_features<typename decltype(tag)::type>(q, w, features, n_tokens, data_of<const float>(n.x->src[1]), hidden, squares); });
+        launch_pack_rows(q, ggml_sycl_data_of<const float>(from), from->nb[1] / sizeof(float), ggml_sycl_data_of<const int32_t>(n.features->src[1]), n_tokens, w.n_blocks, features);
+        with_tile_type(n.merged->src[0]->type, [&](auto tag) { launch_features<typename decltype(tag)::type>(q, w, features, n_tokens, ggml_sycl_data_of<const float>(n.x->src[1]), hidden, squares); });
         x = { hidden, n_tokens, squares, ggml_get_op_params_f32(n.norm, 0) };
     }
     if (n.conv_in != nullptr) {
         conv_front c;
         c.projection = tiles_of(n.dynamic->src[0]);
-        c.x          = data_of<const float>(n.norm->src[0]);
-        c.gamma      = data_of<const float>(n.x->src[1]);
-        c.base       = data_of<const float>(n.conv_in->src[2]);
-        c.dynamic    = data_of<float>(n.dynamic);
-        c.out        = data_of<packed_segments>(n.conv_in);
+        c.x          = ggml_sycl_data_of<const float>(n.norm->src[0]);
+        c.gamma      = ggml_sycl_data_of<const float>(n.x->src[1]);
+        c.base       = ggml_sycl_data_of<const float>(n.conv_in->src[2]);
+        c.dynamic    = ggml_sycl_data_of<float>(n.dynamic);
+        c.out        = ggml_sycl_data_of<packed_segments>(n.conv_in);
         c.eps        = ggml_get_op_params_f32(n.norm, 0);
         c.n_tokens   = n_tokens;
         with_tile_type(n.dynamic->src[0]->type, [&](auto tag) { launch_front<typename decltype(tag)::type>(q, c); });
@@ -511,20 +506,20 @@ int ggml_sycl_try_fuse_dflash(ggml_backend_sycl_context & ctx, const ggml_cgraph
         n.projections.size() <= 3 ? run_projections<3>(ctx, n, x) : run_projections<MAX_JOBS>(ctx, n, x);
     }
     if (n.glu != nullptr) {
-        with_tile_type(n.gate->src[0]->type, [&](auto tag) { launch_gated<typename decltype(tag)::type>(q, tiles_of(n.gate->src[0]), tiles_of(n.up->src[0]), tiles_of_group(n.gate), x.data, n_tokens, data_of<packed_segments>(n.glu)); });
+        with_tile_type(n.gate->src[0]->type, [&](auto tag) { launch_gated<typename decltype(tag)::type>(q, tiles_of(n.gate->src[0]), tiles_of(n.up->src[0]), tiles_of_group(n.gate), x.data, n_tokens, ggml_sycl_data_of<packed_segments>(n.glu)); });
     }
     if (n.back != nullptr) {
         conv_back c;
         c.w        = tiles_of(n.back->src[0]);
-        c.dynamic  = data_of<const float>(n.conv_out->src[1]);
-        c.base     = data_of<const float>(n.conv_out->src[2]);
-        c.residual = data_of<const float>(n.sum->src[1]);
-        c.out      = data_of<float>(n.sum);
+        c.dynamic  = ggml_sycl_data_of<const float>(n.conv_out->src[1]);
+        c.base     = ggml_sycl_data_of<const float>(n.conv_out->src[2]);
+        c.residual = ggml_sycl_data_of<const float>(n.sum->src[1]);
+        c.out      = ggml_sycl_data_of<float>(n.sum);
         c.n_tokens = n_tokens;
         if (n.glu != nullptr) {
-            c.packed = data_of<const packed_segments>(n.glu);
+            c.packed = ggml_sycl_data_of<const packed_segments>(n.glu);
         } else {
-            c.x = data_of<const float>(n.back->src[1]);
+            c.x = ggml_sycl_data_of<const float>(n.back->src[1]);
         }
         with_tile_type(n.back->src[0]->type, [&](auto tag) { launch_back<typename decltype(tag)::type>(q, c); });
     }

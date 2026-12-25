@@ -139,9 +139,7 @@ bool ggml_sycl_grouped_dequant_gemm(ggml_type src0_type, bool reordered, const v
                                     int64_t total_rows, std::vector<ggml_sycl_grouped_gemm_tile> & tiles,
                                     ggml_sycl_pool & pool, dpct::queue_ptr stream);
 
-// Upper bound on the tile count when total_rows rows are routed to n_as experts: each expert can have one tile
-// that is not full. The bound depends only on the shape, not on the routing, so the pool reuses one buffer every
-// ubatch instead of keeping one per size seen.
+// Upper bound on the tile count when total_rows rows are routed to n_as experts: each expert can have one tile that is not full. The bound depends only on the shape, not on the routing, so the pool reuses one buffer every ubatch instead of keeping one per size seen.
 constexpr int64_t ggml_sycl_mmid_max_tiles(int64_t total_rows, int64_t n_as, int64_t BN) {
     return std::min(total_rows, n_as + total_rows / BN);
 }

@@ -125,6 +125,8 @@ template <typename rows_t, int FLYING> struct row_stream {
     rows_t          rows[FLYING];
     int             step[FLYING];
 
+    ESIMD_INLINE row_stream(const uint8_t * from, uint32_t stride, uint32_t steps) : from(from), stride(stride), steps(steps) {}
+
     template <typename F> ESIMD_INLINE void start(const F & cells_of) {
         repeat<FLYING>([&](auto i) SYCL_ESIMD_FUNCTION { read<i>(cells_of); });
     }
