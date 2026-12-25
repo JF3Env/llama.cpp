@@ -1238,6 +1238,15 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 16, 16, 64, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 17, 0, offset_a));
     }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 16, 16, 64, {2, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 17, 4));
+    // oneDNN computes wrong products of 16-bit values if a matrix starts at an address that is not a multiple of 4.
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        for (int64_t n : {1, 16}) {
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32,  1, n,  1, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false,  2, 0, 2));
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 16, n, 64, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 17, 0, 2));
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 16, n, 64, {2, 2}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 17, 0, 2));
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 16, n, 65, {1, 2}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 17, 2));
+        }
+    }
     // scaled weights sliced out of a larger tensor
     for (ggml_type type : {GGML_TYPE_F8_E4M3, GGML_TYPE_NVFP4}) {
         for (int scale_gran : {1, 2}) {
