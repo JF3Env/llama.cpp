@@ -228,9 +228,8 @@ static ggml_cuda_mmq_q_out ggml_cuda_mmq_q_out_acquire(
         return q_out;
     }
     const int I_dst = ggml_cuda_mmq_get_config(src0->type, J_best, fallback, cc, prec_src1).I / 2;
-    const int group = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
     const int nquad = I_dst / 4;
-    if (I_dst < 32 || I_dst > 128 || I_dst % group != 0 || 32 % nquad != 0 || (J_best * nquad) % 32 != 0) {
+    if (I_dst < 32 || I_dst > 128 || I_dst % 32 != 0 || 32 % nquad != 0 || (J_best * nquad) % 32 != 0) {
         return q_out;
     }
     const size_t padding = GGML_PAD(128 * sizeof(block_q8_1_mmq), 4096);
@@ -387,7 +386,7 @@ void ggml_cuda_mul_mat_q(
                                         ne11, ne12, ne13, stream);
 
             } else {
-                const mmq_q8_1_ds_layout ds_layout = mmq_get_q8_1_ds_layout(src0->type, cc);
+                const mmq_q8_1_ds_layout ds_layout = mmq_get_q8_1_ds_layout(src0->type);
                 bool cache_hit = false;
 
                 if (ne12 == 1 && ne13 == 1 && ne10 == ne10_padded && src1->type == GGML_TYPE_F32) {
@@ -403,10 +402,7 @@ void ggml_cuda_mul_mat_q(
                 }
 
                 if (!cache_hit) {
-                    int slot_idx = -1;
-                    if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4)        slot_idx = ggml_cuda_q8_1_cache::SLOT_MMQ_D4;
-                    else if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4)  slot_idx = ggml_cuda_q8_1_cache::SLOT_MMQ_DS4;
-                    else if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) slot_idx = ggml_cuda_q8_1_cache::SLOT_MMQ_D2S6;
+                    const int slot_idx = ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4 ? ggml_cuda_q8_1_cache::SLOT_MMQ_DS4 : ggml_cuda_q8_1_cache::SLOT_MMQ_D4;
 
                     ggml_cuda_q8_1_cache::key_t cache_key = ggml_cuda_q8_1_cache::make_key(src1);
                     cache_key.ne10_padded = ne10_padded;
@@ -478,7 +474,7 @@ void ggml_cuda_mul_mat_q(
     const size_t nbytes_src1_q8_1 = ne12*n_expert_used*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;
     void * src1_q8_1_ptr = nullptr;
     if (!use_native_fp4 && !dedup_bcast && ne10 == ne10_padded && src1->type == GGML_TYPE_F32) {
-        const mmq_q8_1_ds_layout ds_layout = mmq_get_q8_1_ds_layout(src0->type, cc);
+        const mmq_q8_1_ds_layout ds_layout = mmq_get_q8_1_ds_layout(src0->type);
         src1_q8_1_ptr = ctx.q8_1_cache.lookup_slot(ggml_cuda_q8_1_cache::SLOT_MMQ_GLU_OUT, ctx.device,
             ggml_cuda_q8_1_cache::make_glu_key(src1, ids, ne_get_rows, ds_layout), nbytes_src1_q8_1);
         if (src1_q8_1_ptr != nullptr && ctx.mmq_glu_pending == dst) {
@@ -608,6 +604,32 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         }
     }
 
+    // sm_80: MMQ saturates earlier than cuBLAS.
+    if (cc == GGML_CUDA_CC_AMPERE && n_experts == 0) {
+        switch (type) {
+            case GGML_TYPE_IQ2_XS:
+            case GGML_TYPE_IQ2_S:
+            case GGML_TYPE_TQ1_0:
+                return ne11 < 192;
+            case GGML_TYPE_Q1_0:
+                return ne11 < 512;
+            case GGML_TYPE_Q2_0:
+            case GGML_TYPE_Q4_0:
+            case GGML_TYPE_Q4_1:
+            case GGML_TYPE_Q5_0:
+            case GGML_TYPE_Q5_1:
+            case GGML_TYPE_Q3_K:
+            case GGML_TYPE_Q4_K:
+            case GGML_TYPE_IQ1_S:
+            case GGML_TYPE_IQ4_XS:
+            case GGML_TYPE_IQ4_NL:
+            case GGML_TYPE_TQ2_0:
+                return ne11 < 384;
+            default:
+                return ne11 < 256;
+        }
+    }
+
     if (turing_mma_available(cc)) {
         return true;
     }
@@ -639,7 +661,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         if (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1) {
             return true;
         }
-        if (ne11 <= 256 && (type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_IQ2_XS)) {
+        if (ne11 <= 256 && (type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S)) {
             return true;
         }
         return false;

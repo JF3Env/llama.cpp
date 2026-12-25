@@ -9,8 +9,8 @@
 #include "mma.cuh"
 #include "mmvq.cuh"
 #include "quantize.cuh"
+#include "quantize-unpack.cuh"
 #include "unary.cuh"
-#include "vecdotq.cuh"
 
 #include <type_traits>
 

@@ -64,3 +64,6 @@ void ggml_cuda_internal_async_serve(ggml_backend_cuda_context & ctx);
 
 // before a graph is queued: the thread that calls the functions of the host calls polls their doorbells
 void ggml_cuda_internal_async_arm(ggml_backend_cuda_context & ctx);
+
+// reorder independent compute subgraphs (e.g. MoE shared experts) into open async windows so they overlap side-stream work
+void ggml_cuda_internal_async_reorder(ggml_cgraph * cgraph);

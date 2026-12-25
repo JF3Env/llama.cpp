@@ -6,7 +6,7 @@
 #include <cstdint>
 
 // The ds layout of the block_q8_1_mmq rows that MMQ reads for weights of type type_x on a GPU with compute capability cc.
-mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(ggml_type type_x, int cc);
+mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(ggml_type type_x);
 
 #define CUDA_QUANTIZE_BLOCK_SIZE     256
 #define CUDA_QUANTIZE_BLOCK_SIZE_MMQ 128
