@@ -11,6 +11,8 @@ The variants take turns (A B B A ...), each time with a new server, so a slow dr
           With --context N each question stands behind a conversation of N tokens about source files, as in a session of a
           coding agent. The conversation and its state are kept in results/history, so every session starts from the same
           state in seconds. Always name the context of a number: a long one costs time in every round.
+          With --tools the requests carry the tools of a coding agent, so the server watches for tool calls, and there is
+          a fourth category with tasks that end in tool calls. It does not count in the score.
   fetch   download the prompts of the real mode (SPEED-Bench, evaluation license: keep them out of the repository).
   show    print the report of a result file again: spec_bench.py show results/spec/X.json
 
@@ -51,6 +53,7 @@ import urllib.request
 PROMPTS = pathlib.Path.home() / ".cache/llama-bench/speed-bench/qualitative.json"
 RESULTS = pathlib.Path(__file__).resolve().parent / "results" / "spec"
 HISTORY = RESULTS.parent / "history"
+AGENT = pathlib.Path(__file__).with_name("coding_agent.json")
 SOURCES = "src/**/*.cpp", "common/**/*.cpp", "tools/**/*.cpp", "ggml/src/**/*.c*", "docs/**/*.md"
 CATEGORIES = {"prose": "writing", "code": "coding", "math": "math"}
 
@@ -257,9 +260,10 @@ def conversation(opts):
 def enter_conversation(opts, path, body):
     """Load the state of the conversation. If there is none that fits, let the server read it, which takes minutes.
 
-    The chat template writes the thinking mode at the start of the prompt, so each mode has its own state."""
+    The chat template writes the thinking mode and the tools at the start of the prompt, so each mode has its own state."""
     thinking = "-thinking" if body["chat_template_kwargs"]["enable_thinking"] else ""
-    state = f"{pathlib.Path(opts.model).stem}-{opts.context}{thinking}.state"
+    tools = "-tools" if opts.tools else ""
+    state = f"{pathlib.Path(opts.model).stem}-{opts.context}{tools}{thinking}.state"
     kept = (HISTORY / state).exists()
     if kept:
         try:
@@ -283,17 +287,24 @@ def requests(opts):
         return
     rows = json.loads(PROMPTS.read_text())
     before = conversation(opts)
-    sampling = {"temperature": 0.0} if opts.greedy else {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0}
-    for think, (name, category) in itertools.product((False, True), CATEGORIES.items()):
+    agent = json.loads(AGENT.read_text()) if opts.tools else {}
+    if opts.tools:
+        common |= {"tools": agent["tools"], "tool_choice": "auto"}
+    common |= {"temperature": 0.0} if opts.greedy else {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0}
+    questions = []
+    for name, category in CATEGORIES.items():
         # only the first turn is used; some rows hold a placeholder in place of the prompt
         usable = [row for row in rows if row["category"] == category
                   and 15 < len(row["turns"][0]) < 3000 and not row["turns"][0].startswith("FULL BENCHMARK DATA")]
         if len(usable) < opts.skip + opts.prompts:
             sys.exit(f"only {len(usable)} usable prompts in the category {category}")
-        for row in sorted(usable, key=lambda row: row["question_id"])[opts.skip:opts.skip + opts.prompts]:
-            yield f"{row['question_id'][:8]}{'+think' if think else ''}", name, "/v1/chat/completions", common | sampling | {
-                "messages": [*before, {"role": "user", "content": row["turns"][0]}], "max_tokens": opts.tokens,
-                "chat_template_kwargs": {"enable_thinking": think}}
+        questions += [(row["question_id"][:8], name, row["turns"][0])
+                      for row in sorted(usable, key=lambda row: row["question_id"])[opts.skip:opts.skip + opts.prompts]]
+    questions += [(f"task{i}", "calls", text) for i, text in enumerate(agent.get("tasks", [])[:opts.prompts])]
+    for think, (key, name, text) in itertools.product((False, True), questions):
+        yield f"{key}{'+think' if think else ''}", name, "/v1/chat/completions", common | {
+            "messages": [*before, {"role": "user", "content": text}], "max_tokens": opts.tokens,
+            "chat_template_kwargs": {"enable_thinking": think}}
 
 
 def session(variant, opts, card):
@@ -310,6 +321,7 @@ def session(variant, opts, card):
             timings = answer["timings"]
             message = answer["choices"][0]["message"] if "choices" in answer else answer
             text = (message.get("reasoning_content") or "") + (message.get("content") or "")
+            text += "".join(call["function"]["arguments"] for call in message.get("tool_calls") or [])
             accepted = timings.get("draft_n_accepted", 0)
             records.append({
                 "key": key, "category": category, "tokens": timings["predicted_n"], "ms": timings["predicted_ms"],
@@ -326,12 +338,12 @@ def round_ms(records):
 
 
 def speed(records):
-    """Tokens per second: the mean over the categories, each one as all its tokens over all its time."""
+    """Tokens per second: the mean over prose, code and math, each one as all its tokens over all its time."""
     groups = {}
     for r in records:
         groups.setdefault(r["category"], []).append(r)
     rates = {name: 1000 * sum(r["tokens"] for r in group) / sum(r["ms"] for r in group) for name, group in groups.items()}
-    return statistics.fmean(rates.values()), rates
+    return statistics.fmean(rate for name, rate in rates.items() if name != "calls"), rates
 
 
 def typical(blocks):
@@ -407,6 +419,7 @@ def main():
     parser.add_argument("--prompts", type=int, default=4, help="real: prompts per category, each one with and without thinking")
     parser.add_argument("--skip", type=int, default=0, help="real: leave out the first prompts, to check on unseen ones")
     parser.add_argument("--context", type=int, default=0, help="real: tokens of the conversation before each question")
+    parser.add_argument("--tools", action="store_true", help="real: send the tools of a coding agent, and tasks that use them")
     parser.add_argument("--sampled", action="store_false", dest="greedy", help="real: temperature 1, top-p 0.95, top-k 20")
     parser.add_argument("--tokens", type=int, default=None, help="tokens per generation (synth 1024, real 512)")
     parser.add_argument("--seed", type=int, default=1)
