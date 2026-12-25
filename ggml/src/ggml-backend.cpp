@@ -2259,6 +2259,10 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
     struct ggml_tensor * input_cpy = ggml_backend_sched_split_input_copy(sched, split, input_id);
 
+    if (ggml_nbytes(input) == 0) {
+        return false;
+    }
+
     // read before the previous split, wait for the copy only
     if (split == &sched->splits[sched->prefetch_split]) {
         for (int i = 0; i < sched->n_prefetched; i++) {
@@ -2273,7 +2277,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     ggml_backend_buffer_t input_buf = input->view_src ? input->view_src->buffer : input->buffer;
     if (sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL &&
             ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
-            ggml_backend_buffer_is_host(input_buf) && !ggml_backend_sched_is_host_weight(input) && ggml_nbytes(input) > 0) {
+            ggml_backend_buffer_is_host(input_buf) && !ggml_backend_sched_is_host_weight(input)) {
         const size_t nbytes = ggml_nbytes(input);
         ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, nbytes);
         return nbytes > sched->staged_async_host_input_max[split_backend_id];

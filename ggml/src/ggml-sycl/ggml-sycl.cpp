@@ -7560,6 +7560,7 @@ static void flush_pending_host_inputs(ggml_backend_sycl_context * sycl_ctx) {
     const char * slab   = sycl_ctx->set_async_ring + slot * ggml_backend_sycl_context::set_async_slot_size;
     const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
 
+    sycl_ctx->has_submitted   = true;
     sycl_ctx->set_async_n_ops = 0;
     sycl_ctx->set_async_used  = 0;
     sycl_ctx->set_async_slot  = (slot + 1) & (ggml_backend_sycl_context::set_async_ring_slots - 1);
@@ -7612,6 +7613,13 @@ static void flush_pending_host_inputs(ggml_backend_sycl_context * sycl_ctx) {
             });
     });
     sycl_ctx->set_async_pending[slot] = true;
+}
+
+// The queue for the next command of this backend, behind its staged inputs.
+static sycl::queue & queue_to_submit(ggml_backend_sycl_context * sycl_ctx) {
+    flush_pending_host_inputs(sycl_ctx);
+    sycl_ctx->has_submitted = true;
+    return *sycl_ctx->stream();
 }
 
 static void ggml_backend_sycl_set_tensor_async(ggml_backend_t backend,
@@ -7679,9 +7687,7 @@ static void ggml_backend_sycl_set_tensor_async(ggml_backend_t backend,
             return;
         }
     }
-    flush_pending_host_inputs(sycl_ctx);
-    SYCL_CHECK(CHECK_TRY_ERROR(
-        (stream)->memcpy(dst_ptr, data, size)));
+    SYCL_CHECK(CHECK_TRY_ERROR(queue_to_submit(sycl_ctx).memcpy(dst_ptr, data, size)));
 }
 catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -7700,10 +7706,7 @@ static void ggml_backend_sycl_get_tensor_async(ggml_backend_t backend,
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) && "unsupported buffer type");
-    flush_pending_host_inputs(sycl_ctx);
-    const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
-    SYCL_CHECK(CHECK_TRY_ERROR((stream)->memcpy(
-        data, (const char *)tensor->data + offset, size)));
+    SYCL_CHECK(CHECK_TRY_ERROR(queue_to_submit(sycl_ctx).memcpy(data, (const char *)tensor->data + offset, size)));
 }
 catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -7722,15 +7725,7 @@ static bool ggml_backend_sycl_cpy_tensor_async(ggml_backend_t backend,
     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(" src", src).c_str());
     GGML_SYCL_DEBUG(" is_cpy_supported=%d\n", is_cpy_supported);
     if (is_cpy_supported) {
-        flush_pending_host_inputs(sycl_ctx);
-        /*
-        DPCT1009:215: SYCL uses exceptions to report errors and does not use the
-        error codes. The original code was commented out and a warning string
-        was inserted. You need to rewrite this code.
-        */
-        const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
-        SYCL_CHECK(CHECK_TRY_ERROR((stream)->memcpy(
-            dst->data, src->data, ggml_nbytes(dst))));
+        SYCL_CHECK(CHECK_TRY_ERROR(queue_to_submit(sycl_ctx).memcpy(dst->data, src->data, ggml_nbytes(dst))));
         return true;
     }
 
@@ -7746,13 +7741,15 @@ static void ggml_backend_sycl_synchronize(ggml_backend_t backend) try {
     GGML_SYCL_DEBUG("[SYCL] call %s\n", __func__);
     ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *)backend->context;
     flush_pending_host_inputs(sycl_ctx);
+    if (!sycl_ctx->has_submitted) {
+        return;
+    }
     const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
     SYCL_CHECK(CHECK_TRY_ERROR((stream)->wait()));
     for (size_t i = 0; i < ggml_backend_sycl_context::set_async_ring_slots; ++i) {
         sycl_ctx->set_async_pending[i] = false;
     }
-
-    GGML_UNUSED(backend);
+    sycl_ctx->has_submitted = false;
 }
 catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -8643,10 +8640,10 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
     // set the device on every call: a graph replay does not go through
     // ggml_backend_sycl_graph_compute_impl()
     ggml_sycl_set_main_device(sycl_ctx->device);
-    flush_pending_host_inputs(sycl_ctx);
-    sycl_ctx->get_moe_dedup_buf(sycl_ctx->stream());
-    sycl_ctx->get_group_counters(sycl_ctx->stream());
-    sycl_ctx->ensure_q8_1_cache(sycl_ctx->stream());
+    sycl::queue & queue = queue_to_submit(sycl_ctx);
+    sycl_ctx->get_moe_dedup_buf(&queue);
+    sycl_ctx->get_group_counters(&queue);
+    sycl_ctx->ensure_q8_1_cache(&queue);
 
 #ifdef GGML_SYCL_GRAPH
     if (ggml_sycl_replay_graph(*sycl_ctx, cgraph)) {
@@ -8662,13 +8659,11 @@ try
 {
     ggml_backend_sycl_context *sycl_ctx =
         (ggml_backend_sycl_context *)backend->context;
-    flush_pending_host_inputs(sycl_ctx);
 
     sycl::event *sycl_event = static_cast<sycl::event *>(event->context);
 
-    const queue_ptr &stream = sycl_ctx->stream(sycl_ctx->device, 0);
     // Record the current state of the queue
-    SYCL_CHECK(CHECK_TRY_ERROR(*sycl_event = stream->ext_oneapi_submit_barrier()));
+    SYCL_CHECK(CHECK_TRY_ERROR(*sycl_event = queue_to_submit(sycl_ctx).ext_oneapi_submit_barrier()));
 }
 catch (sycl::exception const &exc)
 {
@@ -8683,7 +8678,7 @@ static void ggml_backend_sycl_event_wait(ggml_backend_t backend, ggml_backend_ev
 
     if (ggml_backend_is_sycl(backend)) {
         ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *) backend->context;
-        SYCL_CHECK(CHECK_TRY_ERROR(sycl_ctx->stream()->ext_oneapi_submit_barrier({ *sycl_event })));
+        SYCL_CHECK(CHECK_TRY_ERROR(queue_to_submit(sycl_ctx).ext_oneapi_submit_barrier({ *sycl_event })));
     } else
         GGML_ABORT("fatal error");
 } catch (sycl::exception const& exc) {

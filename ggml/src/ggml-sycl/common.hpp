@@ -764,6 +764,10 @@ struct ggml_backend_sycl_context {
     int                        last_dedup_n_tokens    = 0;
     size_t                     last_dedup_stride      = 0;
 
+    // The backends of a device share one queue, so a wait of one is a wait for the work of all.
+    // This is false while there is no unfinished work of this backend in the queue.
+    bool has_submitted = false;
+
     static constexpr size_t set_async_ring_slots = 4;
     static constexpr size_t set_async_slot_size  = 2 * 1024 * 1024;
     static constexpr size_t set_async_max_ops    = 32;
