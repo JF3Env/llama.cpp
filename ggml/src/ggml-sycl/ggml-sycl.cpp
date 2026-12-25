@@ -8814,7 +8814,8 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
             ggml_sycl_gather_get_rows_lightning_indexer(cgraph, i, params);
         }
         if (g_ggml_sycl_enable_fusion && cgraph->nodes[i]->op == GGML_OP_GET_ROWS) {
-            const int idx_sr = ggml_sycl_match_kpool_rope_set_rows(cgraph, i);
+            ggml_sycl_kpool_nodes nodes;
+            const int             idx_sr = ggml_sycl_match_kpool_rope_set_rows(cgraph, i, nodes);
             if (idx_sr > i) {
                 add_alloc_deps(i, idx_sr);
                 i = idx_sr;

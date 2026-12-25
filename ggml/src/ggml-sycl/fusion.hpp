@@ -33,13 +33,16 @@ struct ggml_backend_graph_optimize_params;
 const ggml_tensor * ggml_sycl_source(const ggml_tensor * node, int i, ggml_op op);
 const ggml_tensor * ggml_sycl_source(const ggml_tensor * node, int i, ggml_unary_op op);
 
+// true if t has all values of the result `of`, in the same order and without gaps
+bool ggml_sycl_is_whole(const ggml_tensor * t, const ggml_tensor * of);
+
 // A launch can compute nodes that are not neighbors. graph_optimize moves them into one run, with the views of their results, and the launch is found again at the first node of the run.
 // `nodes` has all nodes that the launch computes, the last one in the graph is the last one here. The rest of the graph reads only `outputs`, a part of them, and what the nodes store into other tensors.
 //
 // ggml_sycl_gather_run() returns the index of the last node of the run, -1 if the nodes cannot be moved.
-// ggml_sycl_match_run() returns the number of nodes in the run that starts at node i, 0 if these are not the nodes or an output overlaps an input or another output.
+// ggml_sycl_match_run() returns the number of nodes in the run that starts at node i, 0 if these are not the nodes or an output overlaps an input or another output. Only the memory of `updated` may be an input and an output.
 int ggml_sycl_gather_run(ggml_cgraph * cgraph, const std::vector<const ggml_tensor *> & nodes, const std::vector<const ggml_tensor *> & outputs, ggml_backend_graph_optimize_params * params);
-int ggml_sycl_match_run(const ggml_cgraph * cgraph, int i, const std::vector<const ggml_tensor *> & nodes, const std::vector<const ggml_tensor *> & outputs);
+int ggml_sycl_match_run(const ggml_cgraph * cgraph, int i, const std::vector<const ggml_tensor *> & nodes, const std::vector<const ggml_tensor *> & outputs, const ggml_tensor * updated = nullptr);
 
 struct ggml_sycl_moe_weighted_reduction_match {
     const ggml_tensor * experts      = nullptr;
@@ -82,7 +85,19 @@ int  ggml_sycl_match_rms_norm_mul_gate(const ggml_cgraph * cgraph, int i);
 int  ggml_sycl_try_fuse_rms_norm_mul_gate(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i);
 void ggml_sycl_gather_rms_norm_mul_gate(ggml_cgraph * cgraph, int mul_idx, ggml_backend_graph_optimize_params * params);
 
-int  ggml_sycl_match_kpool_rope_set_rows(const ggml_cgraph * cgraph, int i);
+// The new keys of the blocks of a k-pool indexer: the mean of the raw keys of the cells of a block, then norm and rope, stored in the table of the block keys
+struct ggml_sycl_kpool_nodes {
+    const ggml_tensor * raw;      // the keys of all cells
+    const ggml_tensor * members;  // the cells of the new blocks
+    const ggml_tensor * scale;
+    const ggml_tensor * norm;
+    const ggml_tensor * gamma;    // the weights of the norm
+    const ggml_tensor * rope;
+    const ggml_tensor * store;
+};
+
+// returns the index of the store, or -1
+int  ggml_sycl_match_kpool_rope_set_rows(const ggml_cgraph * cgraph, int i, ggml_sycl_kpool_nodes & nodes);
 int  ggml_sycl_try_fuse_kpool_rope_set_rows(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i);
 
 int  ggml_sycl_match_rms_norm_mul_rope(const ggml_cgraph * cgraph, int i, int & idx_sr_out);
