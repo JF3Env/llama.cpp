@@ -1,32 +1,38 @@
 #ifndef GGML_SYCL_FATTN_FEW_KERNELS_HPP
 #define GGML_SYCL_FATTN_FEW_KERNELS_HPP
 
-// Softmax attention of a few tokens over the live cells of a KV cache, in one launch.
+// Softmax attention of a few tokens over the live cells of a KV cache.
 //
-// A work group has one token and HEADS of its heads that share a head of K and V. In a round a thread computes the scores of CELLS cells on the systolic array and the team exchanges the maxima. Then two threads share the values of 2 * CELLS cells, each adds up one half of the dimensions. A round without a live cell is left out, so the unused part of a cache costs nothing.
+// A work group has one token, HEADS of its heads that share a head of K and V, and a part of the entries. So it reads a row of K and V once for all these heads.
+//  - Scores: a thread compares BATCH cells at once with the queries on the systolic array, then the team exchanges its maxima.
+//  - Values: the two threads of a pair read the same cells, each adds up one half of the dimensions.
+//  - The team adds up its sums. Each part has a maximum of its own, so a second launch joins the parts.
+// Entries without a live cell are left out, so the unused part of a cache costs little.
 
-#include "xe2.hpp"
+#include "tiles.hpp"
 
 namespace ggml_sycl_fattn_few {
 
 using namespace ggml_sycl_xe2;
 namespace xmx = ggml_sycl_xmx::esimd;
 
-static constexpr int HEADS   = 4;
-static constexpr int CELLS   = 8;
-static constexpr int TILE    = 2 * CELLS;
-static constexpr int TEAM    = 32;
-static constexpr int TILES   = TEAM / 2;  // of a round
-static constexpr int ROUND   = TEAM * CELLS;
-static constexpr int LANES   = 16;        // of a dpas
-static constexpr int WORDS   = 8;         // of a segment: the bytes of a row that one dpas takes
-static constexpr int ENTRIES = 64;        // of the mask that a thread checks at once
+static constexpr int TEAM  = 32;
+static constexpr int PAIRS = TEAM / 2;
+static constexpr int LANES = 16;         // of a dpas
+static constexpr int WORDS = 8;          // of a segment: the bytes of a row that one dpas takes
+static constexpr int BATCH = 8;          // entries that a thread compares at once
+static constexpr int TILE  = 2 * BATCH;  // entries of a pair in one step
+static constexpr int STEPS = 5;
+
+static constexpr int ENTRIES_OF_PART = STEPS * PAIRS * TILE;  // at most
+static constexpr int MAX_PARTS       = 32;
 
 struct attention {
     int n_tokens;
     int n_heads;
     int n_kv_heads;
-    int n_entries;  // a multiple of ENTRIES
+    int n_entries;  // a multiple of TILE
+    int n_parts;
 
     const float * q;  // [dim, n_heads, n_tokens]
     size_t        q_head;  // floats from head to head
@@ -45,8 +51,14 @@ struct attention {
     size_t             q_list;  // floats from the first token of a list to the one of the next
     const sycl::half * mask;    // [n_entries, n_tokens]: is added to the scores, -inf for a dead entry
 
-    float * out;  // [dim, n_heads, n_tokens]
+    float * out;    // [dim, n_heads, n_tokens]
+    float * parts;  // [part_size(dim), n_parts, 4, n_heads, n_tokens] if there are several
 };
+
+// the output of a part is stored in slices, a quarter of the dimensions of one head, with the maximum and the sum of the weights in front
+static constexpr int part_size(int dim) {
+    return LANES + dim / 4;
+}
 
 // A row of a cell is a sequence of segments. A segment of Q8_0 is a block with its scale in front.
 template <int D> struct q8_0_row {
@@ -56,7 +68,6 @@ template <int D> struct q8_0_row {
     static constexpr int STRIDE   = 34;  // bytes from segment to segment
     static constexpr int FIRST    = 2;   // the first byte of a segment behind its scale
     static constexpr int ALIGN    = 4;
-    using value_t                 = int8_t;
 };
 
 template <int D> struct f16_row {
@@ -66,7 +77,6 @@ template <int D> struct f16_row {
     static constexpr int STRIDE   = 32;
     static constexpr int FIRST    = 0;
     static constexpr int ALIGN    = 8;
-    using value_t                 = sycl::half;
 };
 
 template <typename row_t> static constexpr bool HAS_SCALES = row_t::FIRST > 0;
@@ -80,329 +90,339 @@ template <typename row_t, int SEGMENTS, int COUNT> struct cell_rows {
 
     ESIMD_INLINE void read(const uint8_t * from, uint32_t stride, simd<int32_t, COUNT> cell) {
         simd<uint32_t, COUNT> at = simd<uint32_t, COUNT>(cell) * stride;
-#pragma unroll
-        for (int c = 0; c < COUNT; ++c) {
-            load_words<ROW>(data, c * SLOT, from + (uint32_t) at[c], properties{ cache_hint_L1<cache_hint::cached>, cache_hint_L2<cache_hint::cached>, alignment<row_t::ALIGN> });
-        }
+        repeat<COUNT>([&](auto value) SYCL_ESIMD_FUNCTION {
+            constexpr int C = value;
+            load_words<ROW>(data, C * SLOT, from + (uint32_t) at[C], properties{ cache_hint_L1<cache_hint::cached>, cache_hint_L2<cache_hint::cached>, alignment<row_t::ALIGN> });
+        });
     }
 
-    // COUNT_S segments side by side
-    template <int S, int COUNT_S = 1> ESIMD_INLINE simd<uint16_t, COUNT_S * 2 * WORDS> segments(int c) {
-        return data.template bit_cast_view<uint16_t>().template select<COUNT_S * 2 * WORDS, 1>(c * SLOT * 2 + (S * row_t::STRIDE + row_t::FIRST) / 2);
+    // N values of cell C, from value FROM of segment S on
+    template <typename T, int N, int C, int S, int FROM = 0> ESIMD_INLINE simd<T, N> values() {
+        return data.template bit_cast_view<T>().template select<N, 1>((C * SLOT * 4 + S * row_t::STRIDE + row_t::FIRST) / sizeof(T) + FROM);
     }
 
     template <int S> ESIMD_INLINE simd<sycl::half, COUNT> scales() {
         simd<sycl::half, COUNT> s;
-#pragma unroll
-        for (int c = 0; c < COUNT; ++c) {
-            s.template select<1, 1>(c) = data.template bit_cast_view<sycl::half>().template select<1, 1>(c * SLOT * 2 + S * row_t::STRIDE / 2);
-        }
+        repeat<COUNT>([&](auto value) SYCL_ESIMD_FUNCTION {
+            constexpr int C = value;
+            s.template select<1, 1>(C) = data.template bit_cast_view<sycl::half>().template select<1, 1>((C * SLOT * 4 + S * row_t::STRIDE) / 2);
+        });
         return s;
     }
 };
 
-// the queries of a group: [segment][word][lane], the heads are the first lanes
-template <typename row_t> struct queries {
-    simd<uint32_t, row_t::SEGMENTS * WORDS * LANES> data;
-    simd<float, row_t::SEGMENTS * HEADS>            scales;
+// The rows of the steps in a set of bits. FLYING of them are on their way at once.
+template <typename rows_t, int FLYING> struct row_stream {
+    const uint8_t * from;
+    uint32_t        stride;  // bytes from cell to cell
+    uint32_t        steps;   // without the ones that are on their way
+    rows_t          rows[FLYING];
+    int             step[FLYING];
+
+    template <typename F> ESIMD_INLINE void start(const F & cells_of) {
+        repeat<FLYING>([&](auto i) SYCL_ESIMD_FUNCTION { read<i>(cells_of); });
+    }
+
+    template <typename F, typename G> ESIMD_INLINE void run(const F & cells_of, const G & use) {
+#pragma unroll 1
+        while (step[0] >= 0) {
+            repeat<FLYING>([&](auto i) SYCL_ESIMD_FUNCTION {
+                if (step[i] >= 0) {
+                    use(step[i], rows[i]);
+                    read<i>(cells_of);
+                }
+            });
+        }
+    }
+
+  private:
+    template <int I, typename F> ESIMD_INLINE void read(const F & cells_of) {
+        step[I] = -1;
+        if (steps != 0) {
+            step[I] = fbl(steps);
+            steps &= steps - 1;
+            rows[I].read(from, stride, cells_of(step[I]));
+        }
+    }
 };
 
 // places in the local memory, in words
-template <typename row_t> struct local_memory {
-    static constexpr int SLICE   = 2 * LANES;                                        // dimensions of a head that one thread adds up at the end
-    static constexpr int SLICES  = row_t::DIM / 2 / SLICE * HEADS;                   // of the output of a thread
-    static constexpr int QUERY   = 0;                                                // [segment][word][head]
-    static constexpr int SCALES  = QUERY + row_t::SEGMENTS * WORDS * HEADS;          // [segment][head]
-    static constexpr int ROUNDS  = SCALES + row_t::SEGMENTS * HEADS;                 // [thread]: the rounds in which it found a live entry, a bit for each
-    static constexpr int PEAKS   = ROUNDS + TEAM;                                    // [odd round][thread][head]
-    static constexpr int SCORES  = PEAKS + 2 * TEAM * HEADS;                         // [odd round][thread][cell][head]
-    static constexpr int SUMS    = SCORES + 2 * TEAM * CELLS * HEADS;                // [tile][head]
-    static constexpr int OUT     = SUMS + TILES * HEADS;                             // [tile][half][slice]
-    static constexpr int SIZE    = OUT + TILES * 2 * SLICES * SLICE;
+template <typename row_t, int HEADS> struct local_memory {
+    static constexpr int SENT    = HEADS * row_t::DIM / 4;                          // the sums of a thread for a quarter of the dimensions
+    static constexpr int QUERY   = 0;                                               // [segment][word][lane]
+    static constexpr int SCALES  = QUERY + row_t::SEGMENTS * WORDS * LANES;         // [head]
+    static constexpr int PEAKS   = SCALES + HEADS;                                  // [thread][head]
+    static constexpr int TOTALS  = PEAKS + TEAM * HEADS;                            // [thread][head]
+    static constexpr int WEIGHTS = TOTALS + TEAM * HEADS;                           // [step][pair][head][cell], 2 of them in a word
+    static constexpr int SUMS    = WEIGHTS + ENTRIES_OF_PART * HEADS / 2;           // [thread][SENT]
+    static constexpr int SIZE    = SUMS + TEAM * SENT;
 };
-
-// one query in the type of the cells
-template <typename row_t> static ESIMD_INLINE void prepare_query(const attention & a, int token, int first_head, int head) {
-    using local                 = local_memory<row_t>;
-    simd<float, row_t::DIM>   x = load<float, row_t::DIM>(a.q + token / a.tokens_of_list * a.q_list + token % a.tokens_of_list * a.q_token + (first_head + head) * a.q_head, properties{ alignment<4> }) * a.scale;
-    simd<uint32_t, row_t::SEGMENTS * WORDS> words;
-    if constexpr (HAS_SCALES<row_t>) {
-        simd<float, row_t::SEGMENTS> scales;
-        repeat<row_t::SEGMENTS>([&](auto value) SYCL_ESIMD_FUNCTION {
-            constexpr int S = value;
-            simd<float, row_t::DIMS> part = x.template select<row_t::DIMS, 1>(S * row_t::DIMS);
-            const float              peak = hmax<float>(simd<float, row_t::DIMS>(sycl::ext::intel::esimd::abs<float, row_t::DIMS>(part)));
-            scales[S]                     = peak / 127.0f;
-            words.template bit_cast_view<int8_t>().template select<row_t::DIMS, 1>(S * row_t::DIMS) = convert<int8_t>(simd<float, row_t::DIMS>(rnde<float, row_t::DIMS>(simd<float, row_t::DIMS>(part * (peak > 0.0f ? 127.0f / peak : 0.0f)))));
-        });
-        simd<uint32_t, row_t::SEGMENTS> at(local::SCALES * 4 + head * 4, HEADS * 4);
-        slm_scatter<float, row_t::SEGMENTS>(at, scales);
-    } else {
-        simd<sycl::half, row_t::DIM> v = convert<sycl::half>(x);
-        words                          = v.template bit_cast_view<uint32_t>();
-    }
-#pragma unroll
-    for (int i = 0; i < row_t::SEGMENTS * WORDS; i += LANES) {
-        simd<uint32_t, LANES> at(((local::QUERY + i * HEADS) + head) * 4, HEADS * 4);
-        slm_scatter<uint32_t, LANES>(at, simd<uint32_t, LANES>(words.template select<LANES, 1>(i)));
-    }
-}
-
-template <typename row_t> static ESIMD_INLINE void read_queries(queries<row_t> & q) {
-    using local                                             = local_memory<row_t>;
-    simd<uint32_t, row_t::SEGMENTS * WORDS * HEADS> compact = load_slm<row_t::SEGMENTS * WORDS * HEADS, uint32_t>(local::QUERY);
-    q.data                                                  = 0;
-#pragma unroll
-    for (int w = 0; w < row_t::SEGMENTS * WORDS; ++w) {
-        q.data.template select<HEADS, 1>(w * LANES) = compact.template select<HEADS, 1>(w * HEADS);
-    }
-    if constexpr (HAS_SCALES<row_t>) {
-        q.scales = load_slm<row_t::SEGMENTS * HEADS>(local::SCALES);
-    }
-}
 
 static constexpr float LOWEST = -1.0e30f;  // below the score of every live cell
 
-template <int COUNT> static ESIMD_INLINE simd<float, COUNT> mask_of(const attention & a, int token, int entry) {
-    return convert<float>(load<sycl::half, COUNT>(a.mask + (size_t) token * a.n_entries + entry, properties{ alignment<4> }));
-}
-
-// the mask of a tile of a round, dead behind the last entry
-static ESIMD_INLINE simd<float, TILE> mask_of_tile(const attention & a, int token, int round, int tile) {
-    simd<float, TILE> mask  = -std::numeric_limits<float>::infinity();
-    const int         entry = round * ROUND + tile * TILE;
-    if (round >= 0 && entry < a.n_entries) {
-        mask = mask_of<TILE>(a, token, entry);
-    }
-    return mask;
-}
-
-// the rounds with a live entry in the part of the mask that belongs to a thread
-static ESIMD_INLINE uint32_t live_rounds(const attention & a, int token, int member) {
-    uint32_t rounds = 0;
-    for (int at = member * ENTRIES; at < a.n_entries; at += TEAM * ENTRIES) {
-        if ((mask_of<ENTRIES>(a, token, at) > LOWEST).any()) {
-            rounds |= 1u << at / ROUND;
-        }
-    }
-    return rounds;
-}
-
-// reduce() of ESIMD has only sums and products, with another operation it returns garbage
-template <int N> static ESIMD_INLINE uint32_t union_of(simd<uint32_t, N> bits) {
-    if constexpr (N == 1) {
-        return bits[0];
-    } else {
-        return union_of<N / 2>(simd<uint32_t, N / 2>(bits.template select<N / 2, 1>(0) | bits.template select<N / 2, 1>(N / 2)));
-    }
-}
-
-// an entry without a cell is dead in the mask too, it takes any cell
-template <int COUNT> static ESIMD_INLINE simd<int32_t, COUNT> cells_of(const attention & a, int token, int entry) {
-    if (a.cells != nullptr) {
-        return max<int32_t>(block_load<int32_t, COUNT>(a.cells + (size_t) (token / a.tokens_of_list) * a.n_entries + entry), simd<int32_t, COUNT>(0));
-    }
-    return simd<int32_t, COUNT>(entry, 1);
-}
-
-// [cell][head]
-template <typename row_t, typename rows_t> static ESIMD_INLINE simd<float, CELLS * HEADS> scores(queries<row_t> & q, rows_t & k) {
-    constexpr int              N   = CELLS * LANES;
-    simd<float, N>             dot = 0.0f;
-    simd<float, CELLS * HEADS> sum = 0.0f;
-    repeat<row_t::SEGMENTS>([&](auto value) SYCL_ESIMD_FUNCTION {
-        constexpr int S = value;
-        simd<uint16_t, CELLS * 2 * WORDS> cells;
-#pragma unroll
-        for (int c = 0; c < CELLS; ++c) {
-            cells.template select<2 * WORDS, 1>(c * 2 * WORDS) = k.template segments<S>(c);
-        }
-        using value_t = typename row_t::value_t;
-        simd<value_t, WORDS * LANES * 4 / sizeof(value_t)> of_heads = q.data.template select<WORDS * LANES, 1>(S * WORDS * LANES).template bit_cast_view<value_t>();
-        simd<value_t, CELLS * WORDS * 4 / sizeof(value_t)> of_cells = cells.template bit_cast_view<value_t>();
-        if constexpr (HAS_SCALES<row_t>) {
-            simd<int32_t, N>           dots   = xmx::dpas<WORDS, CELLS, int32_t>(of_heads, of_cells);
-            simd<float, CELLS>         of_k   = convert<float>(k.template scales<S>());
-            simd<float, HEADS>         of_q   = q.scales.template select<HEADS, 1>(S * HEADS);
-            simd<float, CELLS * HEADS> value  = convert<float>(simd<int32_t, CELLS * HEADS>(dots.template bit_cast_view<int32_t, CELLS, LANES>().template select<CELLS, 1, HEADS, 1>(0, 0)));
-            simd<float, CELLS * HEADS> factor = of_k.template replicate_vs_w_hs<CELLS, 1, HEADS, 0>(0) * of_q.template replicate<CELLS>();
-            sum += value * factor;
-        } else {
-            dot = xmx::dpas<WORDS, CELLS, float>(dot, of_heads, of_cells);
+// The entries of a pair: the pairs of all parts take turns, one tile each. An entry without a cell is dead in the mask too, it takes any cell.
+static ESIMD_INLINE void read_entries(const attention & a, int token, int turn, simd<int32_t, STEPS * TILE> & cells, simd<sycl::half, STEPS * TILE> & mask) {
+    constexpr auto props = properties{ cache_hint_L1<cache_hint::cached>, cache_hint_L2<cache_hint::cached>, alignment<4> };
+    mask                 = -std::numeric_limits<float>::infinity();
+    repeat<STEPS>([&](auto value) SYCL_ESIMD_FUNCTION {
+        constexpr int S     = value;
+        const int     entry = (S * a.n_parts * PAIRS + turn) * TILE;
+        if (entry < a.n_entries) {
+            mask.template select<TILE, 1>(S * TILE) = load<sycl::half, TILE>(a.mask + (size_t) token * a.n_entries + entry, props);
+            if (a.cells != nullptr) {
+                cells.template select<TILE, 1>(S * TILE) = load<int32_t, TILE>(a.cells + (size_t) divide(token, a.tokens_of_list) * a.n_entries + entry, props);
+            } else {
+                cells.template select<TILE, 1>(S * TILE) = simd<int32_t, TILE>(entry, 1);
+            }
         }
     });
-    if constexpr (!HAS_SCALES<row_t>) {
-        sum = dot.template bit_cast_view<float, CELLS, LANES>().template select<CELLS, 1, HEADS, 1>(0, 0);
-    }
-    return sum;
+    cells = max<int32_t>(cells, simd<int32_t, STEPS * TILE>(0));
 }
 
-// The values of two cells and 32 dimensions for the systolic array: 2 blocks [lane][cell of the pair]. A block has the even or the odd dimensions of Q8_0, and 16 dimensions side by side of F16.
-template <typename row_t, int N> static ESIMD_INLINE simd<sycl::half, 4 * LANES> pair_of(simd<uint16_t, N> a, simd<uint16_t, N> b) {
-    simd<uint16_t, 4 * LANES> bits;
+// One query for the systolic array. For Q8_0 it has integers of 16 bits: the high bytes are in the lane of the head, the low ones HEADS lanes further on.
+template <typename row_t, int HEADS> static ESIMD_INLINE void prepare_query(const attention & a, int token, int head, int lane) {
+    using local           = local_memory<row_t, HEADS>;
+    constexpr int N       = row_t::SEGMENTS * WORDS;
+    const auto    to_lane = [](int to, simd<uint32_t, N> words) SYCL_ESIMD_FUNCTION {
+        repeat<N / 32>([&](auto value) SYCL_ESIMD_FUNCTION {
+            constexpr int I = value * 32;
+            slm_scatter<uint32_t, 32>(simd<uint32_t, 32>((local::QUERY + I * LANES + to) * 4, LANES * 4), simd<uint32_t, 32>(words.template select<32, 1>(I)));
+        });
+    };
+    const int               list  = divide(token, a.tokens_of_list);
+    simd<float, row_t::DIM> x     = load<float, row_t::DIM>(a.q + list * a.q_list + (token - list * a.tokens_of_list) * a.q_token + head * a.q_head, properties{ alignment<4> }) * a.scale;
+    float                   scale = 1.0f;
     if constexpr (HAS_SCALES<row_t>) {
-        // The bits of the half 1664 + x are 0x6680 + x. This needs half of the instructions of a conversion.
-        bits.template select<LANES, 2>(0)             = (a & 0xff) ^ 0x6680;
-        bits.template select<LANES, 2>(1)             = (b & 0xff) ^ 0x6680;
-        bits.template select<LANES, 2>(2 * LANES)     = a >> 8;
-        bits.template select<LANES, 2>(2 * LANES + 1) = b >> 8;
-        bits.template select<2 * LANES, 1>(2 * LANES) ^= 0x6680;
-        simd<sycl::half, 4 * LANES> x = bits.template bit_cast_view<sycl::half>();
-        return x - sycl::half(1664.0f);
+        const float              peak = ggml_sycl_tiles::peak_of<row_t::DIM>(x);
+        simd<int8_t, row_t::DIM> high, low;
+        ggml_sycl_tiles::split<row_t::DIM>(x, peak, high, low);
+        to_lane(lane, high.template bit_cast_view<uint32_t>());
+        to_lane(lane + HEADS, low.template bit_cast_view<uint32_t>());
+        scale = peak / ggml_sycl_tiles::INT16_PEAK;
     } else {
-        bits.template select<LANES, 2>(0)             = a.template select<LANES, 1>(0);
-        bits.template select<LANES, 2>(1)             = b.template select<LANES, 1>(0);
-        bits.template select<LANES, 2>(2 * LANES)     = a.template select<LANES, 1>(LANES);
-        bits.template select<LANES, 2>(2 * LANES + 1) = b.template select<LANES, 1>(LANES);
-        return bits.template bit_cast_view<sycl::half>();
+        simd<sycl::half, row_t::DIM> v = convert<sycl::half>(x);
+        to_lane(lane, v.template bit_cast_view<uint32_t>());
     }
+    slm_block_store<float, 1>((local::SCALES + lane) * 4, simd<float, 1>(scale));
 }
 
-// out [block of 16 dimensions][head][lane] += the values of a tile * weight [head][cell]
-template <typename row_t, typename rows_t, int N> static ESIMD_INLINE void add_values(rows_t & v, simd<sycl::half, HEADS * TILE> & weight, simd<float, N> & out) {
-    constexpr int PER_32 = 32 / row_t::DIMS;  // segments
-    repeat<row_t::DIM / 2 / 32>([&](auto value) SYCL_ESIMD_FUNCTION {
-        constexpr int S = value;
+// the dot products of BATCH cells with the queries: [cell][head]
+template <typename row_t, int HEADS, typename query_t, typename rows_t> static ESIMD_INLINE simd<float, BATCH * HEADS> compare(query_t & query, rows_t & rows) {
+    using value_t                  = std::conditional_t<HAS_SCALES<row_t>, int8_t, sycl::half>;
+    constexpr int              N   = 32 / sizeof(value_t);  // of a segment
+    simd<float, BATCH * LANES> sum = 0.0f;
+    repeat<row_t::SEGMENTS>([&](auto value) SYCL_ESIMD_FUNCTION {
+        constexpr int             S        = value;
+        simd<value_t, LANES * N>  of_heads = query.template select<WORDS * LANES, 1>(S * WORDS * LANES).template bit_cast_view<value_t>();
+        simd<value_t, BATCH * N>  of_cells;
+        repeat<BATCH>([&](auto cell) SYCL_ESIMD_FUNCTION {
+            constexpr int C = cell;
+            of_cells.template select<N, 1>(C * N) = rows.template values<value_t, N, C, S>();
+        });
+        if constexpr (HAS_SCALES<row_t>) {
+            simd<float, BATCH * LANES> dot   = convert<float>(xmx::dpas<WORDS, BATCH, int32_t>(of_heads, of_cells));
+            simd<float, BATCH>         scale = convert<float>(rows.template scales<S>());
+            repeat<BATCH>([&](auto cell) SYCL_ESIMD_FUNCTION {
+                constexpr int C = cell;
+                sum.template select<LANES, 1>(C * LANES) += dot.template select<LANES, 1>(C * LANES) * (float) scale[C];
+            });
+        } else {
+            sum = xmx::dpas<WORDS, BATCH, float>(sum, of_heads, of_cells);
+        }
+    });
+    simd<float, BATCH * HEADS> y;
+    repeat<BATCH>([&](auto cell) SYCL_ESIMD_FUNCTION {
+        constexpr int      C       = cell;
+        simd<float, HEADS> of_cell = sum.template select<HEADS, 1>(C * LANES);
+        if constexpr (HAS_SCALES<row_t>) {
+            of_cell = of_cell * 256.0f + sum.template select<HEADS, 1>(C * LANES + HEADS);
+        }
+        y.template select<HEADS, 1>(C * HEADS) = of_cell;
+    });
+    return y;
+}
+
+// sums [block of 16 dimensions][head][lane] += weight [head][cell] * the values of a tile
+template <typename row_t, int HEADS, typename rows_t, int N> static ESIMD_INLINE void add_values(rows_t & rows, simd<sycl::half, HEADS * TILE> & weight, simd<float, N> & sums) {
+    repeat<row_t::SEGMENTS / 2>([&](auto value) SYCL_ESIMD_FUNCTION {
+        constexpr int                  S = value;
         simd<sycl::half, HEADS * TILE> w = weight;
         if constexpr (HAS_SCALES<row_t>) {
-            w *= v.template scales<S>().template replicate<HEADS>();
+            w *= rows.template scales<S>().template replicate<HEADS>();
         }
-        simd<sycl::half, TILE * LANES> block[2];  // [pair of cells][lane][cell of the pair]
-#pragma unroll
-        for (int c = 0; c < TILE; c += 2) {
-            simd<sycl::half, 4 * LANES> pair = pair_of<row_t, PER_32 * LANES>(v.template segments<S * PER_32, PER_32>(c), v.template segments<S * PER_32, PER_32>(c + 1));
-            block[0].template select<2 * LANES, 1>(c * LANES) = pair.template select<2 * LANES, 1>(0);
-            block[1].template select<2 * LANES, 1>(c * LANES) = pair.template select<2 * LANES, 1>(2 * LANES);
+        repeat<row_t::DIMS / LANES>([&](auto block) SYCL_ESIMD_FUNCTION {
+            constexpr int                  B = block;
+            simd<sycl::half, TILE * LANES> x;  // [pair of cells][lane][cell of the pair]
+            repeat<TILE>([&](auto cell) SYCL_ESIMD_FUNCTION {
+                constexpr int C = cell, TO = C / 2 * 2 * LANES + C % 2;
+                if constexpr (HAS_SCALES<row_t>) {
+                    // the bits of the half 1664 + x are 0x6680 + x, this needs less instructions than a conversion
+                    x.template bit_cast_view<int16_t>().template select<LANES, 2>(TO) = convert<int16_t>(rows.template values<int8_t, LANES, C, S, B * LANES>()) + (int16_t) 0x6680;
+                } else {
+                    x.template select<LANES, 2>(TO) = rows.template values<sycl::half, LANES, C, S>();
+                }
+            });
+            if constexpr (HAS_SCALES<row_t>) {
+                x -= sycl::half(1664.0f);
+            }
+            constexpr int     SIZE = HEADS * LANES, TO = (S * row_t::DIMS / LANES + B) * SIZE;
+            simd<float, SIZE> sum           = sums.template select<SIZE, 1>(TO);
+            sums.template select<SIZE, 1>(TO) = xmx::dpas<WORDS, HEADS, float>(sum, x, w);
+        });
+    });
+}
+
+template <typename row_t, int HEADS> static sycl::event launch_attention(sycl::queue & queue, const attention & a) {
+    using local            = local_memory<row_t, HEADS>;
+    constexpr int SEGMENTS = row_t::SEGMENTS, QUARTER = row_t::DIM / 4, SENT = local::SENT;
+    static_assert(SEGMENTS / 2 * row_t::STRIDE % row_t::ALIGN == 0, "the second half of a row must be aligned");
+    const sycl::range<3> groups(a.n_tokens, a.n_heads / HEADS, a.n_parts), team(1, 1, TEAM);
+    return launch<256>(queue, sycl::nd_range<3>(groups * team, team), [=](sycl::nd_item<3> it) SYCL_ESIMD_FUNCTION {
+        slm_init<local::SIZE * 4>();
+        const int token = it.get_group(0), first_head = it.get_group(1) * HEADS, part = it.get_group(2), member = it.get_local_id(2);
+        const int kv_head = divide(first_head * a.n_kv_heads, a.n_heads);
+        const int pair = member % PAIRS, half = member / PAIRS;
+
+        simd<int32_t, STEPS * TILE>    cells;
+        simd<sycl::half, STEPS * TILE> mask;
+        read_entries(a, token, pair * a.n_parts + part, cells, mask);
+        if (member < HEADS) {
+            prepare_query<row_t, HEADS>(a, token, first_head + member, member);
         }
+
+        simd<float, STEPS * BATCH * HEADS> scores;  // [step][cell][head]
+        uint32_t                           live = 0, live_batches = 0;  // steps with a live entry of the pair, and of the thread
+        repeat<STEPS>([&](auto value) SYCL_ESIMD_FUNCTION {
+            constexpr int       S       = value;
+            simd<float, TILE>   of_tile = convert<float>(simd<sycl::half, TILE>(mask.template select<TILE, 1>(S * TILE)));
+            simd<float, BATCH>  mine    = of_tile.template select<BATCH, 1>(half * BATCH);
+            live |= (uint32_t) (of_tile > LOWEST).any() << S;
+            live_batches |= (uint32_t) (mine > LOWEST).any() << S;
+            scores.template select<BATCH * HEADS, 1>(S * BATCH * HEADS) = mine.template replicate_vs_w_hs<BATCH, 1, HEADS, 0>(0);
+        });
+
+        simd<float, HEADS> peak = LOWEST;
+        {
+            // two batches of long rows do not fit
+            row_stream<cell_rows<row_t, SEGMENTS, BATCH>, (SEGMENTS > 8 ? 1 : 2)> keys{ a.k + kv_head * a.k_head, a.k_cell, live_batches };
+            const auto cells_of = [&](int step) SYCL_ESIMD_FUNCTION { return simd<int32_t, BATCH>(cells.template select<BATCH, 1>(step * TILE + half * BATCH)); };
+            keys.start(cells_of);
+            barrier();
+            simd<uint32_t, SEGMENTS * WORDS * LANES> query = load_slm<SEGMENTS * WORDS * LANES, uint32_t>(local::QUERY);
+            simd<float, HEADS>                       scale = load_slm<HEADS>(local::SCALES);
+            keys.run(cells_of, [&](int step, auto & rows) SYCL_ESIMD_FUNCTION {
+                simd<float, BATCH * HEADS> y = compare<row_t, HEADS>(query, rows) * scale.template replicate<BATCH>() + scores.template select<BATCH * HEADS, 1>(step * BATCH * HEADS);
+                scores.template select<BATCH * HEADS, 1>(step * BATCH * HEADS) = y;
+                peak                                                          = max<float>(peak, max_rows<BATCH, HEADS>(y));
+            });
+        }
+        slm_block_store<float, HEADS>((local::PEAKS + member * HEADS) * 4, peak);
+
+        // the first values are on their way while the team computes the weights
+        row_stream<cell_rows<row_t, SEGMENTS / 2, TILE>, 2> values{ a.v + kv_head * a.v_head + half * (SEGMENTS / 2 * row_t::STRIDE), a.v_cell, live };
+        const auto cells_of = [&](int step) SYCL_ESIMD_FUNCTION { return simd<int32_t, TILE>(cells.template select<TILE, 1>(step * TILE)); };
+        values.start(cells_of);
+        barrier();
+
+        peak                     = max_rows<TEAM, HEADS>(load_slm<TEAM * HEADS>(local::PEAKS));
+        simd<float, HEADS> total = 0.0f;
+#pragma unroll 1
+        for (uint32_t steps = live; steps != 0; steps &= steps - 1) {
+            const int                  step = fbl(steps);
+            simd<float, BATCH * HEADS> p    = scores.template select<BATCH * HEADS, 1>(step * BATCH * HEADS);
+            p                               = exp2(simd<float, BATCH * HEADS>((p - peak.template replicate<BATCH>()) * LOG2_E));
+            total += sum_rows<BATCH, HEADS>(p);
+            simd<sycl::half, BATCH * HEADS> weight = convert<sycl::half>(p), sorted;  // sorted: [group of 4 cells][head][cell]
+            repeat<BATCH>([&](auto cell) SYCL_ESIMD_FUNCTION {
+                constexpr int C = cell;
+                sorted.template select<HEADS, 4>(C / 4 * HEADS * 4 + C % 4) = weight.template select<HEADS, 1>(C * HEADS);
+            });
+            simd<uint32_t, HEADS> at(local::WEIGHTS * 4 + ((step * PAIRS + pair) * HEADS * TILE + half * BATCH) * 2, TILE * 2);
+            slm_scatter<uint64_t, HEADS * 2, 2>(at, simd<uint64_t, HEADS * 2>(sorted.template bit_cast_view<uint64_t>()));
+        }
+        barrier();
+
+        simd<float, 2 * SENT> sums = 0.0f;  // [block of 16 dimensions][head][lane]
+        values.run(cells_of, [&](int step, auto & rows) SYCL_ESIMD_FUNCTION {
+            simd<uint32_t, HEADS * TILE / 2> words  = load_slm<HEADS * TILE / 2, uint32_t>(local::WEIGHTS + (step * PAIRS + pair) * HEADS * TILE / 2);
+            simd<sycl::half, HEADS * TILE>   weight = words.template bit_cast_view<sycl::half>();
+            add_values<row_t, HEADS>(rows, weight, sums);
+        });
+
+        // first two pairs add up their sums, each thread sends a quarter of the dimensions to its partner
+        const int side = pair / (PAIRS / 2), partner = member ^ (PAIRS / 2);
+        slm_block_store<float, HEADS>((local::TOTALS + member * HEADS) * 4, total);
+        store_slm<SENT>(local::SUMS + member * SENT, simd<float, SENT>(sums.template select<SENT, 1>((1 - side) * SENT)));
+        barrier();
+        simd<float, SENT> mine = sums.template select<SENT, 1>(side * SENT);
+        mine += load_slm<SENT>(local::SUMS + partner * SENT);
+        // only this thread has read the place of the partner, so it is free now
+        repeat<HEADS>([&](auto value) SYCL_ESIMD_FUNCTION {
+            constexpr int        H = value;
+            simd<float, QUARTER> of_head;
+            repeat<QUARTER / LANES>([&](auto block) SYCL_ESIMD_FUNCTION {
+                constexpr int B = block;
+                of_head.template select<LANES, 1>(B * LANES) = mine.template select<LANES, 1>((B * HEADS + H) * LANES);
+            });
+            slm_block_store<float, QUARTER>((local::SUMS + partner * SENT + H * QUARTER) * 4, of_head);
+        });
+        barrier();
+
+        // then each thread adds up a slice of the output
+        const int quarter = member / HEADS, head = member % HEADS;
+        if (quarter >= 4) {
+            return;
+        }
+        total                  = sum_rows<TEAM, HEADS>(load_slm<TEAM * HEADS>(local::TOTALS));
+        simd<float, QUARTER> y = 0.0f;
 #pragma unroll
-        for (int b = 0; b < 2; ++b) {
-            constexpr int         SIZE = HEADS * LANES;
-            simd<float, SIZE>     sum  = out.template select<SIZE, 1>((S * 2 + b) * SIZE);
-            out.template select<SIZE, 1>((S * 2 + b) * SIZE) = xmx::dpas<WORDS, HEADS, float>(sum, block[b], w);
+        for (int i = 0; i < PAIRS / 2; ++i) {
+            const int from = quarter / 2 * PAIRS + (1 - quarter % 2) * (PAIRS / 2) + i;
+            y += slm_block_load<float, QUARTER>((local::SUMS + from * SENT + head * QUARTER) * 4);
+        }
+        const float  weight = total[head];
+        const size_t slice  = (size_t) (token * a.n_heads + first_head + head) * 4 + quarter;
+        if (a.n_parts > 1) {
+            float *            to    = a.parts + (slice * a.n_parts + part) * part_size(row_t::DIM);
+            simd<float, LANES> front = 0.0f;
+            front[0]                 = peak[head];
+            front[1]                 = weight;
+            block_store<float, LANES>(to, front);
+            block_store<float, QUARTER>(to + LANES, y);
+        } else {
+            y *= weight > 0.0f ? 1.0f / weight : 0.0f;
+            block_store<float, QUARTER>(a.out + slice * QUARTER, y);
         }
     });
 }
 
-template <typename row_t> static sycl::event launch_attention(sycl::queue & queue, const attention & a) {
-    using local            = local_memory<row_t>;
-    constexpr int SEGMENTS = row_t::SEGMENTS;
-    static_assert(SEGMENTS / 2 * row_t::STRIDE % row_t::ALIGN == 0, "the second half of a row must be aligned");
-    return launch<256>(queue, sycl::nd_range<1>((size_t) a.n_tokens * a.n_heads / HEADS * TEAM, TEAM), [=](sycl::nd_item<1> it) SYCL_ESIMD_FUNCTION {
-        slm_init<local::SIZE * 4>();
-        const int       group = it.get_group(0), member = it.get_local_id(0);
-        const int       token = group / (a.n_heads / HEADS), first_head = group % (a.n_heads / HEADS) * HEADS;
-        const int       kv_head = first_head / (a.n_heads / a.n_kv_heads);
-        const int       tile = member / 2, half = member % 2;
-        const uint8_t * k = a.k + kv_head * a.k_head;
-        const uint8_t * v = a.v + kv_head * a.v_head + half * (SEGMENTS / 2 * row_t::STRIDE);
-
-        // the first cells are on their way during the preparations, then always the ones of the next round
-        cell_rows<row_t, SEGMENTS, CELLS>    keys;
-        cell_rows<row_t, SEGMENTS / 2, TILE> values;
-        simd<float, TILE>                    of_tile    = mask_of_tile(a, token, 0, tile);
-        simd<float, CELLS>                   mask       = of_tile.template select<CELLS, 1>(half * CELLS);
-        bool                                 has_keys   = (mask > LOWEST).any();
-        bool                                 has_values = (of_tile > LOWEST).any();
-        if (has_keys) {
-            keys.read(k, a.k_cell, cells_of<CELLS>(a, token, member * CELLS));
-        }
-        if (has_values) {
-            values.read(v, a.v_cell, cells_of<TILE>(a, token, tile * TILE));
-        }
-        if (member < HEADS) {
-            prepare_query<row_t>(a, token, first_head, member);
-        }
-        slm_block_store<uint32_t, 1>((local::ROUNDS + member) * 4, simd<uint32_t, 1>(live_rounds(a, token, member)));
-        barrier();
-        queries<row_t> q;
-        read_queries(q);
-        const uint32_t rounds = union_of<TEAM>(load_slm<TEAM, uint32_t>(local::ROUNDS));
-
-        simd<float, row_t::DIM / 2 * HEADS> out  = 0.0f;
-        simd<float, HEADS>                  sum  = 0.0f;
-        simd<float, HEADS>                  peak = LOWEST;
-        int                                 odd  = 0;
-#pragma unroll 1
-        for (int round = 0; round >= 0; odd ^= 1) {
-            // a fast thread writes the scores of the next round while others still read the ones of this round
-            const int                  at_peaks  = local::PEAKS + odd * TEAM * HEADS;
-            const int                  at_scores = local::SCORES + odd * TEAM * CELLS * HEADS;
-            const uint32_t             rest      = rounds >> round >> 1;
-            const int                  next      = rest != 0 ? round + 1 + (int) fbl(rest) : -1;
-            simd<float, CELLS * HEADS> score     = LOWEST;
-            if (has_keys) {
-                score = scores<row_t>(q, keys) + mask.template replicate_vs_w_hs<CELLS, 1, HEADS, 0>(0);
-            }
-            slm_block_store<float, CELLS * HEADS>((at_scores + member * CELLS * HEADS) * 4, score);
-            slm_block_store<float, HEADS>((at_peaks + member * HEADS) * 4, max_rows<CELLS, HEADS>(score));
-            of_tile  = mask_of_tile(a, token, next, tile);
-            mask     = of_tile.template select<CELLS, 1>(half * CELLS);
-            has_keys = (mask > LOWEST).any();
-            if (has_keys) {
-                keys.read(k, a.k_cell, cells_of<CELLS>(a, token, next * ROUND + member * CELLS));
-            }
-            barrier();
-
-            simd<float, HEADS> top = max<float>(max_rows<TEAM, HEADS>(load_slm<TEAM * HEADS>(at_peaks)), peak);
-            if (round > 0) {
-                simd<float, HEADS> shrink = exp2(simd<float, HEADS>((peak - top) * LOG2_E));
-                sum *= shrink;
-#pragma unroll
-                for (int b = 0; b < row_t::DIM / 2 / LANES; ++b) {
-                    out.template select<HEADS * LANES, 1>(b * HEADS * LANES) *= shrink.template replicate_vs_w_hs<HEADS, 1, LANES, 0>(0);
-                }
-            }
-            peak = top;
-            if (has_values) {
-                simd<float, TILE * HEADS> p = load_slm<TILE * HEADS>(at_scores + tile * TILE * HEADS);
-                p                           = exp2(simd<float, TILE * HEADS>((p - peak.template replicate<TILE>()) * LOG2_E));
-                sum += sum_rows<TILE, HEADS>(p);
-                simd<sycl::half, HEADS * TILE> weight;
-#pragma unroll
-                for (int h = 0; h < HEADS; ++h) {
-                    weight.template select<TILE, 1>(h * TILE) = convert<sycl::half>(simd<float, TILE>(p.template select<TILE, HEADS>(h)));
-                }
-                add_values<row_t>(values, weight, out);
-            }
-            has_values = (of_tile > LOWEST).any();
-            if (has_values) {
-                values.read(v, a.v_cell, cells_of<TILE>(a, token, next * ROUND + tile * TILE));
-            }
-            round = next;
-        }
-
-        // add up the tiles
-        if (half == 0) {
-            slm_block_store<float, HEADS>((local::SUMS + tile * HEADS) * 4, sum);
-        }
-#pragma unroll
-        for (int s = 0; s < local::SLICES; ++s) {
-            const int                 block = s / HEADS * 2, head = s % HEADS;
-            simd<float, local::SLICE> part;
-            part.template select<LANES, 1>(0)     = out.template select<LANES, 1>((block * HEADS + head) * LANES);
-            part.template select<LANES, 1>(LANES) = out.template select<LANES, 1>(((block + 1) * HEADS + head) * LANES);
-            slm_block_store<float, local::SLICE>((local::OUT + ((tile * 2 + half) * local::SLICES + s) * local::SLICE) * 4, part);
-        }
-        barrier();
-        const int slice = member / 2, head = slice % HEADS;
-        if (slice >= local::SLICES) {
-            return;
-        }
-        simd<float, HEADS>        total = sum_rows<TILES, HEADS>(load_slm<TILES * HEADS>(local::SUMS));
-        simd<float, local::SLICE> y     = 0.0f;
-#pragma unroll
-        for (int t = 0; t < TILES; ++t) {
-            y += slm_block_load<float, local::SLICE>((local::OUT + ((t * 2 + half) * local::SLICES + slice) * local::SLICE) * 4);
-        }
-        const float all = total[head];
-        y *= all > 0.0f ? 1.0f / all : 0.0f;
-        if constexpr (HAS_SCALES<row_t>) {
-            simd<float, local::SLICE> sorted;
-            sorted.template select<LANES, 2>(0) = y.template select<LANES, 1>(0);
-            sorted.template select<LANES, 2>(1) = y.template select<LANES, 1>(LANES);
-            y                                   = sorted;
-        }
-        block_store<float, local::SLICE>(a.out + ((size_t) token * a.n_heads + first_head + head) * row_t::DIM + half * (row_t::DIM / 2) + slice / HEADS * local::SLICE, y);
+// the weights of a part are relative to its own maximum
+template <int DIM> static sycl::event launch_join(sycl::queue & queue, const attention & a) {
+    return launch<256>(queue, sycl::range<1>((size_t) a.n_tokens * a.n_heads * 4), [=](sycl::nd_item<1> it) SYCL_ESIMD_FUNCTION {
+        constexpr int   QUARTER = DIM / 4, SIZE = part_size(DIM);
+        const size_t    slice   = it.get_global_id(0);
+        const float *   parts   = a.parts + slice * a.n_parts * SIZE;
+        simd<float, MAX_PARTS * QUARTER> of_parts;
+        repeat<MAX_PARTS>([&](auto value) SYCL_ESIMD_FUNCTION {
+            constexpr int P = value;
+            of_parts.template select<QUARTER, 1>(P * QUARTER) = block_load<float, QUARTER>(parts + P * SIZE + LANES, simd_mask<1>(P < a.n_parts), simd<float, QUARTER>(0.0f), properties{ cache_hint_L1<cache_hint::cached>, cache_hint_L2<cache_hint::cached> });
+        });
+        simd_mask<MAX_PARTS>       is_part = simd<int32_t, MAX_PARTS>(0, 1) < a.n_parts;
+        simd<uint32_t, MAX_PARTS>  at(0, SIZE * 4);
+        simd<float, 2 * MAX_PARTS> none;
+        none.template select<MAX_PARTS, 1>(0)         = LOWEST;
+        none.template select<MAX_PARTS, 1>(MAX_PARTS) = 0.0f;
+        simd<float, 2 * MAX_PARTS> front  = gather<float, 2 * MAX_PARTS, 2>(parts, at, is_part, none);  // the maxima, then the sums of the weights
+        simd<float, MAX_PARTS>     peaks  = front.template select<MAX_PARTS, 1>(0), totals = front.template select<MAX_PARTS, 1>(MAX_PARTS);
+        simd<float, MAX_PARTS>     factor = exp2(simd<float, MAX_PARTS>((peaks - hmax<float>(peaks)) * LOG2_E));
+        const float                total  = reduce<float>(simd<float, MAX_PARTS>(totals * factor), std::plus<>());
+        simd<float, QUARTER>       y      = 0.0f;
+        repeat<MAX_PARTS>([&](auto value) SYCL_ESIMD_FUNCTION {
+            constexpr int P = value;
+            y += of_parts.template select<QUARTER, 1>(P * QUARTER) * (float) factor[P];
+        });
+        y *= total > 0.0f ? 1.0f / total : 0.0f;
+        block_store<float, QUARTER>(a.out + slice * QUARTER, y);
     });
 }
 

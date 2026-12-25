@@ -7,8 +7,8 @@
 
 using namespace ggml_sycl_fattn_few;
 
-static constexpr int MAX_TOKENS  = 8;     // with 16 heads the work groups of 8 tokens fill the 32 cores of a B70
-static constexpr int MAX_ENTRIES = 4096;  // more cells are better shared by all cores
+static constexpr int MAX_TOKENS  = 8;
+static constexpr int MAX_ENTRIES = 4096;
 
 template <typename F> static bool with_row_type(ggml_type type, int64_t dim, const F & f) {
     if (type == GGML_TYPE_Q8_0) {
@@ -24,6 +24,16 @@ template <typename F> static bool with_row_type(ggml_type type, int64_t dim, con
         }
     }
     return false;
+}
+
+// f(HEADS) for the heads of Q that share a head of K and V
+template <typename F> static bool with_heads(int64_t n_shared, const F & f) {
+    if (n_shared % 8 == 0) {
+        f(std::integral_constant<int, 8>{});
+    } else if (n_shared % 4 == 0) {
+        f(std::integral_constant<int, 4>{});
+    }
+    return n_shared % 4 == 0;
 }
 
 static bool is_cache_supported(const ggml_tensor * t, int64_t dim, int64_t n_heads) {
@@ -48,17 +58,17 @@ bool ggml_sycl_flash_attn_ext_few_supported(int device, const ggml_tensor * dst)
         return false;
     }
     const int64_t n_entries = kv_rows ? kv_rows->ne[0] : k->ne[1];
-    if (q->ne[1] * q->ne[3] > MAX_TOKENS || (q->ne[3] != 1 && kv_rows == nullptr) || q->ne[2] % (k->ne[2] * HEADS) != 0 || n_entries % ENTRIES != 0 || n_entries > MAX_ENTRIES) {
+    if (q->ne[1] * q->ne[3] > MAX_TOKENS || (q->ne[3] != 1 && kv_rows == nullptr) || q->ne[2] % k->ne[2] != 0 || n_entries % TILE != 0 || n_entries > MAX_ENTRIES) {
         return false;
     }
     if (mask->ne[0] != n_entries || mask->ne[1] != q->ne[1] || mask->ne[2] != 1 || mask->ne[3] != q->ne[3]) {
         return false;
     }
-    size_t local_mem = SIZE_MAX;
-    if (!with_row_type(k->type, k->ne[0], [&](auto row) { local_mem = local_memory<decltype(row)>::SIZE * sizeof(float); })) {
-        return false;
-    }
-    return local_mem <= ggml_sycl_info().devices[device].smpbo;
+    size_t     local_mem = SIZE_MAX;
+    const bool has_heads = with_heads(q->ne[2] / k->ne[2], [&](auto heads) {
+        with_row_type(k->type, k->ne[0], [&](auto row) { local_mem = local_memory<decltype(row), heads>::SIZE * sizeof(float); });
+    });
+    return has_heads && local_mem <= ggml_sycl_info().devices[device].smpbo;
 }
 
 void ggml_sycl_flash_attn_ext_few(ggml_backend_sycl_context & ctx, const ggml_tensor * dst) {
@@ -69,7 +79,7 @@ void ggml_sycl_flash_attn_ext_few(ggml_backend_sycl_context & ctx, const ggml_te
     const ggml_tensor * mask    = dst->src[3];
     const ggml_tensor * kv_rows = dst->src[5];
 
-    attention a;
+    attention a      = {};
     a.n_tokens       = q->ne[1] * q->ne[3];
     a.n_heads        = q->ne[2];
     a.n_kv_heads     = k->ne[2];
@@ -89,7 +99,22 @@ void ggml_sycl_flash_attn_ext_few(ggml_backend_sycl_context & ctx, const ggml_te
     a.tokens_of_list = q->ne[1];
     a.mask           = static_cast<const sycl::half *>(mask->data);
     a.out            = static_cast<float *>(dst->data);
-    with_row_type(k->type, k->ne[0], [&](auto row) { launch_attention<decltype(row)>(*ctx.stream(), a); });
+    with_heads(a.n_heads / a.n_kv_heads, [&](auto heads) {
+        with_row_type(k->type, k->ne[0], [&](auto row) {
+            using row_t = decltype(row);
+            // the parts fill all cores, and hold all entries
+            const int n_cores = ggml_sycl_info().devices[ctx.device].nsm, n_groups = a.n_tokens * a.n_heads / heads;
+            a.n_parts         = std::clamp(n_cores / n_groups, (a.n_entries + ENTRIES_OF_PART - 1) / ENTRIES_OF_PART, MAX_PARTS);
+            ggml_sycl_pool_alloc<float> parts(ctx.pool());
+            if (a.n_parts > 1) {
+                a.parts = parts.alloc((size_t) a.n_tokens * a.n_heads * 4 * a.n_parts * part_size(row_t::DIM));
+            }
+            launch_attention<row_t, heads>(*ctx.stream(), a);
+            if (a.n_parts > 1) {
+                launch_join<row_t::DIM>(*ctx.stream(), a);
+            }
+        });
+    });
 }
 
 #else

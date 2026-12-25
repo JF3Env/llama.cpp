@@ -22,6 +22,11 @@ template <int N, typename F> static ESIMD_INLINE void repeat(F && f) {
     repeat(f, std::make_integer_sequence<int, N>{});
 }
 
+// a / b for 0 <= a < 2^20 and 0 < b < 2^20. The GPU has no division of integers, the compiler calls a function for it.
+static ESIMD_INLINE int divide(int a, int b) {
+    return (int) ((a + 0.5f) / b);
+}
+
 // WORDS 4-byte words for v, from word `at` on. Messages of up to 512 bytes, the big ones need 8-byte alignment.
 template <int WORDS, int N, typename Props> static ESIMD_INLINE void load_words(simd<uint32_t, N> & v, int at, const void * from, Props props) {
     const uint32_t * p = static_cast<const uint32_t *>(from);
@@ -62,6 +67,16 @@ template <int N, typename T = float> static ESIMD_INLINE simd<T, N> load_slm(int
         v.template select<N % 64, 1>(N / 64 * 64) = slm_block_load<T, N % 64>((at + N / 64 * 64) * sizeof(T));
     }
     return v;
+}
+
+template <int N, typename T = float> static ESIMD_INLINE void store_slm(int at, simd<T, N> v) {
+    repeat<N / 64>([&](auto value) SYCL_ESIMD_FUNCTION {
+        constexpr int I = value;
+        slm_block_store<T, 64>((at + I * 64) * sizeof(T), v.template select<64, 1>(I * 64));
+    });
+    if constexpr (N % 64 != 0) {
+        slm_block_store<T, N % 64>((at + N / 64 * 64) * sizeof(T), v.template select<N % 64, 1>(N / 64 * 64));
+    }
 }
 
 // the sums over SIZE neighbours, SIZE is a power of 2
