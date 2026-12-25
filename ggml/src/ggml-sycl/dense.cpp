@@ -72,16 +72,7 @@ bool ggml_sycl_mul_mat_dense(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
     with_matrix_type(w->type, [&](auto make) {
         const auto m = make(w->data, (int) w->ne[0], (int) w->ne[1]);
         const int  n = inputs_of_thread(w, m.INPUT_BYTES);
-        const auto run = [&](auto tokens) { mul_mat<tokens>(*ctx.stream(), n, m, inputs, static_cast<float *>(dst->data), dst->nb[1] / sizeof(float)); };
-        if (inputs.n_tokens == 1) {
-            run(std::integral_constant<int, 1>{});
-        } else if (inputs.n_tokens == 2) {
-            run(std::integral_constant<int, 2>{});
-        } else if (inputs.n_tokens <= 4) {
-            run(std::integral_constant<int, 4>{});
-        } else {
-            run(std::integral_constant<int, 8>{});
-        }
+        with_constant<MAX_TOKENS>(inputs.n_tokens, [&](auto tokens) { mul_mat<tokens>(*ctx.stream(), n, m, inputs, static_cast<float *>(dst->data), dst->nb[1] / sizeof(float)); });
     });
     return true;
 }

@@ -5959,7 +5959,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     }
 
     // up to 8 tokens the sum of the experts may be fused with the block
-    for (int n : {1, 2, 3, 8, 9, 40}) {
+    for (int n : {1, 2, 3, 5, 6, 8, 9, 40}) {
         for (bool skip : {false, true}) {
             test_cases.emplace_back(new test_moe_ffn(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, n, 16, 8, 256, 512, skip));
             test_cases.emplace_back(new test_moe_ffn(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, n, 16, 6, 256, 768, skip));
@@ -5970,7 +5970,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     }
     test_cases.emplace_back(new test_moe_ffn(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 8, 32, 8, 512, 2048));
     // with a shared expert
-    for (int64_t n : { 1, 2, 3, 4, 7, 8, 9, 65 }) {
+    for (int64_t n : { 1, 2, 3, 4, 5, 6, 7, 8, 9, 65 }) {
         test_cases.emplace_back(new test_moe_ffn(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, n, 16, 8, 256,  256, false, true, true,  false, 256));
         test_cases.emplace_back(new test_moe_ffn(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, n, 16, 5, 256,  768, true,  true, false, false, 1024));
         test_cases.emplace_back(new test_moe_ffn(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, n, 32, 8, 512, 2048, false, true, false, false, 512));
@@ -6030,7 +6030,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     // BF16 q, k, v: the prologue is not fused, the stores are
     test_cases.emplace_back(new test_gdn_prologue(16, 2,  4, 1, true,  true,  false, GGML_TYPE_BF16));
 
-    for (int64_t n_tokens : { 1, 2, 3, 5, 8, 9 }) {
+    for (int64_t n_tokens : { 1, 2, 3, 5, 6, 7, 8, 9 }) {
         for (int32_t n_replay : { 0, 1, 8 }) {
             test_cases.emplace_back(new test_delta_net_layer(16, n_tokens, 8, n_replay));
         }

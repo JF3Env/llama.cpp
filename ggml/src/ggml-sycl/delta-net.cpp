@@ -285,16 +285,7 @@ int ggml_sycl_try_fuse_delta_net(ggml_backend_sycl_context & ctx, ggml_cgraph * 
     net.out           = data_of<float>(c.out);
     net.readers       = ctx.get_group_counters(ctx.stream())->delta_net_readers;
 
-    sycl::queue & q = *ctx.stream();
-    if (net.n_tokens == 1) {
-        launch_delta_net<1>(q, net);
-    } else if (net.n_tokens == 2) {
-        launch_delta_net<2>(q, net);
-    } else if (net.n_tokens <= 4) {
-        launch_delta_net<4>(q, net);
-    } else {
-        launch_delta_net<8>(q, net);
-    }
+    with_constant<MAX_TOKENS>(net.n_tokens, [&](auto tokens) { launch_delta_net<tokens>(*ctx.stream(), net); });
     return n;
 }
 

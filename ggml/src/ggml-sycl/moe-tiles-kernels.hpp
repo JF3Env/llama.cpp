@@ -213,19 +213,6 @@ template <int N> static ESIMD_INLINE simd<float, N> swiglu(simd<float, N> gate, 
     return gate / (1.0f + p) * up;
 }
 
-// f(T) with the number of lanes for n tokens as an integral constant
-template <typename F> static ESIMD_INLINE void with_lanes(int n, const F & f) {
-    if (n == 1) {
-        f(std::integral_constant<int, 1>{});
-    } else if (n == 2) {
-        f(std::integral_constant<int, 2>{});
-    } else if (n <= 4) {
-        f(std::integral_constant<int, 4>{});
-    } else {
-        f(std::integral_constant<int, 8>{});
-    }
-}
-
 // 16 rows of silu(gate . x) * (up . x) for T tokens. The next block is on its way while one is computed.
 template <typename tile_t, int T>
 static ESIMD_INLINE void glu_rows(const uint8_t * gate, const uint8_t * up, const packed_block * x, simd<uint32_t, MAX_CHUNK> token, int n_blocks,
@@ -251,7 +238,7 @@ static ESIMD_INLINE void shared_glu_rows(const shared_expert & shared, const pac
     const int       n_blocks = shared.gate.n_blocks, n_tokens = shared.n_tokens;
     const uint8_t * gate = shared.gate.tile(0, i);
     const uint8_t * up   = shared.up.tile(0, i);
-    with_lanes(n_tokens, [&](auto lanes) SYCL_ESIMD_FUNCTION {
+    with_constant<MAX_TOKENS>(n_tokens, [&](auto lanes) SYCL_ESIMD_FUNCTION {
         constexpr int T = lanes;
         simd<uint32_t, T>     token(0, 1);
         simd<float, T * ROWS> g = 0.0f, u = 0.0f;
@@ -309,7 +296,7 @@ static sycl::event launch_glu(sycl::queue & q, const expert_tiles & gate, const 
         // the lanes without a pair repeat the first token
         c.token.merge(simd<uint32_t, MAX_CHUNK>((uint32_t) c.token[0]), simd<int, MAX_CHUNK>(0, 1) >= c.n_pairs);
         simd<float, MAX_CHUNK * ROWS> y;
-        with_lanes(c.n_pairs, [&](auto lanes) SYCL_ESIMD_FUNCTION { glu_rows<tile_t, lanes>(gate.tile(c.expert, i), up.tile(c.expert, i), x, c.token, n_blocks, y); });
+        with_constant<MAX_CHUNK>(c.n_pairs, [&](auto lanes) SYCL_ESIMD_FUNCTION { glu_rows<tile_t, lanes>(gate.tile(c.expert, i), up.tile(c.expert, i), x, c.token, n_blocks, y); });
         for (int m = 0; m < c.n_pairs; ++m) {
             packed_halves * to = hidden + (uint32_t) c.pair[m] * hidden_blocks + i / HALVES;
             pack_half(y.template select<ROWS, 1>(m * ROWS), i % HALVES, c.weight[m], to);
@@ -488,7 +475,7 @@ template <typename tile_t> static sycl::event launch_mul_mat(sycl::queue & q, co
     return launch<256>(q, sycl::range<2>((n_tokens + MAX_CHUNK - 1) / MAX_CHUNK, w.n_tiles), [=](sycl::nd_item<2> it) SYCL_ESIMD_FUNCTION {
         const int first = it.get_group(0) * MAX_CHUNK, i = it.get_group(1);
         const int n     = n_tokens - first < MAX_CHUNK ? n_tokens - first : MAX_CHUNK;
-        with_lanes(n, [&](auto lanes) SYCL_ESIMD_FUNCTION {
+        with_constant<MAX_CHUNK>(n, [&](auto lanes) SYCL_ESIMD_FUNCTION {
             constexpr int T = lanes;
             simd<uint32_t, T>     token(first, 1);
             simd<float, T * ROWS> y = 0.0f;

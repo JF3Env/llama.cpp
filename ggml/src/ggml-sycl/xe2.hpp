@@ -22,6 +22,19 @@ template <int N, typename F> static ESIMD_INLINE void repeat(F && f) {
     repeat(f, std::make_integer_sequence<int, N>{});
 }
 
+// f(n) with n from 1 to MAX as an integral constant. The code for small numbers comes first in the kernel.
+template <int MAX, int N = 1, typename F> static ESIMD_INLINE void with_constant(int n, const F & f) {
+    if constexpr (N == MAX) {
+        f(std::integral_constant<int, N>{});
+    } else {
+        if (n == N) {
+            f(std::integral_constant<int, N>{});
+        } else {
+            with_constant<MAX, N + 1>(n, f);
+        }
+    }
+}
+
 // a / b for 0 <= a < 2^20 and 0 < b < 2^20. The GPU has no division of integers, the compiler calls a function for it.
 static ESIMD_INLINE int divide(int a, int b) {
     return (int) ((a + 0.5f) / b);

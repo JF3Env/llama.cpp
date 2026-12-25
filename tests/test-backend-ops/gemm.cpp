@@ -1249,7 +1249,7 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
     // SYCL dense FP32 kernel: a thread takes 256 to 2048 inputs, up to 32 threads share a row
     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
-        for (int64_t n : {1, 4, 7, 8}) {
+        for (int64_t n : {1, 2, 3, 4, 5, 6, 7, 8}) {
             for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{1024, 2048}, {2048, 2048}, {260, 8192}}) {
                 test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
             }
