@@ -7420,6 +7420,8 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
                     ggml_sycl_op_top_k_rows(ctx, dst);
                 } else if (id != nullptr && std::strcmp(id, "ggml_internal_dflash2_conv") == 0) {
                     ggml_sycl_op_dflash2_conv(ctx, dst);
+                } else if (id != nullptr && std::strcmp(id, "ggml_internal_dflash2_selector") == 0) {
+                    ggml_sycl_op_dflash2_selector(ctx, dst);
                 } else {
                     return false;
                 }
@@ -9460,6 +9462,9 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                 }
                 if (std::strcmp(id, "ggml_internal_dflash2_conv") == 0) {
                     return ggml_sycl_internal_dflash2_conv_supported(op);
+                }
+                if (std::strcmp(id, "ggml_internal_dflash2_selector") == 0) {
+                    return ggml_sycl_internal_dflash2_selector_supported(op, device);
                 }
                 return false;
             }

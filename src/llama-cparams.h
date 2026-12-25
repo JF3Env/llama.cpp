@@ -56,6 +56,8 @@ struct llama_cparams {
     bool auto_fop;
     bool fused_dflash2_conv; // the local conv of the DFlash2 drafts as one op
     bool auto_fdc;
+    bool fused_dflash2_selector; // the scores of their candidate pairs as one op
+    bool auto_fds;
     bool fused_kv_rows;      // flash attention over K/V row lists (ggml_flash_attn_ext_rows): per-sequence cells of a unified cache, k-pool selections
     bool auto_fkvr;
     bool no_perf;

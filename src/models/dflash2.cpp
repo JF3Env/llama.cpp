@@ -162,6 +162,19 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     }
     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
 
+    const bool has_softcap = hparams.dflash_softcap_post && hparams.f_final_logit_softcapping > 0.0f;
+    if (g.cparams.fused_dflash2_selector && !has_softcap) {
+        ggml_tensor * args[] = { tokens, candidates, unary, gate, model.dflash_selector_prev, model.dflash_selector_next };
+        ggml_tensor * packed = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd, block_size * n_blocks, 1, 1, args, 6,
+                nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dflash2_selector"));
+        packed->op_params[GGML_INTERNAL_OP_PARAMS] = (int32_t) tokens_per_block;
+        res->add_fused_node({LLM_FUSED_OP_DFLASH2_SELECTOR, packed, (int) g.n_layer - 1});
+        g.cb(packed, "dflash2_lattice", -1);
+        res->t_h_nextn = packed;
+        ggml_build_forward_expand(g.gf, packed);
+        return;
+    }
+
     // Everything below indexes [.., tokens_per_block, n_blocks]: the block
     // position varies fastest, sequences are the outer dimension.
     ggml_tensor * cand_blk  = ggml_reshape_3d(ctx0, candidates, top_k, tokens_per_block, n_blocks);
@@ -195,7 +208,7 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
         }
         ggml_tensor * unary_bcast = ggml_reshape_4d(ctx0, unary_run, top_k, 1, n_pos, n_blocks);
         score = ggml_add(ctx0, score, unary_bcast);
-        if (hparams.dflash_softcap_post && hparams.f_final_logit_softcapping > 0.0f) {
+        if (has_softcap) {
             const float cap = hparams.f_final_logit_softcapping;
             score = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, score, 1.0f / cap)), cap);
         }

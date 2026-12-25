@@ -576,6 +576,59 @@ static sycl::event launch_features(sycl::queue & q, const expert_tiles & w, cons
     });
 }
 
+// The scores of all pairs of a candidate and the one before it: sum over r of next[r] * previous[r] * gate[r], plus the logit of the candidate.
+struct selector {
+    const int32_t * tokens           = nullptr;  // the first one of a block comes before the candidates of position 1
+    const int32_t * candidates       = nullptr;  // [K, n_tokens]
+    const float *   logits           = nullptr;  // [K, n_tokens]
+    const float *   gate             = nullptr;  // [RANK, n_tokens]
+    const uint8_t * previous         = nullptr;  // rows of Q8_0, [RANK, vocabulary]
+    const uint8_t * next             = nullptr;
+    float *         out              = nullptr;  // [width, n_positions, n_blocks]: the candidates, then the scores [K next, K previous], then zeros. The row of the first token is empty.
+    int             width            = 0;
+    int             n_blocks         = 0;
+    int             n_positions      = 0;        // of a block that have a row in the output
+    int             tokens_per_block = 0;
+};
+
+// a team for each position, a thread for each candidate of the position before
+template <int K, int RANK> static sycl::event launch_selector(sycl::queue & q, const selector & s) {
+    constexpr int WORDS = ggml_sycl_heads::Q8_0_WORDS<RANK> / 2, USED = K + K * K;
+    return launch<256>(q, sycl::nd_range<3>({ (size_t) s.n_blocks, (size_t) s.n_positions, K }, { 1, 1, K }), [=](sycl::nd_item<3> it) SYCL_ESIMD_FUNCTION {
+        const int block = it.get_group(0), position = it.get_group(1), member = it.get_local_id(2), first = block * s.tokens_per_block, token = first + position;
+        float *   row   = s.out + (size_t) (block * s.n_positions + position) * s.width;
+#pragma unroll 1
+        for (int at = (position > 0 ? USED : 0) + member * 16; at < s.width; at += K * 16) {
+            block_store<float, 16>(row + at, simd<float, 16>(0.0f));
+        }
+        if (position == 0) {
+            return;
+        }
+        const auto read_row = [&](const uint8_t * table, int id) SYCL_ESIMD_FUNCTION { return load<uint32_t, WORDS>(table + (size_t) id * WORDS * 4); };
+
+        simd<int32_t, K>    ids    = block_load<int32_t, K>(s.candidates + token * K);
+        simd<int32_t, 1>    before = block_load<int32_t, 1>(position > 1 ? s.candidates + (token - 1) * K + member : s.tokens + first);
+        simd<float, RANK>   gate   = load<float, RANK>(s.gate + token * RANK);
+        simd<float, K>      scores = block_load<float, K>(s.logits + token * K);
+        simd<uint32_t, K * WORDS> rows;
+        simd<uint32_t, WORDS>     mine = read_row(s.previous, before[0]);
+        repeat<K>([&](auto value) SYCL_ESIMD_FUNCTION {
+            constexpr int I = value;
+            rows.template select<WORDS, 1>(I * WORDS) = read_row(s.next, ids[I]);
+        });
+        gate *= ggml_sycl_heads::from_q8_0<RANK>(mine);
+        repeat<K>([&](auto value) SYCL_ESIMD_FUNCTION {
+            constexpr int     I        = value;
+            simd<float, RANK> products = ggml_sycl_heads::from_q8_0<RANK>(rows.template select<WORDS, 1>(I * WORDS)) * gate;
+            scores[I] += reduce<float>(products, std::plus<>{});
+        });
+        if (member == 0) {
+            block_store<float, K>(row, convert<float>(ids));
+        }
+        block_store<float, K>(row + K + member * K, scores);
+    });
+}
+
 }  // namespace ggml_sycl_dflash
 
 #endif  // GGML_SYCL_DFLASH_KERNELS_HPP

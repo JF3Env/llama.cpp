@@ -3,9 +3,12 @@
 
 #include "common.hpp"
 
-// The convolution over neighbour tokens in the DFlash-2 drafters, an internal op
+// The internal ops of the DFlash-2 drafters: the convolution over neighbour tokens, and the scores of all pairs of a candidate and the one before it
 bool ggml_sycl_internal_dflash2_conv_supported(const ggml_tensor * op);
 void ggml_sycl_op_dflash2_conv(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
+
+bool ggml_sycl_internal_dflash2_selector_supported(const ggml_tensor * op, int device);
+void ggml_sycl_op_dflash2_selector(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 
 // The layers of a DFlash-2 drafter in few launches (dflash-kernels.hpp). Each of these runs of nodes is one fusion:
 //

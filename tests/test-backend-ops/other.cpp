@@ -3538,6 +3538,89 @@ struct test_dflash2_conv : public test_case {
     }
 };
 
+// the scores of all pairs of a candidate and the one before it (DFlash2 drafts) as one op, against the graph of single ops
+struct test_dflash2_selector : public test_case {
+    const int64_t   top_k;
+    const int64_t   rank;
+    const int64_t   n_positions;
+    const int64_t   tokens_per_block;
+    const int64_t   n_blocks;
+    const ggml_type type;  // of the tables
+
+    static constexpr int64_t N_VOCAB = 1000, N_EMBD = 2048;
+
+    std::string op_desc(ggml_tensor *) override { return "DFLASH2_SELECTOR"; }
+
+    std::string vars() override { return VARS_TO_STR6(top_k, rank, n_positions, tokens_per_block, n_blocks, type); }
+
+    bool run_whole_graph() override { return true; }
+
+    double err(const float * a, const float * b, size_t n) override {
+        return std::max(nmse(a, b + n/2, n/2), nmse(a + n/2, b, n/2));
+    }
+
+    test_dflash2_selector(int64_t top_k = 16, int64_t rank = 256, int64_t n_positions = 8, int64_t tokens_per_block = 8, int64_t n_blocks = 1, ggml_type type = GGML_TYPE_Q8_0)
+        : top_k(top_k), rank(rank), n_positions(n_positions), tokens_per_block(tokens_per_block), n_blocks(n_blocks), type(type) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_tokens = tokens_per_block*n_blocks;
+
+        ggml_tensor * tokens     = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens);
+        ggml_tensor * candidates = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, top_k, n_tokens);
+        ggml_tensor * logits     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, top_k, n_tokens);
+        ggml_tensor * gate       = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rank, n_tokens);
+        ggml_tensor * e_previous = ggml_new_tensor_2d(ctx, type, rank, N_VOCAB);
+        ggml_tensor * e_next     = ggml_new_tensor_2d(ctx, type, rank, N_VOCAB);
+
+        ggml_tensor * args[] = { tokens, candidates, logits, gate, e_previous, e_next };
+        ggml_tensor * fused = ggml_custom_4d(ctx, GGML_TYPE_F32, N_EMBD, n_positions*n_blocks, 1, 1, args, 6, nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dflash2_selector"));
+        fused->op_params[GGML_INTERNAL_OP_PARAMS] = (int32_t) tokens_per_block;
+        ggml_set_name(fused, "fused");
+
+        ggml_tensor * plain = nullptr;
+        const auto add_row = [&](ggml_tensor * row) {
+            plain = plain ? ggml_concat(ctx, plain, row, 1) : row;
+        };
+        for (int64_t b = 0; b < n_blocks; ++b) {
+            add_row(ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N_EMBD, 1), 0.0f));
+            for (int64_t pos = 1; pos < n_positions; ++pos) {
+                const int64_t t = b*tokens_per_block + pos;
+                const auto row_of = [&](ggml_tensor * x, int64_t i) {
+                    return ggml_view_1d(ctx, x, x->ne[0], i*x->nb[1]);
+                };
+                ggml_tensor * before   = pos > 1 ? row_of(candidates, t - 1) : ggml_view_1d(ctx, tokens, 1, (t - 1)*tokens->nb[0]);
+                ggml_tensor * previous = ggml_mul(ctx, ggml_get_rows(ctx, e_previous, before), row_of(gate, t));
+                ggml_tensor * score    = ggml_mul_mat(ctx, ggml_get_rows(ctx, e_next, row_of(candidates, t)), previous);
+                if (pos == 1) {
+                    score = ggml_repeat_4d(ctx, score, top_k, top_k, 1, 1);
+                }
+                score = ggml_cont_1d(ctx, ggml_add(ctx, score, row_of(logits, t)), top_k*top_k);
+                ggml_tensor * row = ggml_concat(ctx, ggml_cast(ctx, row_of(candidates, t), GGML_TYPE_F32), score, 0);
+                add_row(ggml_pad(ctx, row, N_EMBD - top_k*(top_k + 1), 0, 0, 0));
+            }
+        }
+
+        ggml_tensor * out = ggml_concat(ctx, fused, plain, 1);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32 && t->op == GGML_OP_NONE && t->view_src == nullptr) {
+                std::vector<int32_t> ids(ggml_nelements(t));
+                for (int32_t & id : ids) {
+                    id = rand() % N_VOCAB;
+                }
+                ggml_backend_tensor_set(t, ids.data(), 0, ggml_nbytes(t));
+            } else if (t->op == GGML_OP_NONE && t->view_src == nullptr) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_SOLVE_TRI
 struct test_solve_tri : public test_case {
     const ggml_type              type;
@@ -5035,6 +5118,12 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         test_cases.emplace_back(new test_dflash2_conv(64, 8, 4, 2, 2, side)); // more taps than tokens in a block
         test_cases.emplace_back(new test_dflash2_conv(90, 5, 3, 4, 2, side));
     }
+
+    for (int64_t n_positions : { 1, 2, 5, 8 }) {
+        test_cases.emplace_back(new test_dflash2_selector(16, 256, n_positions, n_positions));
+    }
+    test_cases.emplace_back(new test_dflash2_selector(16, 256, 4, 6, 2));
+    test_cases.emplace_back(new test_dflash2_selector(8, 64, 4, 4, 1, GGML_TYPE_F32));
 
     test_cases.emplace_back(new test_sleep(0));
     test_cases.emplace_back(new test_sleep(10, GGML_TYPE_F16, { 128, 4, 2, 2 }));

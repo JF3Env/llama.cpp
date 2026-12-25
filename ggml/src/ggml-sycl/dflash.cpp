@@ -304,6 +304,34 @@ template <typename T> static T * data_of(const ggml_tensor * t) {
     return static_cast<T *>(t->data);
 }
 
+static constexpr int SELECTOR_K = 16, SELECTOR_RANK = 256;
+
+bool ggml_sycl_internal_dflash2_selector_supported(const ggml_tensor * op, int device) {
+    const ggml_tensor * tokens = op->src[0], * candidates = op->src[1], * logits = op->src[2], * gate = op->src[3], * previous = op->src[4], * next = op->src[5];
+    const int64_t       n_tokens = ggml_nelements(tokens), n_blocks = n_tokens / ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS), n_used = SELECTOR_K + SELECTOR_K * SELECTOR_K;
+    const auto          is_table = [](const ggml_tensor * t) { return t->type == GGML_TYPE_Q8_0 && t->ne[0] == SELECTOR_RANK && ggml_is_contiguous(t) && ggml_nrows(t) == t->ne[1] && (uintptr_t) t->data % 8 == 0; };
+    return g_ggml_sycl_enable_esimd && ggml_sycl_xmx_enabled(device) && tokens->type == GGML_TYPE_I32 && ggml_is_contiguous(tokens) && candidates->type == GGML_TYPE_I32 && ggml_is_contiguous(candidates) && candidates->ne[0] == SELECTOR_K &&
+           is_dense(logits, SELECTOR_K, n_tokens) && is_dense(gate, SELECTOR_RANK, n_tokens) && is_table(previous) && is_table(next) && is_dense(op, op->ne[0], op->ne[1]) && op->ne[1] % n_blocks == 0 && op->ne[0] >= n_used &&
+           (op->ne[0] - n_used) % 16 == 0;
+}
+
+void ggml_sycl_op_dflash2_selector(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/6);
+    selector s;
+    s.tokens           = data_of<const int32_t>(dst->src[0]);
+    s.candidates       = data_of<const int32_t>(dst->src[1]);
+    s.logits           = data_of<const float>(dst->src[2]);
+    s.gate             = data_of<const float>(dst->src[3]);
+    s.previous         = data_of<const uint8_t>(dst->src[4]);
+    s.next             = data_of<const uint8_t>(dst->src[5]);
+    s.out              = data_of<float>(dst);
+    s.width            = dst->ne[0];
+    s.tokens_per_block = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS);
+    s.n_blocks         = ggml_nelements(dst->src[0]) / s.tokens_per_block;
+    s.n_positions      = dst->ne[1] / s.n_blocks;
+    launch_selector<SELECTOR_K, SELECTOR_RANK>(*ctx.stream(), s);
+}
+
 static bool is_matrix(const ggml_backend_sycl_context & ctx, const ggml_tensor * mul_mat, int64_t n_inputs, int64_t n_rows) {
     const ggml_tensor * w = mul_mat->src[0];
     return has_tile_type(w->type) && w->ne[0] == n_inputs && w->ne[1] == n_rows && n_rows % ROWS == 0 && ggml_nrows(w) == n_rows && ggml_get_src_scale(mul_mat, 0) == nullptr && ggml_get_src_scale(mul_mat, 1) == nullptr &&
@@ -504,6 +532,14 @@ int ggml_sycl_try_fuse_dflash(ggml_backend_sycl_context & ctx, const ggml_cgraph
 }
 
 #else
+
+bool ggml_sycl_internal_dflash2_selector_supported(const ggml_tensor *, int) {
+    return false;
+}
+
+void ggml_sycl_op_dflash2_selector(ggml_backend_sycl_context &, ggml_tensor *) {
+    GGML_ABORT("not supported");
+}
 
 int ggml_sycl_match_dflash(const ggml_backend_sycl_context &, const ggml_cgraph *, int) {
     return 0;

@@ -59,6 +59,7 @@ enum llm_fused_op {
     LLM_FUSED_OP_CONV_2D_DW,
     LLM_FUSED_OP_OUT_PROD,
     LLM_FUSED_OP_DFLASH2_CONV,
+    LLM_FUSED_OP_DFLASH2_SELECTOR,
 };
 
 enum llm_ffn_op_type : int {

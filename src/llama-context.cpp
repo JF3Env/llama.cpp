@@ -186,6 +186,12 @@ static const llm_fused_op_probe llm_fused_op_dflash2_conv_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_dflash2_selector_probe = {
+    /*.op               =*/ LLM_FUSED_OP_DFLASH2_SELECTOR,
+    /*.name             =*/ "fused DFlash2 selector",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -395,6 +401,9 @@ llama_context::llama_context(
     // only the drafts with a local conv use it, skip the probe for the other models
     cparams.fused_dflash2_conv = true;
     cparams.auto_fdc           = hparams.dflash_conv_kernel_size > 0;
+
+    cparams.fused_dflash2_selector = true;
+    cparams.auto_fds               = hparams.dflash_selector_rank > 0;
 
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
@@ -874,6 +883,11 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
     if (cparams.auto_fdc) {
         resolve(llm_fused_op_dflash2_conv_probe, cparams.fused_dflash2_conv);
         cparams.auto_fdc = false;
+    }
+
+    if (cparams.auto_fds) {
+        resolve(llm_fused_op_dflash2_selector_probe, cparams.fused_dflash2_selector);
+        cparams.auto_fds = false;
     }
 
     return fa_auto_disabled;
