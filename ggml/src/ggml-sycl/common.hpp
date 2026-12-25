@@ -368,6 +368,8 @@ struct optimize_feature {
     bool reorder=false;
     bool onednn_optimized_gemm=false;
     bool tiles=false; // the layout of tiles.hpp
+    bool plain=false; // a graph uses the weight in a way that needs the layout of the file
+    bool no_tiles=false; // the same, but `reorder` is allowed
 };
 
 struct sycl_device_info {

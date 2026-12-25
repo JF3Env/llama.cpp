@@ -16,7 +16,7 @@ bool ggml_sycl_can_be_tiles(const ggml_backend_sycl_context & ctx, const ggml_te
     }
     const auto * extra    = static_cast<const ggml_tensor_extra_gpu *>(w->extra);
     const bool   has_rest = w->type == GGML_TYPE_Q8_0 && w->ne[2] == 1 && w->ne[1] % ROWS == REST;
-    return extra != nullptr && !extra->optimized_feature.reorder && w->buffer->buft == ggml_backend_sycl_buffer_type(ctx.device) && ggml_is_contiguous(w) && w->ne[0] % QK_K == 0 &&
+    return extra != nullptr && !extra->optimized_feature.reorder && !extra->optimized_feature.no_tiles && w->buffer->buft == ggml_backend_sycl_buffer_type(ctx.device) && ggml_is_contiguous(w) && w->ne[0] % QK_K == 0 &&
            (w->ne[1] % ROWS == 0 || has_rest) && w->ne[3] == 1 && (uintptr_t) w->data % 8 == 0;
 }
 
@@ -26,27 +26,32 @@ static bool can_be_expert_tiles(ggml_backend_sycl_context & ctx, const ggml_tens
            3 * (w->ne[2] + 1) * sizeof(uint32_t) <= ctx.stream()->get_device().get_info<sycl::info::device::local_mem_size>());
 }
 
+void ggml_sycl_to_tiles(sycl::queue & q, const ggml_tensor * w) {
+    with_tile_type(w->type, [&](auto tag) {
+        using block_q_t      = typename decltype(tag)::block_t;
+        const size_t n_rows  = ggml_nrows(w), n_blocks = w->nb[1] / sizeof(block_q_t);
+        const size_t n_copy  = std::min(n_rows, std::max<size_t>(1, (32 << 20) / (ROWS * w->nb[1])) * ROWS);
+        block_q_t *  data    = static_cast<block_q_t *>(w->data);
+        block_q_t *  copy    = static_cast<block_q_t *>(ggml_sycl_malloc_device(n_copy * w->nb[1], q));
+        GGML_ASSERT(copy != nullptr && "no memory to change the layout of a weight");
+
+        for (size_t row = 0; row < n_rows; row += n_copy) {
+            const size_t n = std::min(n_copy, n_rows - row);
+            q.copy<block_q_t>(data + row * n_blocks, copy, n * n_blocks);
+            launch_to_tiles(q, copy, data + row * n_blocks, n, n_blocks);
+        }
+        q.wait();
+        ggml_sycl_free_device(copy, q);
+    });
+}
+
 void ggml_sycl_make_tiles(ggml_backend_sycl_context & ctx, const ggml_tensor * w) {
     if (ggml_sycl_is_in_tiles(w)) {
         return;
     }
     // a recording would convert the weight again at each replay
     GGML_ASSERT(ctx.stream()->ext_oneapi_get_state() != sycl::ext::oneapi::experimental::queue_state::recording);
-    const auto convert = [&](auto tag) {
-        using block_q_t       = typename decltype(tag)::block_t;
-        sycl::queue & q       = *ctx.stream();
-        const size_t  n_rows  = ggml_nrows(w), n_blocks = w->nb[1] / sizeof(block_q_t);
-        const size_t  n_copy  = std::min(n_rows, std::max<size_t>(1, (32 << 20) / (ROWS * w->nb[1])) * ROWS);
-        block_q_t *   data    = static_cast<block_q_t *>(w->data);
-
-        ggml_sycl_pool_alloc<block_q_t> copy(ctx.pool(), n_copy * n_blocks);
-        for (size_t row = 0; row < n_rows; row += n_copy) {
-            const size_t n = std::min(n_copy, n_rows - row);
-            q.copy<block_q_t>(data + row * n_blocks, copy.get(), n * n_blocks);
-            launch_to_tiles(q, copy.get(), data + row * n_blocks, n, n_blocks);
-        }
-    };
-    with_tile_type(w->type, convert);
+    ggml_sycl_to_tiles(*ctx.stream(), w);
     static_cast<ggml_tensor_extra_gpu *>(w->extra)->optimized_feature.tiles = true;
     ++g_ggml_sycl_layout_changes;
 }
@@ -446,6 +451,10 @@ void ggml_sycl_mul_mat_tiles(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
 
 bool ggml_sycl_can_be_tiles(const ggml_backend_sycl_context &, const ggml_tensor *) {
     return false;
+}
+
+void ggml_sycl_to_tiles(sycl::queue &, const ggml_tensor *) {
+    GGML_ABORT("no kernels for tiles");
 }
 
 void ggml_sycl_make_tiles(ggml_backend_sycl_context &, const ggml_tensor *) {

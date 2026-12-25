@@ -1,6 +1,4 @@
-// Backends can keep the launches of a graph and run them again (command graphs of SYCL, CUDA graphs). These tests compute a graph
-// until its launches are kept, then change something that the graph itself does not show: another graph uses the same weight, or
-// needs more memory in the backend, a weight is freed and another one gets its address, or a weight gets new data. Each run must still be right.
+// Backends can keep the launches of a graph and run them again (command graphs of SYCL, CUDA graphs). These tests compute a graph until its launches are kept, then change something that the graph itself does not show: another graph uses the same weight, or needs more memory in the backend, a weight is freed and another one gets its address, or a weight gets new data. Each run must still be right.
 
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -37,6 +35,15 @@ static std::vector<float> random_floats(std::mt19937 & rng, size_t n) {
     return data;
 }
 
+static bool is_near(const float * a, const float * expected, size_t n) {
+    double error = 0.0, size = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        error += (double) (a[i] - expected[i]) * (a[i] - expected[i]);
+        size  += (double) expected[i] * expected[i];
+    }
+    return error <= 1e-3 * size;  // false for a NaN
+}
+
 static ggml_context_ptr new_context() {
     return ggml_context_ptr(ggml_init({ 64 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true }));
 }
@@ -57,7 +64,8 @@ struct weight {
         fill(n_in + n_out);
     }
 
-    void fill(uint32_t seed) {
+    // n_parts: how many calls bring the data
+    void fill(uint32_t seed, size_t n_parts = 1) {
         const ggml_tensor *      t = on[CPU];
         std::mt19937             rng(seed);
         const std::vector<float> data = random_floats(rng, ggml_nelements(t));
@@ -65,8 +73,20 @@ struct weight {
         std::vector<uint8_t>     packed(ggml_nbytes(t));
         ggml_quantize_chunk(t->type, data.data(), packed.data(), 0, ggml_nrows(t), t->ne[0], importance.data());
         for (const side s : { DEVICE, CPU }) {
-            ggml_backend_tensor_set(on[s], packed.data(), 0, packed.size());
+            const size_t row = ggml_row_size(t->type, t->ne[0]), part = ggml_nrows(t) / n_parts * row;
+            for (size_t offset = 0; offset < packed.size(); offset += part) {
+                ggml_backend_tensor_set(on[s], packed.data() + offset, offset, part);
+            }
         }
+    }
+
+    bool reads_back() const {
+        std::vector<uint8_t> data[2];
+        for (const side s : { DEVICE, CPU }) {
+            data[s].resize(ggml_nbytes(on[s]));
+            ggml_backend_tensor_get(on[s], data[s].data(), 0, data[s].size());
+        }
+        return data[DEVICE] == data[CPU];
     }
 };
 
@@ -161,15 +181,7 @@ struct graph {
         if (out[DEVICE]->type != GGML_TYPE_F32) {
             return data[DEVICE] == data[CPU];
         }
-        const auto * a     = reinterpret_cast<const float *>(data[DEVICE].data());
-        const auto * e     = reinterpret_cast<const float *>(data[CPU].data());
-        double       error = 0.0;
-        double       size  = 0.0;
-        for (int64_t i = 0; i < ggml_nelements(out[CPU]); ++i) {
-            error += (double) (a[i] - e[i]) * (a[i] - e[i]);
-            size  += (double) e[i] * e[i];
-        }
-        return error <= 1e-3 * size;  // false for a NaN
+        return is_near(reinterpret_cast<const float *>(data[DEVICE].data()), reinterpret_cast<const float *>(data[CPU].data()), ggml_nelements(out[CPU]));
     }
 
     // name: of the graph in the message about a wrong run
@@ -242,6 +254,92 @@ static result test_new_data_in_a_weight(const backends & b, ggml_type type, bool
         }
     }
     return OK;
+}
+
+// A backend that changes the layout of a weight must still give back the data that it got, and take new data in parts.
+static result test_data_of_a_weight(const backends & b, ggml_type type, bool experts) {
+    weight_with_graphs g(b, type, experts);
+    if (!g.supported()) {
+        return NOT_SUPPORTED;
+    }
+    if (!g.few.run("few") || !g.w.reads_back() || !g.few.run("few after the data was read")) {
+        return FAIL;
+    }
+    g.w.fill(1, 2);
+    return g.few.run("few") && g.many.run("many") && g.w.reads_back() ? OK : FAIL;
+}
+
+// Other graphs that read or write a weight know only the layout of the file.
+static result test_weight_in_other_ops(const backends & b, ggml_type type) {
+    weight_with_graphs g(b, type, false);
+    weight             other(b, type, 512, 256);
+    graph              half(b, [&](ggml_context * ctx, graph::inputs & in) {
+        ggml_tensor * w = g.w.on[in.on];
+        return ggml_mul_mat(ctx, ggml_view_2d(ctx, w, w->ne[0], w->ne[1] / 2, w->nb[1], w->nb[1] * w->ne[1] / 2), in.floats(512, 4));
+    });
+    graph write(b, [&](ggml_context * ctx, graph::inputs & in) { return ggml_cpy(ctx, other.on[in.on], g.w.on[in.on]); });
+    if (!g.supported() || !half.supported || !write.supported) {
+        return NOT_SUPPORTED;
+    }
+    other.fill(1);
+    return g.few.run("few") && write.run("write") && g.few.run("few after the write") && half.run("half") && g.few.run("few after the half") ? OK : FAIL;
+}
+
+// up, gate and down of a MoE block can get a layout of their own.
+static result test_weights_of_a_moe_block(const backends & b, ggml_type type) {
+    constexpr int n_used = 1, n_tokens = 16;
+    weight        up(b, type, 512, 256), gate(b, type, 512, 256), down(b, type, 256, 512);
+    graph         block(b, [&](ggml_context * ctx, graph::inputs & in) {
+        ggml_tensor * x   = in.floats(512, 1, n_tokens);
+        ggml_tensor * ids = in.picks(n_used, n_tokens, 1);
+        ggml_tensor * u   = ggml_mul_mat_id(ctx, up.on[in.on], x, ids);
+        ggml_tensor * g   = ggml_mul_mat_id(ctx, gate.on[in.on], x, ids);
+        return ggml_mul_mat_id(ctx, down.on[in.on], ggml_swiglu_split(ctx, g, u), ids);
+    });
+    graph rows(b, [&](ggml_context * ctx, graph::inputs & in) { return ggml_get_rows(ctx, up.on[in.on], in.picks(4, 1, 256)); });
+    graph planes(b, [&](ggml_context * ctx, graph::inputs & in) { return ggml_mul_mat(ctx, gate.on[in.on], in.floats(512, 4, 2)); });
+    if (!block.supported || !rows.supported || !planes.supported) {
+        return NOT_SUPPORTED;
+    }
+    return block.run("block") && down.reads_back() && block.run("block after the data was read") && rows.run("rows") && planes.run("planes") && block.run("block at the end") ? OK : FAIL;
+}
+
+// graph_optimize can move products with the same inputs together, but not over a node that writes one of the matrices.
+static result test_weight_written_between_products(const backends & b, ggml_type type) {
+    weight                  w1(b, type, 512, 256), w2(b, type, 512, 256), other(b, type, 512, 256);
+    std::vector<float>      result[2];
+    ggml_backend_ptr        cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+    other.fill(1);
+    for (const side s : { DEVICE, CPU }) {
+        ggml_context_ptr ctx = new_context();
+        ggml_tensor *    x   = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 512, 4);
+        ggml_tensor *    y1  = ggml_mul_mat(ctx.get(), w1.on[s], x);
+        ggml_tensor *    y2  = ggml_mul_mat(ctx.get(), w2.on[s], x);
+        ggml_cgraph *    gf  = ggml_new_graph(ctx.get());
+        ggml_set_input(x);
+        ggml_set_output(y1);
+        ggml_set_output(y2);
+        for (ggml_tensor * node : { y1, ggml_cpy(ctx.get(), other.on[s], w2.on[s]), y2 }) {
+            ggml_build_forward_expand(gf, node);
+        }
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            if (!ggml_backend_supports_op(b.on[s].get(), ggml_graph_node(gf, i))) {
+                return NOT_SUPPORTED;
+            }
+        }
+        std::vector<ggml_backend_t> backends = { b.on[s].get() };
+        if (s == DEVICE) {
+            backends.push_back(cpu.get());
+        }
+        ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends.data(), nullptr, backends.size(), 64, false, true));
+        ggml_backend_sched_alloc_graph(sched.get(), gf);
+        std::mt19937 rng(0);
+        ggml_backend_tensor_set(x, random_floats(rng, ggml_nelements(x)).data(), 0, ggml_nbytes(x));
+        ggml_backend_sched_graph_compute(sched.get(), gf);
+        result[s].resize(ggml_nelements(y2));
+        ggml_backend_tensor_get(y2, result[s].data(), 0, ggml_nbytes(y2));
+    }
+    return is_near(result[DEVICE].data(), result[CPU].data(), result[CPU].size()) ? OK : FAIL;
 }
 
 // The best output for a row of the output matrix is this row. A backend can keep a sketch of the matrix to find it.
@@ -354,7 +452,11 @@ static bool test_device(ggml_backend_dev_t dev) {
                       test_weight_of_two_graphs(b, type, experts, many_first));
             }
             check(std::string("new data in a weight, ") + ggml_type_name(type) + (experts ? ", experts" : ""), test_new_data_in_a_weight(b, type, experts));
+            check(std::string("data of a weight, ") + ggml_type_name(type) + (experts ? ", experts" : ""), test_data_of_a_weight(b, type, experts));
         }
+        check(std::string("weight in other ops, ") + ggml_type_name(type), test_weight_in_other_ops(b, type));
+        check(std::string("weight written between products, ") + ggml_type_name(type), test_weight_written_between_products(b, type));
+        check(std::string("weights of a MoE block, ") + ggml_type_name(type), test_weights_of_a_moe_block(b, type));
     }
     check("new data in the output matrix", test_new_data_in_the_output_matrix(b));
     check("memory of a larger graph", test_memory_of_a_larger_graph(b));
