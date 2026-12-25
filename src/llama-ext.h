@@ -56,8 +56,7 @@ LLAMA_API bool llama_set_embeddings_layer_inp_attn(struct llama_context * ctx, b
 // Returns false if the output layer of the model is more than one matrix product.
 LLAMA_API bool llama_set_logits_on_demand(struct llama_context * ctx, bool value);
 
-// The logits of all tokens for the ith output. A backend sampler leaves most of them on the device, then they are computed
-// again, which costs about as much as the output layer. Returns NULL if they are not available.
+// The logits of all tokens for the ith output. A backend sampler leaves most of them on the device, then they are computed again, which costs about as much as the output layer. Returns NULL if they are not available.
 LLAMA_API const float * llama_get_all_logits_ith(struct llama_context * ctx, int32_t i);
 
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.

@@ -102,8 +102,7 @@ public:
     // The graph of the last layout update has stored the keys of its new pools.
     void kpool_layout_done();
 
-    // The pooled keys of a layer, [indexer_head_size, kpool_n_slots(), n_stream]. A complete pool takes a free slot of its
-    // stream and keeps it until an edit removes or regroups the pool.
+    // The pooled keys of a layer, [indexer_head_size, kpool_n_slots(), n_stream]. A complete pool takes a free slot of its stream and keeps it until an edit removes or regroups the pool.
     // They are not part of the saved state: a restored sequence is pooled again from its per-token rows.
     ggml_tensor * get_kpool_keys(int32_t il) const;
 

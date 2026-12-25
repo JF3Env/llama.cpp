@@ -1171,8 +1171,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         q = build_rope(q, inp_pos, il);
         cb(q, "indexer_q", il);
 
-        // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
-        // which is the lightning indexer with every head weight set to that scale
+        // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim), which is the lightning indexer with every head weight set to that scale
         if (!qsa_idx_weights || qsa_idx_weights->ne[0] != n_idx_h || qsa_idx_weights->ne[1] != n_tokens) {
             qsa_idx_weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
         }

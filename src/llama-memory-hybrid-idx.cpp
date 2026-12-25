@@ -856,13 +856,10 @@ llama_memory_hybrid_idx_context::kpool_access llama_memory_hybrid_idx_context::g
 
 // Pool cache lifecycle:
 // 1. cpy_k writes each token's row (key | gate, or key) into the idx cache.
-// 2. The layout update gives each pool that the ubatch completes a slot and lists it as new, during decode that's one pool
-//    every kpool tokens, zero elsewise.
+// 2. The layout update gives each pool that the ubatch completes a slot and lists it as new, during decode that's one pool every kpool tokens, zero otherwise.
 // 3. The graph pools only the new pools and set_rows each result into its slot.
-// 4. The indexer reads the keys of all pools, fresh ones just written, older ones from whatever batch last wrote them:
-//    in place when the pools are the first slots, else gathered in one get_rows via pool_slots.
-// A seq_* edit regroups the pools from the edited position on, so these give back their slots and are new again:
-// the next ubatch rebuilds them from the still-valid per-token rows.
+// 4. The indexer reads the keys of all pools, fresh ones just written, older ones from whatever batch last wrote them: in place when the pools are the first slots, else gathered in one get_rows via pool_slots.
+// A seq_* edit regroups the pools from the edited position on, so these give back their slots and are new again: the next ubatch rebuilds them from the still-valid per-token rows.
 // The keys of free slots are never cleared, a slot is only ever read through the current grouping.
 llama_memory_hybrid_idx_context::kpool_state llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & ubatch) const {
     const auto & lay = mem->kpool_layout_get();
@@ -873,8 +870,7 @@ llama_memory_hybrid_idx_context::kpool_state llama_memory_hybrid_idx_context::kp
         st.n_pool += (uint32_t) lay.seqs[ubatch.seq_id_unq[i]].pools.size();
     }
 
-    // a ubatch touches at most t_s/kpool + 1 pools per sequence, pad to that bound so the graph keeps its shape
-    // as the count moves; reserve sizes the list for every pool the cache can hold, so never pad past it
+    // a ubatch touches at most t_s/kpool + 1 pools per sequence, pad to that bound so the graph keeps its shape as the count moves; reserve sizes the list for every pool the cache can hold, so never pad past it
     const uint32_t n_new = (uint32_t) lay.new_pools.size();
     const uint32_t bound = ubatch.n_tokens/mem->get_kpool() + ubatch.n_seqs_unq;
     st.n_new = std::max({n_new, 1u, std::min({bound, mem->kpool_n_max(), n_new + lay.n_slots_free()})});
