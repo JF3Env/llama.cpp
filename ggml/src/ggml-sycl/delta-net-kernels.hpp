@@ -255,6 +255,8 @@ template <int T> static sycl::event launch_delta_net(sycl::queue & queue, const 
             z.template select<ROWS, 1>(t * ROWS) = block_load<float, ROWS>(net.z + (t < net.n_tokens ? t : net.n_tokens - 1) * net.z_stride + first_row);
         }
 
+        // A barrier does not wait for loads from the global memory. This store does: s needs all pending keys.
+        slm_block_store<float, 1>((local::OUT + member) * sizeof(float), s.template select<1, 1>(0));
         barrier();
 
         // the team has read all that it shares with the other group of the head
