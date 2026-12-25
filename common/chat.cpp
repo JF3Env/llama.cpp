@@ -1227,6 +1227,28 @@ common_reasoning_format common_reasoning_format_from_name(const std::string & fo
 
 static_assert(COMMON_CHAT_MARK_INPUT == jinja::MARK_INPUT, "bit 0 must be the jinja input mark");
 
+// templates can build a tag from the role: '<|' + message.role + '|>'
+// a role that is a plain word cannot contain a special token, so it counts as text of the template
+static void chat_unmark_roles(const jinja::value & messages) {
+    if (!jinja::is_val<jinja::value_array>(messages)) {
+        return;
+    }
+    for (const auto & message : messages->as_array()) {
+        if (!jinja::is_val<jinja::value_object>(message)) {
+            continue;
+        }
+        jinja::value       none = jinja::mk_val<jinja::value_undefined>();
+        const jinja::value role = message->at("role", none);
+        if (!jinja::is_val<jinja::value_string>(role)) {
+            continue;
+        }
+        const std::string text = role->as_string().str();
+        if (std::all_of(text.begin(), text.end(), [](unsigned char c) { return std::isalnum(c) || c == '_'; })) {
+            jinja::value_mark_input(role, 0);
+        }
+    }
+}
+
 // distinct texts of the media_marker parts
 // the caller must use a marker that user text cannot contain, e.g. a random string for each request
 static std::vector<std::string> chat_collect_media_markers(const std::vector<common_chat_msg> & msgs) {
@@ -1336,6 +1358,7 @@ common_chat_prompt common_chat_template_direct_apply_impl(
     }
 
     jinja::global_from_json(ctx, inp, inputs.mark_input);
+    chat_unmark_roles(ctx.get_val("messages"));
     if (!inputs.media_markers.empty()) {
         chat_mark_media(ctx.get_val("messages"), inputs.media_markers);
     }
@@ -1350,8 +1373,8 @@ common_chat_prompt common_chat_template_direct_apply_impl(
     auto parts = jinja::runtime::gather_string_parts(results);
 
     common_chat_prompt result;
-    for (auto & part : parts->val_str.parts) {
-        result.parts.push_back({std::move(part.val), part.mark});
+    for (const auto & part : parts->val_str.parts) {
+        result.append(part.val, part.mark);
     }
 
     // TODO: improve this later
