@@ -1067,7 +1067,7 @@ Tier 1 (B70 SYCL): lossless, highest leverage on current `8.78 ms/tok` PTI hot b
 468. `CAND-922` Looked-up text behind a full drafted block, only after a match of at least 8 tokens (`BIB-483`).
 469. `CAND-923` No selection in the sparse attention while all blocks fit (`BIB-484`).
 470. `CAND-924` Output head in tiles, then a bounded two-stage head for greedy requests (`BIB-484`). Replaced by `CAND-927`.
-471. `CAND-925` Router matrix in BF16, bit-exact for both target files (`BIB-484`).
+471. `CAND-925` Router matrix in BF16, bit-exact for both target files (`BIB-484`). **Update (2026-12-25):** built together with `CAND-961`, no gain in the model, not merged (`BIB-499`, section 6).
 472. `CAND-926` Next dense matrix loaded into the L2 cache by kernels that leave the memory bus idle (`BIB-485`).
 473. `CAND-927` Output head of the target in two stages with a certificate, for greedy requests and top-k (`BIB-486`).
 474. `CAND-928` The same sketch for the drafter over all tokens, with the 16 strongest inputs multiplied exactly and no certificate (`BIB-486`).
@@ -1103,7 +1103,7 @@ Tier 1 (B70 SYCL): lossless, highest leverage on current `8.78 ms/tok` PTI hot b
 504. `CAND-958` The selector of the drafter in one launch (`BIB-498`).
 505. `CAND-959` The rotation in front of the output search with 16 threads for each token (`BIB-498`).
 506. `CAND-960` The layers of the drafter in 7 instead of 15 launches, and the features copied in one launch (`BIB-498`).
-507. `CAND-961` The launch that chooses the experts loads the matrices of the shared expert into the L2 cache (`BIB-499`).
+507. `CAND-961` The launch that chooses the experts loads the matrices of the shared expert into the L2 cache (`BIB-499`). **Update (2026-12-25):** measured with 0 to 4096 KB, no gain, not merged.
 508. `CAND-962` The threads that choose the experts ask for the first tiles of these experts (`BIB-499`).
 509. `CAND-963` A context waits only for work of its own, so the host samples while the card calculates the features (`BIB-500`).
 510. `CAND-964` The feature pass directly behind the target pass, with an event for the results of the target (`BIB-500`).
