@@ -9,7 +9,7 @@ using namespace ggml_sycl_dense;
 
 static constexpr int MIN_INPUTS  = 256;   // of a thread
 static constexpr int MAX_BYTES   = 2048;  // of a row for one thread
-static constexpr int MIN_THREADS = 512;   // half of the threads of a B-series GPU with 256 registers each
+static constexpr int MIN_THREADS = 1024;  // of a B-series GPU, with 256 registers each
 
 // The threads of a team share a row. Few long threads need fewer starts, but they must be enough to keep the memory busy.
 static int inputs_of_thread(const ggml_tensor * w, int input_bytes) {
