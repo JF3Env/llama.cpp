@@ -180,6 +180,12 @@ static const llm_fused_op_probe llm_fused_op_out_prod_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_dflash2_conv_probe = {
+    /*.op               =*/ LLM_FUSED_OP_DFLASH2_CONV,
+    /*.name             =*/ "fused DFlash2 conv",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -384,6 +390,10 @@ llama_context::llama_context(
     // only the Inkling 2 depth mix uses it, skip the probe for the other models
     cparams.fused_out_prod = true;
     cparams.auto_fop       = model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP;
+
+    // only the drafts with a local conv use it, skip the probe for the other models
+    cparams.fused_dflash2_conv = true;
+    cparams.auto_fdc           = hparams.dflash_conv_kernel_size > 0;
 
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
@@ -858,6 +868,11 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
     if (cparams.auto_fop) {
         resolve(llm_fused_op_out_prod_probe, cparams.fused_out_prod);
         cparams.auto_fop = false;
+    }
+
+    if (cparams.auto_fdc) {
+        resolve(llm_fused_op_dflash2_conv_probe, cparams.fused_dflash2_conv);
+        cparams.auto_fdc = false;
     }
 
     return fa_auto_disabled;

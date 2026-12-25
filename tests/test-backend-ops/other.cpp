@@ -3476,6 +3476,68 @@ struct test_internal_saxpy : public test_case {
     }
 };
 
+// GGML_OP_CUSTOM: the internal op "ggml_internal_dflash2_conv", and behind it the same conv out of single ops.
+// Each half is compared with the other half of the CPU, so that the op also has to agree with the graph of the backends without it
+struct test_dflash2_conv : public test_case {
+    const int64_t n_embd;
+    const int64_t group_size;
+    const int64_t kernel_size;
+    const int64_t block_size;
+    const int64_t n_blocks;
+    const int     side;
+
+    std::string op_desc(ggml_tensor *) override { return "DFLASH2_CONV"; }
+
+    std::string vars() override { return VARS_TO_STR6(n_embd, group_size, kernel_size, block_size, n_blocks, side); }
+
+    bool run_whole_graph() override { return true; }
+
+    double err(const float * a, const float * b, size_t n) override {
+        return std::max(nmse(a, b + n/2, n/2), nmse(a + n/2, b, n/2));
+    }
+
+    test_dflash2_conv(int64_t n_embd = 2048, int64_t group_size = 16, int64_t kernel_size = 2, int64_t block_size = 8, int64_t n_blocks = 1, int side = 0)
+        : n_embd(n_embd), group_size(group_size), kernel_size(kernel_size), block_size(block_size), n_blocks(n_blocks), side(side) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_groups = n_embd/group_size;
+        const int64_t n_tokens = block_size*n_blocks;
+
+        ggml_tensor * hidden = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_set_name(hidden, "hidden");
+
+        ggml_tensor * dynamic = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_groups*kernel_size*2, n_tokens);
+        ggml_set_name(dynamic, "dynamic");
+
+        ggml_tensor * base = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, kernel_size, 2);
+        ggml_set_name(base, "base");
+
+        ggml_tensor * args[] = { hidden, dynamic, base };
+        ggml_tensor * fused = ggml_custom_4d(ctx, GGML_TYPE_F32, n_embd, n_tokens, 1, 1, args, 3, nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dflash2_conv"));
+        const int32_t params[4] = { (int32_t) block_size, (int32_t) kernel_size, (int32_t) group_size, side };
+        memcpy(&fused->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
+
+        ggml_tensor * plain = nullptr;
+        for (int64_t tap = 0; tap < std::min(kernel_size, block_size); ++tap) {
+            // the hidden states of `tap` tokens earlier, zeros in front of each block
+            ggml_tensor * past = ggml_view_3d(ctx, hidden, n_embd, block_size - tap, n_blocks, hidden->nb[1], block_size*hidden->nb[1], 0);
+            past = ggml_reshape_3d(ctx, ggml_pad_ext(ctx, past, 0, 0, tap, 0, 0, 0, 0, 0), group_size, n_groups, n_tokens);
+
+            const size_t i_tap = side*kernel_size + tap;
+            ggml_tensor * w_dynamic = ggml_view_3d(ctx, dynamic, 1, n_groups, n_tokens, dynamic->nb[0], dynamic->nb[1], i_tap*n_groups*dynamic->nb[0]);
+            ggml_tensor * w_base    = ggml_view_2d(ctx, base, group_size, n_groups, group_size*base->nb[0], i_tap*base->nb[1]);
+
+            ggml_tensor * term = ggml_mul(ctx, past, ggml_add(ctx, ggml_repeat_4d(ctx, w_dynamic, group_size, n_groups, n_tokens, 1), w_base));
+            plain = plain ? ggml_add(ctx, plain, term) : term;
+        }
+
+        ggml_tensor * out = ggml_concat(ctx, fused, ggml_reshape_2d(ctx, plain, n_embd, n_tokens), 1);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // GGML_OP_SOLVE_TRI
 struct test_solve_tri : public test_case {
     const ggml_type              type;
@@ -4966,6 +5028,13 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
 
     test_cases.emplace_back(new test_internal_saxpy());
     test_cases.emplace_back(new test_internal_saxpy({ 1000, 3, 1, 1 }, -0.5f));
+
+    for (int side : { 0, 1 }) {
+        test_cases.emplace_back(new test_dflash2_conv(2048, 16, 2, 8, 1, side));
+        test_cases.emplace_back(new test_dflash2_conv(2048, 16, 2, 5, 3, side));
+        test_cases.emplace_back(new test_dflash2_conv(64, 8, 4, 2, 2, side)); // more taps than tokens in a block
+        test_cases.emplace_back(new test_dflash2_conv(90, 5, 3, 4, 2, side));
+    }
 
     test_cases.emplace_back(new test_sleep(0));
     test_cases.emplace_back(new test_sleep(10, GGML_TYPE_F16, { 128, 4, 2, 2 }));
