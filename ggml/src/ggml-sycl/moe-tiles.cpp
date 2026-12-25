@@ -317,13 +317,11 @@ struct moe_schedule {
     const int                                         n_chunks;
     ggml_sycl_pool_alloc<mmid_row_mapping>            pairs;
     ggml_sycl_pool_alloc<ggml_sycl_grouped_gemm_tile> chunks;
-    ggml_sycl_pool_alloc<uint32_t>                    offsets;
 
     moe_schedule(ggml_backend_sycl_context & ctx, const expert_ids & ids, int64_t n_experts)
         : n_chunks(ggml_sycl_mmid_max_tiles(ids.n_pairs(), n_experts, MAX_CHUNK)),
-          pairs(ctx.pool(), ids.n_pairs() + MAX_CHUNK), chunks(ctx.pool(), n_chunks), offsets(ctx.pool(), n_experts + 1) {
-        const bool ok = ggml_sycl_build_mmid_schedule(ids.data, ids.stride, n_experts, ids.n_used, ids.n_tokens, n_chunks, MAX_CHUNK, pairs.get(), chunks.get(), offsets.get(), ctx.stream());
-        GGML_ASSERT(ok);
+          pairs(ctx.pool(), ids.n_pairs() + MAX_CHUNK), chunks(ctx.pool(), n_chunks) {
+        ggml_sycl_build_mmid_schedule(ids.data, ids.stride, n_experts, ids.n_used, ids.n_tokens, MAX_CHUNK, pairs.get(), chunks.get(), ctx.stream());
     }
 
     large_batch batch(const expert_ids & ids) { return { reinterpret_cast<const int32_t *>(chunks.get()), reinterpret_cast<const int32_t *>(pairs.get()), n_chunks, ids.n_used }; }

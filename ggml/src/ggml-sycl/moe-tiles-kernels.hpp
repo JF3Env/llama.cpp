@@ -127,7 +127,7 @@ struct small_batch {
     }
 };
 
-// The chunks of a large batch from ggml_sycl_build_mmid_schedule(): {expert, first, last} of each chunk, and {slot, token} of the pairs in the order of the experts. There must be room for MAX_CHUNK more pairs.
+// The chunks of a large batch from ggml_sycl_build_mmid_schedule(): {expert, first pair, last pair + 1} of each chunk, and {slot, token} of the pairs in the order of the experts. There must be room for MAX_CHUNK more pairs.
 struct large_batch {
     const int32_t * chunks;
     const int32_t * pairs;

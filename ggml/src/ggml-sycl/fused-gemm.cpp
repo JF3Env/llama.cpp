@@ -1,6 +1,7 @@
 #include "fused-gemm.hpp"
 #include "fused-gemm-esimd.hpp"
 
+#include "expert-schedule-kernels.hpp"
 #include "xmx.hpp"
 
 namespace mx = ggml_sycl_xmx::matrix;
@@ -1198,130 +1199,20 @@ bool ggml_sycl_grouped_dequant_gemm(ggml_type src0_type, bool reordered, const v
     return launched;
 }
 
-// One work-group sorts routes by expert and builds the tile table.
-static constexpr int MMID_SCHED_WG = 256;
-
-using mmid_sched_atomic = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
-                                           sycl::memory_scope::work_group,
-                                           sycl::access::address_space::local_space>;
-
-// The rows are almost in order: insertion sort.
-static void sort_rows(mmid_row_mapping * first, mmid_row_mapping * last) {
-    const auto before = [](const mmid_row_mapping & a, const mmid_row_mapping & b) { return a.i2 < b.i2 || (a.i2 == b.i2 && a.i1 < b.i1); };
-    for (mmid_row_mapping * next = first; next < last; ++next) {
-        const mmid_row_mapping row = *next;
-        mmid_row_mapping *     pos = next;
-        for (; pos > first && before(row, pos[-1]); --pos) {
-            *pos = pos[-1];
-        }
-        *pos = row;
-    }
-}
-
-bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as, int64_t n_ids,
-                                   int64_t n_tokens, int64_t n_tiles_max, int BN, mmid_row_mapping * row_mapping,
-                                   ggml_sycl_grouped_gemm_tile * tiles, uint32_t * expert_offsets,
-                                   dpct::queue_ptr stream) {
-    if (n_as <= 0 || n_as > GGML_SYCL_MMID_SCHED_MAX_EXPERTS || n_ids <= 0 || n_tokens <= 0 || n_ids > INT32_MAX / n_tokens) {
-        return false;
-    }
-    const int64_t n_routes = n_tokens * n_ids;
-    if (n_tiles_max < ggml_sycl_mmid_max_tiles(n_routes, n_as, BN)) {
-        return false;
-    }
-
-    stream->submit([&](sycl::handler & cgh) {
-        // l_cnt is reused: route counts, then the write cursors, then the tile count per expert
-        sycl::local_accessor<uint32_t, 1> l_cnt(n_as + 1, cgh);
-        sycl::local_accessor<uint32_t, 1> l_off(n_as + 1, cgh);
-        sycl::local_accessor<uint32_t, 1> l_toff(n_as + 1, cgh);
-        cgh.parallel_for(
-            sycl::nd_range<1>(MMID_SCHED_WG, MMID_SCHED_WG),
-            [=](sycl::nd_item<1> item) {
-                const auto     grp = item.get_group();
-                const int64_t  tid = item.get_local_id(0);
-                uint32_t * cnt  = l_cnt.get_multi_ptr<sycl::access::decorated::no>().get();
-                uint32_t * off  = l_off.get_multi_ptr<sycl::access::decorated::no>().get();
-                uint32_t * toff = l_toff.get_multi_ptr<sycl::access::decorated::no>().get();
-
-                for (int64_t e = tid; e < n_as; e += MMID_SCHED_WG) {
-                    cnt[e] = 0;
-                }
-                // a dropped route must leave a row that names (0, 0) rather than stale memory
-                for (int64_t r = tid; r < n_routes; r += MMID_SCHED_WG) {
-                    row_mapping[r] = { 0, 0 };
-                }
-                sycl::group_barrier(grp);
-
-                for (int64_t r = tid; r < n_routes; r += MMID_SCHED_WG) {
-                    const int64_t   token  = r / n_ids;
-                    const int64_t   slot   = r - token * n_ids;
-                    const int32_t * id_row = (const int32_t *) ((const char *) ids_dev + token * ids_token_stride);
-                    const int32_t   e      = id_row[slot];
-                    if (e >= 0 && e < n_as) {
-                        mmid_sched_atomic(cnt[e]).fetch_add(1u);
-                    }
-                }
-                sycl::group_barrier(grp);
-
-                sycl::joint_exclusive_scan(grp, cnt, cnt + n_as, off, 0u, sycl::plus<uint32_t>());
-                sycl::group_barrier(grp);
-                if (tid == 0) {
-                    off[n_as] = off[n_as - 1] + cnt[n_as - 1];
-                }
-                sycl::group_barrier(grp);
-
-                for (int64_t e = tid; e < n_as; e += MMID_SCHED_WG) {
-                    cnt[e] = off[e];
-                }
-                sycl::group_barrier(grp);
-
-                for (int64_t r = tid; r < n_routes; r += MMID_SCHED_WG) {
-                    const int64_t   token  = r / n_ids;
-                    const int64_t   slot   = r - token * n_ids;
-                    const int32_t * id_row = (const int32_t *) ((const char *) ids_dev + token * ids_token_stride);
-                    const int32_t   e      = id_row[slot];
-                    if (e >= 0 && e < n_as) {
-                        const uint32_t pos = mmid_sched_atomic(cnt[e]).fetch_add(1u);
-                        row_mapping[pos]   = { (int32_t) slot, (int32_t) token };
-                    }
-                }
-                sycl::group_barrier(grp, sycl::memory_scope::work_group);
-
-                // the atomics give the rows of an expert in a random order, and the rounding of a row can depend on its place
-                for (int64_t e = tid; e < n_as; e += MMID_SCHED_WG) {
-                    sort_rows(row_mapping + off[e], row_mapping + off[e + 1]);
-                    cnt[e] = (off[e + 1] - off[e] + BN - 1) / BN;
-                }
-                sycl::group_barrier(grp);
-
-                sycl::joint_exclusive_scan(grp, cnt, cnt + n_as, toff, 0u, sycl::plus<uint32_t>());
-                sycl::group_barrier(grp);
-                if (tid == 0) {
-                    toff[n_as] = toff[n_as - 1] + cnt[n_as - 1];
-                }
-                sycl::group_barrier(grp);
-
-                const uint32_t n_tiles = toff[n_as];
-                for (int64_t e = tid; e < n_as; e += MMID_SCHED_WG) {
-                    const uint32_t base = off[e];
-                    const uint32_t end  = off[e + 1];
-                    for (uint32_t j = 0; j < cnt[e]; ++j) {
-                        const uint32_t n0 = base + j * BN;
-                        const uint32_t n1 = n0 + BN < end ? n0 + BN : end;
-                        tiles[toff[e] + j] = { (int32_t) e, (int32_t) n0, (int32_t) n1 };
-                    }
-                }
-                // the launch is bounded, so the unused tail must be tiles the GEMM skips
-                for (int64_t t = n_tiles + tid; t < n_tiles_max; t += MMID_SCHED_WG) {
-                    tiles[t] = { 0, 0, 0 };
-                }
-                for (int64_t e = tid; e <= n_as; e += MMID_SCHED_WG) {
-                    expert_offsets[e] = off[e];
-                }
-            });
-    });
-    return true;
+void ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as, int64_t n_ids,
+                                   int64_t n_tokens, int BN, mmid_row_mapping * row_mapping,
+                                   ggml_sycl_grouped_gemm_tile * tiles, dpct::queue_ptr stream) {
+    ggml_sycl_xe2::expert_schedule schedule;
+    schedule.ids       = ids_dev;
+    schedule.stride    = ids_token_stride;
+    schedule.n_slots   = (int) n_ids;
+    schedule.n_tokens  = (int) n_tokens;
+    schedule.n_experts = (int) n_as;
+    schedule.max_chunk = BN;
+    schedule.n_chunks  = (int) ggml_sycl_mmid_max_tiles(n_ids * n_tokens, n_as, BN);
+    schedule.pairs     = &row_mapping->i1;
+    schedule.chunks    = &tiles->expert;
+    ggml_sycl_xe2::launch_schedule(*stream, schedule);
 }
 
 void ggml_sycl_zero_skipped_rows(const ggml_sycl_grouped_gemm_rows & dst, int64_t M, const int32_t * ids_dev,
@@ -1358,11 +1249,7 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
         const int Npad = (int) (max_tiles * S::BN);
         ggml_sycl_pool_alloc<mmid_row_mapping> rows(pool, total_rows);
         ggml_sycl_pool_alloc<ggml_sycl_grouped_gemm_tile> tiles(pool, max_tiles);
-        ggml_sycl_pool_alloc<uint32_t> offsets(pool, n_as + 1);
-        if (!ggml_sycl_build_mmid_schedule(ids_dev, ids_token_stride, n_as, n_ids, n_tokens, max_tiles, S::BN,
-                                           rows.get(), tiles.get(), offsets.get(), stream)) {
-            return false;
-        }
+        ggml_sycl_build_mmid_schedule(ids_dev, ids_token_stride, n_as, n_ids, n_tokens, S::BN, rows.get(), tiles.get(), stream);
         src1.map = rows.get();
         dst.map = rows.get();
         ggml_sycl_pool_alloc<typename S::tsb> packed_b(pool, (size_t) K * Npad);
@@ -1409,24 +1296,10 @@ bool ggml_sycl_grouped_dequant_gemm_device_supported(ggml_type src0_type, bool r
     }
     const int64_t total_rows = n_ids * n_tokens;
     // The active expert count is unknown until the GPU builds the schedule.
-    if (g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
+    if (!g_ggml_sycl_enable_esimd || g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
         !ggml_sycl_xmx_gather_type_enabled(src0_type) || !fg_visit_type(src0_type, reordered, [](auto) {}) ||
         !ggml_sycl_grouped_dequant_gemm_shape_ok(src0_type, M, K, total_rows, std::min(n_as, total_rows),
                                                 (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_UNBOUNDED) != 0)) {
-        return false;
-    }
-    const sycl::device device = stream->get_device();
-    thread_local bool         tls_dev_ok = false;
-    thread_local sycl::device tls_dev;
-    thread_local size_t       tls_max_wg   = 0;
-    thread_local size_t       tls_slm_size = 0;
-    if (!tls_dev_ok || tls_dev != device) {
-        tls_dev      = device;
-        tls_max_wg   = device.get_info<sycl::info::device::max_work_group_size>();
-        tls_slm_size = device.get_info<sycl::info::device::local_mem_size>();
-        tls_dev_ok   = true;
-    }
-    if (tls_max_wg < MMID_SCHED_WG || tls_slm_size < 3 * (n_as + 1) * sizeof(uint32_t)) {
         return false;
     }
     if (ggml_sycl_mmid_max_tiles(total_rows, n_as, GGML_SYCL_FG_BN) > INT32_MAX / GGML_SYCL_FG_BN) {
