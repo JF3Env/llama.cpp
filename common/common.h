@@ -465,10 +465,12 @@ struct common_params_speculative {
                 n_rs = std::max<uint32_t>(n_rs, (uint32_t) std::max(0, ngram_suffix.n_max));
             } else if (t == COMMON_SPECULATIVE_TYPE_NGRAM_MOD) {
                 n_rs = std::max<uint32_t>(n_rs, (uint32_t) std::max(0, ngram_mod.n_max));
-            } else if (t == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE ||
-                       t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K  ||
-                       t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V) {
-                n_rs = std::max<uint32_t>(n_rs, 16u);
+            } else if (t == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE) {
+                n_rs = std::max<uint32_t>(n_rs, std::min<uint32_t>(ngram_simple.size_m, 16));
+            } else if (t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K) {
+                n_rs = std::max<uint32_t>(n_rs, std::min<uint32_t>(ngram_map_k.size_m, 16));
+            } else if (t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V) {
+                n_rs = std::max<uint32_t>(n_rs, std::min<uint32_t>(ngram_map_k4v.size_m, 16));
             }
         }
 
