@@ -465,7 +465,10 @@ ggml_tensor * llama_model_dflash::graph_base::build_inject() {
         store_inject_kv(Kcur, Vcur, il);
     }
 
-    res->t_embd = inp_g;
+    // an output that nobody reads keeps a backend from fusing the projections
+    if (cparams.embeddings) {
+        res->t_embd = inp_g;
+    }
 
     ggml_build_forward_expand(gf, inp_g);
 

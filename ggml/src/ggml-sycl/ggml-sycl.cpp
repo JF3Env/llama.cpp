@@ -69,6 +69,7 @@
 #include "ggml-sycl/common.hpp"
 #include "ggml-sycl/delta-net.hpp"
 #include "ggml-sycl/dense.hpp"
+#include "ggml-sycl/dflash.hpp"
 #include "ggml-sycl/output-search.hpp"
 #include "ggml-sycl/element_wise.hpp"
 #include "ggml-sycl/fattn-few.hpp"
@@ -7944,7 +7945,10 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             continue;
         }
 
-        int n_fused = ggml_sycl_try_fuse_delta_net(*sycl_ctx, cgraph, i);
+        int n_fused = ggml_sycl_try_fuse_dflash(*sycl_ctx, cgraph, i);
+        if (n_fused == 0) {
+            n_fused = ggml_sycl_try_fuse_delta_net(*sycl_ctx, cgraph, i);
+        }
         if (n_fused == 0) {
             n_fused = ggml_sycl_try_fuse_hyper_connection(*sycl_ctx, cgraph, i);
         }
@@ -8414,6 +8418,7 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
         }
 
         ggml_sycl_prepare_hyper_connection(*ctx, cgraph, i);
+        ggml_sycl_prepare_dflash(*ctx, cgraph, i);
 
         // Change the layout of expert weights before recording, so the state that
         // ggml_sycl_mul_mat_id_needs_sync() sees is the one the recorded graph runs with.
@@ -8702,6 +8707,10 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
     };
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (const int n = ggml_sycl_match_dflash(ctx, cgraph, i)) {
+            i += n - 1;
+            continue;
+        }
         i = std::max({ i, ggml_sycl_gather_delta_net(ctx, cgraph, i, params), ggml_sycl_gather_hyper_connection(ctx, cgraph, i, params), ggml_sycl_gather_moe_tiles(ctx, cgraph, i, params), ggml_sycl_gather_mul_mats(ctx, cgraph, i) });
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
@@ -8709,7 +8718,7 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
             i += n - 1;
             continue;
         }
-        if (const int n = std::max(ggml_sycl_match_heads(ctx, cgraph, i), ggml_sycl_match_flash_attn_ext_few(ctx, cgraph, i))) {
+        if (const int n = std::max({ ggml_sycl_match_dflash(ctx, cgraph, i), ggml_sycl_match_heads(ctx, cgraph, i), ggml_sycl_match_flash_attn_ext_few(ctx, cgraph, i) })) {
             add_alloc_deps(i, i + n - 1);
             i += n - 1;
             continue;

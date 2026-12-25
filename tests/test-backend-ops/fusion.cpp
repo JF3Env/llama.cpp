@@ -2096,6 +2096,137 @@ struct test_attention_heads : public test_case {
     }
 };
 
+// The parts of a DFlash-2 drafter that a backend can run in few launches: an attention up to its kernel, the rest of it, a FFN, and the keys and values of all layers from the hidden states of the target
+struct test_dflash_part : public test_case {
+    static constexpr int64_t N_EMBD = 2048, N_DIMS = 128, N_HEADS = 16, N_KV_HEADS = 2, N_CELLS = 600, N_LAYERS = 5;
+
+    const std::string part;       // attn_in, attn_out, ffn or features
+    const int64_t     n_tokens;
+    const int64_t     n_wide;     // hidden activations of the FFN, or inputs of the features
+    const ggml_type   type;       // of the large matrices
+    const ggml_type   type_conv;  // of the projection for the convolutions
+    const ggml_type   type_kv;    // of the cache
+
+    std::vector<ggml_tensor *> outputs;
+
+    test_dflash_part(std::string part, int64_t n_tokens, int64_t n_wide = 2048, ggml_type type = GGML_TYPE_Q4_K, ggml_type type_conv = GGML_TYPE_Q8_0, ggml_type type_kv = GGML_TYPE_Q8_0)
+        : part(std::move(part)), n_tokens(n_tokens), n_wide(n_wide), type(type), type_conv(type_conv), type_kv(type_kv) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DFLASH_PART";
+    }
+
+    std::string vars() override { return VARS_TO_STR6(part, n_tokens, n_wide, type, type_conv, type_kv); }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return outputs; }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    void add_output(ggml_tensor * t, const char * name) {
+        ggml_set_name(t, name);
+        ggml_build_forward_expand(gf, t);
+        outputs.push_back(t);
+    }
+
+    ggml_tensor * new_input(ggml_context * ctx, ggml_type type, int64_t ne0, int64_t ne1, const char * name) {
+        ggml_tensor * t = ggml_new_tensor_2d(ctx, type, ne0, ne1);
+        ggml_set_name(t, name);
+        return t;
+    }
+
+    ggml_tensor * product(ggml_context * ctx, ggml_type type, int64_t n_rows, ggml_tensor * x) {
+        return ggml_mul_mat(ctx, new_input(ctx, type, x->ne[0], n_rows, "w"), x);
+    }
+
+    ggml_tensor * norm(ggml_context * ctx, ggml_tensor * x) {
+        return ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, x->ne[0]));
+    }
+
+    ggml_tensor * conv(ggml_context * ctx, ggml_tensor * x, ggml_tensor * dynamic, ggml_tensor * base, int side) {
+        ggml_tensor * args[] = { x, dynamic, base };
+        ggml_tensor * out    = ggml_custom_4d(ctx, GGML_TYPE_F32, N_EMBD, n_tokens, 1, 1, args, 3, nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dflash2_conv"));
+        const int32_t params[4] = { (int32_t) n_tokens, 2, 16, side };
+        memcpy(&out->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
+        return out;
+    }
+
+    ggml_tensor * heads(ggml_context * ctx, ggml_tensor * x, ggml_tensor * pos) {
+        x = norm(ctx, ggml_reshape_3d(ctx, x, N_DIMS, x->ne[0] / N_DIMS, n_tokens));
+        int sections[GGML_MROPE_SECTIONS] = { N_DIMS / 2, 0, 0, 0 };
+        return ggml_rope_multi(ctx, x, pos, nullptr, N_DIMS, sections, GGML_ROPE_TYPE_MROPE, 0, 1e7f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+    }
+
+    void add_store(ggml_context * ctx, ggml_tensor * x, ggml_tensor * cells, const char * name) {
+        add_output(ggml_set_rows(ctx, new_input(ctx, type_kv, N_KV_HEADS * N_DIMS, N_CELLS, "cache"), ggml_reshape_2d(ctx, x, N_KV_HEADS * N_DIMS, n_tokens), cells), name);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        outputs.clear();
+        ggml_tensor * pos   = new_input(ctx, GGML_TYPE_I32, 4 * n_tokens, 1, "pos");
+        ggml_tensor * cells = new_input(ctx, GGML_TYPE_I64, n_tokens, 1, "cells");
+        ggml_tensor * base  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, N_EMBD, 2, 2);
+        ggml_tensor * x     = new_input(ctx, GGML_TYPE_F32, N_EMBD, n_tokens, "x");
+
+        if (part == "features") {
+            const int64_t n_rows = n_tokens + 3;
+            ggml_tensor * rows   = ggml_get_rows(ctx, new_input(ctx, GGML_TYPE_F32, n_wide, n_rows, "features"), new_input(ctx, GGML_TYPE_I32, n_tokens, 1, "rows"));
+            x = norm(ctx, product(ctx, type, N_EMBD, rows));
+            for (int il = 0; il < N_LAYERS; ++il) {
+                add_store(ctx, heads(ctx, product(ctx, GGML_TYPE_Q8_0, N_KV_HEADS * N_DIMS, x), pos), cells, "k_stored");
+                add_store(ctx, product(ctx, GGML_TYPE_Q8_0, N_KV_HEADS * N_DIMS, x), cells, "v_stored");
+            }
+        } else if (part == "attn_out") {
+            ggml_tensor * dynamic = new_input(ctx, GGML_TYPE_F32, 4 * N_EMBD / 16, n_tokens, "dynamic");
+            add_output(ggml_add(ctx, conv(ctx, product(ctx, type, N_EMBD, new_input(ctx, GGML_TYPE_F32, N_EMBD, n_tokens, "heads")), dynamic, base, 1), x), "out");
+        } else {
+            ggml_tensor * normed  = norm(ctx, x);
+            ggml_tensor * dynamic = product(ctx, type_conv, 4 * N_EMBD / 16, normed);
+            ggml_tensor * cur     = conv(ctx, normed, dynamic, base, 0);
+            if (part == "ffn") {
+                ggml_tensor * gate = product(ctx, type, n_wide, cur);
+                ggml_build_forward_expand(gf, gate);
+                cur = product(ctx, type, N_EMBD, ggml_swiglu_split(ctx, gate, product(ctx, type, n_wide, cur)));
+                add_output(ggml_add(ctx, conv(ctx, cur, dynamic, base, 1), x), "out");
+            } else {
+                add_output(dynamic, "dynamic");
+                add_output(heads(ctx, product(ctx, type, N_HEADS * N_DIMS, cur), pos), "q");
+                ggml_tensor * k = heads(ctx, product(ctx, GGML_TYPE_Q8_0, N_KV_HEADS * N_DIMS, cur), pos);
+                ggml_tensor * v = product(ctx, GGML_TYPE_Q8_0, N_KV_HEADS * N_DIMS, cur);
+                ggml_build_forward_expand(gf, k);
+                ggml_build_forward_expand(gf, v);
+                add_store(ctx, k, cells, "k_stored");
+                add_store(ctx, v, cells, "v_stored");
+            }
+        }
+        return outputs.back();
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
+            const std::string name = t->name;
+            if (name == "cells") {
+                init_tensor_rows(t, N_CELLS);
+            } else if (name == "rows") {
+                init_tensor_rows(t, n_tokens + 3);
+            } else if (name == "pos") {
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (size_t i = 0; i < data.size(); ++i) {
+                    data[i] = (int32_t) (399000 + 7 * i);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // The end of an attention: the output turns back with a Hadamard transform, then a gate for each value
 struct test_attention_finish : public test_case {
     static constexpr int64_t N_DIMS = 256, N_HEADS = 16, N_KV_HEADS = 2;
@@ -5778,6 +5909,18 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             }
         }
     }
+    for (const char * part : { "attn_in", "attn_out", "ffn", "features" }) {
+        for (int64_t n_tokens : { 1, 2, 5, 8, 9 }) {
+            test_cases.emplace_back(new test_dflash_part(part, n_tokens));
+        }
+        for (ggml_type type : { GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 }) {
+            test_cases.emplace_back(new test_dflash_part(part, 7, 2048, type, type, GGML_TYPE_F16));
+        }
+    }
+    test_cases.emplace_back(new test_dflash_part("ffn", 8, 4096));
+    test_cases.emplace_back(new test_dflash_part("ffn", 8, 6144));
+    test_cases.emplace_back(new test_dflash_part("features", 8, 10240));
+    test_cases.emplace_back(new test_dflash_part("features", 500, 10240));
     test_cases.emplace_back(new test_attention_heads( 5, 2, GGML_ROPE_TYPE_IMROPE, 64, true, GGML_TYPE_F16));
     test_cases.emplace_back(new test_attention_heads(40, 0, GGML_ROPE_TYPE_IMROPE, 64, true, GGML_TYPE_F16));
     test_cases.emplace_back(new test_attention_heads(40, 0, GGML_ROPE_TYPE_NEOX,  128, false, GGML_TYPE_F32));
