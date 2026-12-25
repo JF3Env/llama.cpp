@@ -283,3 +283,60 @@ def test_mtp_draft_matches_target():
     assert res.status_code == 200
     assert res.body["timings"]["draft_n"] > 0
     assert res.body["tokens"] == tokens_no_draft
+
+
+def make_story(name: str, n_days: int) -> str:
+    friends = ["Tom", "Sue", "Max", "Anna", "Sam", "Jane", "Tim"]
+    things = ["ball", "kite", "cake", "doll", "book", "hat", "drum", "boat"]
+    days = [f"One day, {name} and {friends[i % 7]} found a big red {things[i % 8]} in the park. They were very happy and played with it all day." for i in range(n_days)]
+    return f"Once upon a time, there was a little girl named {name}. " + " ".join(days) + f" The next day, {name}"
+
+
+@pytest.mark.parametrize("n_slots", [1, 2])
+def test_draft_after_other_requests(n_slots: int):
+    # cancelled requests and other conversations must not change the tokens of a request, and not spoil its drafts
+    global server
+
+    def new_server():
+        create_server()
+        server.n_slots = n_slots
+        server.n_ctx = 2048 * n_slots
+        server.spec_draft_n_ubatch = 32  # many passes of the same size, so that a backend can keep their launches
+        server.start()
+
+    def complete(prompt: str):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt,
+            "temperature": 0.0,
+            "top_k": 1,
+            "n_predict": 48,
+            "ignore_eos": True,
+            "return_tokens": True,
+        })
+        assert res.status_code == 200
+        return res.body
+
+    def cancel(prompt: str, seconds: float):
+        try:
+            server.make_request("POST", "/completion", data={"prompt": prompt, "n_predict": 1000, "ignore_eos": True}, timeout=seconds)
+        except requests.exceptions.ReadTimeout:
+            pass # expected
+
+    stories = [make_story("Lily", 16), make_story("Mia", 20), make_story("Emma", 12)]
+    expected = []
+    for story in stories:
+        new_server()
+        expected.append(complete(story))
+        assert expected[-1]["timings"]["draft_n_accepted"] > 0
+        server.stop()
+
+    def check(results):
+        for res, exp in zip(results, expected):
+            assert res["tokens"] == exp["tokens"]
+            assert res["timings"]["draft_n_accepted"] > 0.5 * exp["timings"]["draft_n_accepted"]
+
+    new_server()
+    for i in range(4):
+        cancel(make_story("Rose", 18 + i), 0.02 * (i + 1))
+        check([complete(story) for story in stories])
+        check(parallel_function_calls([(complete, (story,)) for story in stories]))
