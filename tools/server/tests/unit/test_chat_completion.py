@@ -466,7 +466,7 @@ def test_logprobs_stream():
 
 @pytest.mark.parametrize("chat_input_special,n_prompt", [
     (True,  48),
-    (False, 52),
+    (False, 51),
 ])
 def test_chat_input_special(chat_input_special, n_prompt):
     global server

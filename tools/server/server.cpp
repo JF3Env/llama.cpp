@@ -287,13 +287,8 @@ static bool server_setup_features(
         SRV_WRN("%s", "security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)\n");
     }
 
-    if (!params.chat_input_special) {
-        // the legacy template engine does not mark user input
-        if (!params.use_jinja) {
-            SRV_ERR("%s", "--no-chat-input-special is not compatible with --no-jinja\n");
-            return false;
-        }
-        SRV_WRN("%s", "--no-chat-input-special is experimental and not a security feature, do not rely on it to prevent prompt injection\n");
+    if (!params.chat_input_special && !params.use_jinja) {
+        SRV_WRN("%s", "the legacy template engine does not mark user input, special tokens in chat messages are parsed\n");
     }
 
     // tools can run shell commands: do not expose them to the network without auth

@@ -344,6 +344,10 @@ struct common_chat_prompt {
 
     // replace the last occurrence of `from`, user input parts are skipped
     void replace_last(const std::string & from, const std::string & to);
+
+    // the same text with input parts that reach from one special token of the template to the next one
+    // a tokenizer then reads each of them as a whole, so the text of old messages gets the tokens that the model generated
+    common_chat_prompt split_at_special(const struct llama_vocab * vocab) const;
 };
 
 struct common_chat_params {

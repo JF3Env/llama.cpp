@@ -4025,7 +4025,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--chat-input-special"},
         {"--no-chat-input-special"},
-        string_format("experimental: whether to parse special tokens from user input messages in chat completions, does not affect the raw /completions endpoint (default: %s)\n"
+        string_format("whether to parse special tokens inside the texts of chat messages, for example a </think> in a file that a tool returns, does not affect the raw /completions endpoint (default: %s)\n"
                       "note: this is not a security feature, do not rely on it to prevent prompt injection", params.chat_input_special ? "enabled" : "disabled"),
         [](common_params & params, bool value) {
             params.chat_input_special = value;
