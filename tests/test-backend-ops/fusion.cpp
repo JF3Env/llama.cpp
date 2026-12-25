@@ -8,6 +8,7 @@
 #include <initializer_list>
 #include <numeric>
 #include <random>
+#include <sstream>
 #include <utility>
 
 
@@ -1894,6 +1895,44 @@ struct test_hadamard_set_rows : public test_case {
                 init_tensor_uniform(t);
             }
         }
+    }
+};
+
+// Several matrices with the same inputs, like the projections of an attention
+struct test_shared_inputs : public test_case {
+    static constexpr int64_t N_INPUTS = 2048;
+
+    const std::string          rows;  // of the matrices, b in front of a number stands for BF16, the others are Q8_0
+    const int64_t              n_tokens;
+    std::vector<ggml_tensor *> outputs;
+
+    test_shared_inputs(const std::string & rows, int64_t n_tokens) : rows(rows), n_tokens(n_tokens) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SHARED_INPUTS";
+    }
+
+    std::string vars() override { return VARS_TO_STR2(rows, n_tokens); }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return outputs; }
+
+    // the CPU rounds the inputs of a Q8_0 matrix to 8 bits
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        outputs.clear();
+        ggml_tensor *     x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N_INPUTS, n_tokens);
+        std::stringstream list(rows);
+        for (std::string item; std::getline(list, item, '/');) {
+            const bool    is_bf16 = item[0] == 'b';
+            ggml_tensor * w       = ggml_new_tensor_2d(ctx, is_bf16 ? GGML_TYPE_BF16 : GGML_TYPE_Q8_0, N_INPUTS, std::stoll(item.substr(is_bf16)));
+            outputs.push_back(ggml_mul_mat(ctx, w, x));
+            ggml_build_forward_expand(gf, outputs.back());
+        }
+        return outputs.back();
     }
 };
 
@@ -5346,6 +5385,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_block_select(n_blocks, 5, 512, true));
     }
     test_cases.emplace_back(new test_block_select(262144, 2));
+    for (int64_t n_tokens : { 1, 3, 8, 9 }) {
+        for (const char * rows : { "b128/8192/512/512/b512", "2048/256/256", "b2048/b512", "256/256/256/256/256/256/256/256/256/256/256" }) {
+            test_cases.emplace_back(new test_shared_inputs(rows, n_tokens));
+        }
+    }
     for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
         for (int64_t n_new : { 1, 5 }) {
             for (int mode : { GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX }) {

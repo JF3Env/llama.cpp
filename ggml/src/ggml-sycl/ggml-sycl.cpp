@@ -7930,6 +7930,9 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         if (n_fused == 0) {
             n_fused = ggml_sycl_try_fuse_moe_tiles(*sycl_ctx, cgraph, i);
         }
+        if (n_fused == 0) {
+            n_fused = ggml_sycl_try_fuse_mul_mats(*sycl_ctx, cgraph, i);
+        }
         if (n_fused > 0) {
             forget_written(i, i + n_fused - 1);
             i += n_fused - 1;
@@ -8662,7 +8665,7 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
     };
     for (int i = 0; i < cgraph->n_nodes; ++i) {
-        i = std::max({ i, ggml_sycl_gather_delta_net(ctx, cgraph, i, params), ggml_sycl_gather_hyper_connection(ctx, cgraph, i, params), ggml_sycl_gather_moe_tiles(ctx, cgraph, i, params) });
+        i = std::max({ i, ggml_sycl_gather_delta_net(ctx, cgraph, i, params), ggml_sycl_gather_hyper_connection(ctx, cgraph, i, params), ggml_sycl_gather_moe_tiles(ctx, cgraph, i, params), ggml_sycl_gather_mul_mats(ctx, cgraph, i) });
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         if (const int n = std::max(ggml_sycl_match_delta_net(ctx, cgraph, i), ggml_sycl_match_hyper_connection(ctx, cgraph, i))) {

@@ -35,6 +35,34 @@ template <int MAX, int N = 1, typename F> static ESIMD_INLINE void with_constant
     }
 }
 
+// The entry of a list that has share i, i becomes the index within the entry. Unused entries at the end have no shares.
+// Every access to the list has a constant index: with other ones each thread copies all arguments of the kernel to its private memory, which takes longer than a small launch.
+template <int MAX, typename T> static ESIMD_INLINE T take_share(const T (&list)[MAX], int & i) {
+    constexpr int WORDS = sizeof(T) / sizeof(uint64_t);
+    static_assert(sizeof(T) % sizeof(uint64_t) == 0);
+    simd<int, MAX> first;
+    int            n_shares = 0;
+    repeat<MAX>([&](auto value) SYCL_ESIMD_FUNCTION {
+        constexpr int E = value;
+        first[E] = n_shares;
+        n_shares += list[E].n_shares();
+    });
+    const int entry = cbit(pack_mask(simd_mask<MAX>(first <= i))) - 1;
+    i -= first[entry];
+
+    T mine;
+    repeat<WORDS>([&](auto value) SYCL_ESIMD_FUNCTION {
+        constexpr int       WORD = value;
+        simd<uint64_t, MAX> words;
+        repeat<MAX>([&](auto value) SYCL_ESIMD_FUNCTION {
+            constexpr int E = value;
+            words[E] = reinterpret_cast<const uint64_t *>(&list[E])[WORD];
+        });
+        reinterpret_cast<uint64_t *>(&mine)[WORD] = words[entry];
+    });
+    return mine;
+}
+
 // a / b for 0 <= a < 2^20 and 0 < b < 2^20. The GPU has no division of integers, the compiler calls a function for it.
 static ESIMD_INLINE int divide(int a, int b) {
     return (int) ((a + 0.5f) / b);

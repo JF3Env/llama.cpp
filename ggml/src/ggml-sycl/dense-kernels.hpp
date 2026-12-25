@@ -218,28 +218,74 @@ template <int COUNT> static ESIMD_INLINE bool team_sum(sycl::nd_item<1> it, simd
     return true;
 }
 
-// out[token][row] = m[row] . x[token]. A team of threads shares the inputs of ROWS rows, N each.
-template <int T, int N, typename matrix_t> static sycl::event launch_mul_mat(sycl::queue & q, const matrix_t & m, const token_inputs & x, float * out, size_t out_stride) {
-    constexpr int  STAGE_BYTES = N * matrix_t::INPUT_BYTES > 256 ? 256 : 128;
-    constexpr int  STAGE       = STAGE_BYTES / matrix_t::INPUT_BYTES;
-    constexpr int  COLUMNS     = STAGE > 64 && matrix_t::INPUT_BYTES == 1 ? STAGE / 4 : STAGE / 2;
-    const uint32_t team        = m.n_inputs / N;
-    return launch<STAGE_BYTES>(q, sycl::nd_range<1>((size_t) m.n_rows / ROWS * team, team), [=](sycl::nd_item<1> it) SYCL_ESIMD_FUNCTION {
-        slm_init<MAX_TEAM * ROWS * T * sizeof(float)>();
-        const int                             row = it.get_group(0) * ROWS, input = it.get_local_id(0) * N;
-        matrix_rows<matrix_t, ROWS, N, STAGE> rows(m, row, input);
-        token_columns<T, COLUMNS>             columns(x, input);
-        simd<float, ROWS * T * 16>            sums = 0.0f;
-        dot_rows<ROWS, T, N, STAGE, COLUMNS>(rows, columns, sums);
-        simd<float, ROWS * T> y = sum_neighbours<ROWS * T, 16>(sums);  // [row][token]
-        if (team_sum(it, y)) {
+template <typename matrix_t, int N> struct stages {
+    static constexpr int BYTES   = N * matrix_t::INPUT_BYTES > 256 ? 256 : 128;  // of a row, as many as the registers of a thread
+    static constexpr int INPUTS  = BYTES / matrix_t::INPUT_BYTES;
+    static constexpr int COLUMNS = INPUTS > 64 && matrix_t::INPUT_BYTES == 1 ? INPUTS / 4 : INPUTS / 2;
+};
+
+// out[token][row] = m[row] . x[token] for ROWS rows. The threads of a team have N inputs each.
+template <int T, int N, int ROWS, typename matrix_t>
+static ESIMD_INLINE void mul_rows(sycl::nd_item<1> it, const matrix_t & m, int row, const token_inputs & x, float * out, size_t out_stride) {
+    using stage     = stages<matrix_t, N>;
+    const int input = it.get_local_id(0) * N;
+
+    matrix_rows<matrix_t, ROWS, N, stage::INPUTS> rows(m, row, input);
+    token_columns<T, stage::COLUMNS>              columns(x, input);
+    simd<float, ROWS * T * 16>                    sums = 0.0f;
+    dot_rows<ROWS, T, N, stage::INPUTS, stage::COLUMNS>(rows, columns, sums);
+    simd<float, ROWS * T> y = sum_neighbours<ROWS * T, 16>(sums);  // [row][token]
+    if (team_sum(it, y)) {
 #pragma unroll
-            for (int t = 0; t < T; ++t) {
-                if (t < x.n_tokens) {
-                    simd<float, ROWS> of_token = y.template select<ROWS, T>(t);
-                    block_store<float, ROWS>(out + t * out_stride + row, of_token);
-                }
+        for (int t = 0; t < T; ++t) {
+            if (t < x.n_tokens) {
+                simd<float, ROWS> of_token = y.template select<ROWS, T>(t);
+                block_store<float, ROWS>(out + t * out_stride + row, of_token);
             }
+        }
+    }
+}
+
+template <int T, int N, typename matrix_t> static sycl::event launch_mul_mat(sycl::queue & q, const matrix_t & m, const token_inputs & x, float * out, size_t out_stride) {
+    const uint32_t team = m.n_inputs / N;
+    return launch<stages<matrix_t, N>::BYTES>(q, sycl::nd_range<1>((size_t) m.n_rows / ROWS * team, team), [=](sycl::nd_item<1> it) SYCL_ESIMD_FUNCTION {
+        slm_init<MAX_TEAM * ROWS * T * sizeof(float)>();
+        mul_rows<T, N, ROWS>(it, m, it.get_group(0) * ROWS, x, out, out_stride);
+    });
+}
+
+// Several matrices with the same inputs. Weights of 2 bytes get half as many rows in a team, so all teams read the same number of bytes.
+struct matrix_job {
+    const void * data       = nullptr;
+    float *      out        = nullptr;
+    uint32_t     out_stride = 0;
+    int          n_rows     = 0;
+    bool         is_bf16    = false;  // or Q8_0
+
+    int n_shares() const { return n_rows / (is_bf16 ? ROWS / 2 : ROWS); }
+};
+
+static constexpr int MAX_JOBS = 10;
+
+struct matrix_jobs {
+    matrix_job job[MAX_JOBS];
+    int        n_inputs = 0;
+};
+
+template <int T, int N> static sycl::event launch_mul_mats(sycl::queue & q, const matrix_jobs & jobs, const token_inputs & x) {
+    const uint32_t team    = jobs.n_inputs / N;
+    size_t         n_teams = 0;
+    for (const matrix_job & job : jobs.job) {
+        n_teams += job.n_shares();
+    }
+    return launch<256>(q, sycl::nd_range<1>(n_teams * team, team), [=](sycl::nd_item<1> it) SYCL_ESIMD_FUNCTION {
+        slm_init<MAX_TEAM * ROWS * T * sizeof(float)>();
+        int              share = it.get_group(0);
+        const matrix_job job   = take_share(jobs.job, share);
+        if (job.is_bf16) {
+            mul_rows<T, N, ROWS / 2>(it, float_matrix<bf16_bits>(job.data, jobs.n_inputs, job.n_rows), share * (ROWS / 2), x, job.out, job.out_stride);
+        } else {
+            mul_rows<T, N, ROWS>(it, q8_0_matrix(job.data, jobs.n_inputs, job.n_rows), share * ROWS, x, job.out, job.out_stride);
         }
     });
 }
