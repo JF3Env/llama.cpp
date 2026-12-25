@@ -52,7 +52,13 @@ struct attention {
     const sycl::half * mask;    // [n_entries, n_tokens]: is added to the scores, -inf for a dead entry
 
     float * out;    // [dim, n_heads, n_tokens]
-    float * parts;  // [part_size(dim), n_parts, 4, n_heads, n_tokens] if there are several
+    float * parts;  // [part_size(dim), n_parts, 4, n_heads, n_tokens] for launch_join, or nullptr
+
+    // what launch_join does with the output
+    int           hadamard;  // size of the transform, 0 for none
+    const float * gate;      // [dim, n_heads, n_tokens], the output is multiplied with the sigmoid of it
+    size_t        gate_head;
+    size_t        gate_token;
 };
 
 // the output of a part is stored in slices, a quarter of the dimensions of one head, with the maximum and the sum of the weights in front
@@ -382,7 +388,7 @@ template <typename row_t, int HEADS> static sycl::event launch_attention(sycl::q
         }
         const float  weight = total[head];
         const size_t slice  = (size_t) (token * a.n_heads + first_head + head) * 4 + quarter;
-        if (a.n_parts > 1) {
+        if (a.parts != nullptr) {
             float *            to    = a.parts + (slice * a.n_parts + part) * part_size(row_t::DIM);
             simd<float, LANES> front = 0.0f;
             front[0]                 = peak[head];
@@ -398,9 +404,10 @@ template <typename row_t, int HEADS> static sycl::event launch_attention(sycl::q
 
 // the weights of a part are relative to its own maximum
 template <int DIM> static sycl::event launch_join(sycl::queue & queue, const attention & a) {
-    return launch<256>(queue, sycl::range<1>((size_t) a.n_tokens * a.n_heads * 4), [=](sycl::nd_item<1> it) SYCL_ESIMD_FUNCTION {
+    return launch<256>(queue, sycl::range<3>(a.n_tokens, a.n_heads, 4), [=](sycl::nd_item<3> it) SYCL_ESIMD_FUNCTION {
         constexpr int   QUARTER = DIM / 4, SIZE = part_size(DIM);
-        const size_t    slice   = it.get_global_id(0);
+        const int       token = it.get_global_id(0), head = it.get_global_id(1), quarter = it.get_global_id(2);
+        const size_t    slice   = (size_t) (token * a.n_heads + head) * 4 + quarter;
         const float *   parts   = a.parts + slice * a.n_parts * SIZE;
         simd<float, MAX_PARTS * QUARTER> of_parts;
         repeat<MAX_PARTS>([&](auto value) SYCL_ESIMD_FUNCTION {
@@ -422,6 +429,12 @@ template <int DIM> static sycl::event launch_join(sycl::queue & queue, const att
             y += of_parts.template select<QUARTER, 1>(P * QUARTER) * (float) factor[P];
         });
         y *= total > 0.0f ? 1.0f / total : 0.0f;
+        if (a.hadamard != 0) {
+            hadamard(y, a.hadamard);
+        }
+        if (a.gate != nullptr) {
+            y *= sigmoid<QUARTER>(load<float, QUARTER>(a.gate + token * a.gate_token + head * a.gate_head + quarter * QUARTER, properties{ alignment<4> }));
+        }
         block_store<float, QUARTER>(a.out + slice * QUARTER, y);
     });
 }

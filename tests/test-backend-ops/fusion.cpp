@@ -2093,6 +2093,71 @@ struct test_attention_heads : public test_case {
     }
 };
 
+// The end of an attention: the output turns back with a Hadamard transform, then a gate for each value
+struct test_attention_finish : public test_case {
+    static constexpr int64_t N_DIMS = 256, N_HEADS = 16, N_KV_HEADS = 2;
+
+    const int64_t   n_tokens;
+    const int64_t   n_kv;
+    const int       rotation;  // size of the transform, 0 for none
+    const bool      gate;
+    const ggml_type type_kv;
+
+    test_attention_finish(int64_t n_tokens, int64_t n_kv, int rotation, bool gate, ggml_type type_kv = GGML_TYPE_Q8_0) : n_tokens(n_tokens), n_kv(n_kv), rotation(rotation), gate(gate), type_kv(type_kv) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ATTENTION_FINISH";
+    }
+
+    std::string vars() override { return VARS_TO_STR5(n_tokens, n_kv, rotation, gate, type_kv); }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const auto new_table = [&]() {
+            ggml_tensor * t = ggml_new_tensor_2d(ctx, type_kv, N_DIMS * N_KV_HEADS, n_kv);
+            return ggml_permute(ctx, ggml_view_3d(ctx, t, N_DIMS, N_KV_HEADS, n_kv, ggml_row_size(type_kv, N_DIMS), t->nb[1], 0), 0, 2, 1, 3);
+        };
+        ggml_tensor * q    = ggml_permute(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, N_DIMS, N_HEADS, n_tokens), 0, 2, 1, 3);
+        ggml_tensor * k    = new_table();
+        ggml_tensor * v    = new_table();
+        ggml_tensor * mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_kv, n_tokens);
+        ggml_set_name(mask, "mask");
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f / sqrtf(N_DIMS), 0.0f, 0.0f);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        if (rotation > 0) {
+            ggml_tensor * rot = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rotation, rotation);
+            ggml_set_name(rot, "rot");
+            out = ggml_mul_mat(ctx, rot, ggml_reshape_2d(ctx, out, rotation, ggml_nelements(out) / rotation));
+            ggml_mul_mat_set_hint(out, GGML_HINT_SRC0_IS_HADAMARD);
+        }
+        if (gate) {
+            ggml_tensor * q_and_gate = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2 * N_DIMS, N_HEADS, n_tokens);
+            ggml_tensor * scale      = ggml_view_3d(ctx, q_and_gate, N_DIMS, N_HEADS, n_tokens, q_and_gate->nb[1], q_and_gate->nb[2], N_DIMS * sizeof(float));
+            out                      = ggml_mul(ctx, ggml_reshape_3d(ctx, out, N_DIMS, N_HEADS, n_tokens), ggml_sigmoid(ctx, scale));
+        }
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
+            if (strcmp(t->name, "rot") == 0) {
+                init_tensor_hadamard(t);
+            } else if (strcmp(t->name, "mask") == 0) {
+                init_tensor_kq_mask_sparse(t, n_kv / 2);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // QSA k-pool: gather kpool key rows, take their mean, RMS_NORM -> MUL -> ROPE, then store into the table of the pooled keys
 struct test_kpool_store : public test_case {
     const ggml_type type;
@@ -5548,6 +5613,13 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         }
         for (int64_t n_new : { 0, 1, 3 }) {
             test_cases.emplace_back(new test_attention_heads(n_tokens, n_new));
+        }
+        for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
+            for (int64_t n_kv : { 32, 2304 }) {
+                test_cases.emplace_back(new test_attention_finish(n_tokens, n_kv, 64, true, type));
+                test_cases.emplace_back(new test_attention_finish(n_tokens, n_kv, 64, false, type));
+                test_cases.emplace_back(new test_attention_finish(n_tokens, n_kv, 0, true, type));
+            }
         }
     }
     for (int mode : { GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_IMROPE }) {
