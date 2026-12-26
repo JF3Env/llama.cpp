@@ -49,6 +49,8 @@ Behind 400,000 tokens of context, without tools, greedy, `--blocks 1 --prompts 4
 
 Upstream read the 400,000 tokens with 366 to 368 tok/s, this fork with 2,082 to 2,084. It also had 2.94 page faults from the disk or the swap in each round, this fork 0.01, and what they cost is not known.
 
+The upstream builds above had `GGML_SYCL_F16=OFF`, the default, and ours had it `ON`. With `ON` for both, upstream `9835ebd03` reads the prompt of 4,096 tokens with F16 K/V at 2,182 tok/s (`OFF`: 1,177). The answer stays at 86 to 87 tok/s, and at 28.4 ms per round with the drafter. Compare builds with the same setting only. The 400,000 tokens have to be measured again.
+
 ## Work on one row
 
 1. Search upstream again for open and merged work on the topic. If somebody has it, the row becomes `not needed`, or we test and comment there after the user agreed.
