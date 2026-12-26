@@ -68,6 +68,7 @@
 #include "ggml-sycl/common.hpp"
 #include "ggml-sycl/dense.hpp"
 #include "ggml-sycl/element_wise.hpp"
+#include "ggml-sycl/fattn-few.hpp"
 #include "ggml-sycl/fusion.hpp"
 #include "ggml-sycl/fwht.hpp"
 #include "ggml-sycl/fused-gemm.hpp"
@@ -117,6 +118,7 @@ int g_ggml_sycl_fa_onednn = 1;
 int g_ggml_sycl_fa_onednn_max_kv = 0;
 int g_ggml_sycl_enable_mkl_fa = 1;
 int g_ggml_sycl_fa_dpas = 1;
+int g_ggml_sycl_fa_few = 1;
 int g_ggml_sycl_lightning_indexer = 1;
 int g_ggml_sycl_lightning_indexer_xmx_types = GGML_SYCL_LIGHTNING_INDEXER_XMX_TYPES_DEFAULT;
 int g_ggml_sycl_lightning_indexer_xmx_shapes = GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT;
@@ -470,6 +472,7 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_fa_onednn_max_kv = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_MAX_KV", 0);
         g_ggml_sycl_enable_mkl_fa = ggml_sycl_get_env("GGML_SYCL_ENABLE_MKL_FA", 1);
         g_ggml_sycl_fa_dpas = ggml_sycl_get_env("GGML_SYCL_FA_DPAS", 1);
+        g_ggml_sycl_fa_few = ggml_sycl_get_env("GGML_SYCL_FA_FEW", 1);
         g_ggml_sycl_lightning_indexer = ggml_sycl_get_env("GGML_SYCL_LIGHTNING_INDEXER", 1);
         g_ggml_sycl_lightning_indexer_xmx_types = ggml_sycl_get_env("GGML_SYCL_LIGHTNING_INDEXER_XMX_TYPES", GGML_SYCL_LIGHTNING_INDEXER_XMX_TYPES_DEFAULT);
         g_ggml_sycl_lightning_indexer_xmx_shapes = ggml_sycl_get_env("GGML_SYCL_LIGHTNING_INDEXER_XMX_SHAPES", GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT);
@@ -636,6 +639,7 @@ static void ggml_check_sycl() try {
         GGML_LOG_INFO("  GGML_SYCL_FA_ONEDNN_MAX_KV: %d\n", g_ggml_sycl_fa_onednn_max_kv);
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_MKL_FA: %d\n", g_ggml_sycl_enable_mkl_fa);
         GGML_LOG_INFO("  GGML_SYCL_FA_DPAS: %d\n", g_ggml_sycl_fa_dpas);
+        GGML_LOG_INFO("  GGML_SYCL_FA_FEW: %d\n", g_ggml_sycl_fa_few);
         GGML_LOG_INFO("  GGML_SYCL_LIGHTNING_INDEXER: %d\n", g_ggml_sycl_lightning_indexer);
         GGML_LOG_INFO("  GGML_SYCL_LIGHTNING_INDEXER_XMX_TYPES: %d\n", g_ggml_sycl_lightning_indexer_xmx_types);
         GGML_LOG_INFO("  GGML_SYCL_LIGHTNING_INDEXER_XMX_SHAPES: %d\n", g_ggml_sycl_lightning_indexer_xmx_shapes);
@@ -8138,6 +8142,9 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         if (n_fused == 0) {
             n_fused = ggml_sycl_try_fuse_mul_mats(*sycl_ctx, cgraph, i);
         }
+        if (n_fused == 0) {
+            n_fused = ggml_sycl_try_fuse_flash_attn_ext_few(*sycl_ctx, cgraph, i);
+        }
         if (n_fused > 0) {
             forget_written(i, i + n_fused - 1);
             i += n_fused - 1;
@@ -8869,6 +8876,11 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
         i = std::max({ i, ggml_sycl_gather_moe_tiles(ctx, cgraph, i, params), ggml_sycl_gather_mul_mats(ctx, cgraph, i) });
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (const int n = ggml_sycl_match_flash_attn_ext_few(ctx, cgraph, i)) {
+            add_alloc_deps(i, i + n - 1);
+            i += n - 1;
+            continue;
+        }
         if (cgraph->nodes[i]->op == GGML_OP_CONCAT || cgraph->nodes[i]->op == GGML_OP_GET_ROWS) {
             ggml_sycl_conv_window_match match;
             if (ggml_sycl_match_conv_window(cgraph, i, match)) {
