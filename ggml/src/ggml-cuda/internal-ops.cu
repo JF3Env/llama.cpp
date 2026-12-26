@@ -1312,6 +1312,10 @@ void ggml_cuda_internal_async_reorder(ggml_cgraph * cgraph) {
 
 // see ggml_compute_forward_top_k_rows: top_k, score, blocks, extra -> cell lists (I32) or their masks (F16, F32)
 static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
+    // blocks without a table are not supported
+    if (op->src[2] == nullptr && ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 2) > 1) {
+        return false;
+    }
     return op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_I32 &&
         (op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
 }
