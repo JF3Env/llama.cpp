@@ -30,7 +30,17 @@ Speed of UD-Q4_K_XL on the B70 without a drafter, `llama-bench -fa 1 -lzm off -p
 | F16 | 1178 to 1181, 87.1 | 3303, 133.1 |
 | Q8_0 | 1158 to 1161, 86.0 | 3040 to 3054, 133.6 |
 
-Not measured yet: the drafter, and 400,000 tokens of context.
+With the drafter (`dflash-v9`, Q8_0, up to 7 tokens), K/V in Q8_0, greedy, prompts of about 500 tokens without tools, `spec_bench.py real --blocks 1 --prompts 3`:
+
+| Build | tok/s | ms per round | tokens per round |
+|---|---|---|---|
+| Upstream, graphs off | 160.1 | 29.8 | 3.60 |
+| Upstream, graphs on | 154.1 | 30.2 | 3.49 |
+| This fork, graphs on, `--spec-draft-vocab 0 --spec-draft-p-path 0.25` | 411.9 | 10.3 | 3.46 |
+
+One block with 18 requests for each build. The tokens per round are about equal, so the gain is the time of a round. The upstream build ran with `SYCL_CACHE_PERSISTENT=0`: with 1 it stops with a segmentation fault in `libsycl` (`PersistentDeviceCodeCache::getItemFromDisc`). The cause is not known.
+
+Not measured yet: 400,000 tokens of context.
 
 ## Work on one row
 

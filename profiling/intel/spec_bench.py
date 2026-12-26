@@ -59,7 +59,8 @@ SOURCES = "src/**/*.cpp", "common/**/*.cpp", "tools/**/*.cpp", "ggml/src/**/*.c*
 CATEGORIES = {"prose": "writing", "code": "coding", "math": "math"}
 
 SERVER_ARGS = shlex.split("-c 409600 -b 512 -ub 512 -np 1 -t 10 -ngl 99 -fa on -ctk q8_0 -ctv q8_0 -lzm off --jinja -lv 3")
-DRAFT_ARGS = shlex.split("-ngld 99 --spec-type draft-dflash2 --spec-draft-n-max 7 --spec-draft-vocab 32768")
+DRAFT_ARGS = shlex.split("-ngld 99 --spec-type draft-dflash2 --spec-draft-n-max 7")
+DRAFT_VOCAB_ARGS = ["--spec-draft-vocab", "32768"]  # not in upstream
 
 SERVER_ENV = {
     "ONEAPI_DEVICE_SELECTOR": "level_zero:0",
@@ -231,12 +232,25 @@ def paused(pattern):
         guard.wait()
 
 
+def server_env(variant):
+    env = os.environ | SERVER_ENV | variant.env
+    env["LD_LIBRARY_PATH"] = f"{variant.bin}:{env.get('LD_LIBRARY_PATH', '')}"
+    return env
+
+
+def server_has(variant, option):
+    res = subprocess.run([str(variant.bin / "llama-server"), "--help"], env=server_env(variant), capture_output=True, text=True, check=True)
+    return option in res.stdout + res.stderr
+
+
 @contextlib.contextmanager
 def server(variant, opts, card):
     if card.users():
         sys.exit(f"the card is in use by pid {' '.join(card.users())}")
     draft = variant.draft or opts.draft
     spec = [] if draft in (None, "none") else ["-md", draft, *DRAFT_ARGS]
+    if spec and server_has(variant, DRAFT_VOCAB_ARGS[0]):
+        spec += DRAFT_VOCAB_ARGS
     extra = ["--spec-synth-len", str(opts.accept)] if opts.mode == "synth" else []
     if opts.context:
         HISTORY.mkdir(parents=True, exist_ok=True)
@@ -245,8 +259,7 @@ def server(variant, opts, card):
            "--host", "127.0.0.1", "--port", str(opts.port)]
     if variant.cpus:
         cmd = ["taskset", "-c", variant.cpus, *cmd]
-    env = os.environ | SERVER_ENV | variant.env
-    env["LD_LIBRARY_PATH"] = f"{variant.bin}:{env.get('LD_LIBRARY_PATH', '')}"
+    env = server_env(variant)
     with tempfile.NamedTemporaryFile("w+", prefix=f"spec-{variant.name}-", suffix=".log", delete=False) as log:
         proc = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
     try:
