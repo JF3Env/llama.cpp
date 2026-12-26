@@ -301,6 +301,7 @@ public:
 
 private:
     llm_graph_result * get_gf_res_prev();
+    ggml_backend_sched_t get_active_sched() const { return sched_active ? sched_active : sched.get(); }
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
@@ -308,7 +309,7 @@ private:
             const llama_memory_context_i * mctx,
                           llm_graph_type   gtype) const;
 
-    llm_graph_cb graph_get_cb() const;
+    llm_graph_cb graph_get_cb(ggml_backend_sched_t sched) const;
 
     // parameters defining the backend scheduler instance
     struct sched_params {
@@ -492,6 +493,25 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // The graphs of small batches. Each one has its own scheduler, so it can run again without a new build after other graphs were built.
+    struct decode_graph {
+        llm_graph_result_ptr   res;
+        ggml_backend_sched_ptr sched;
+        bool                   active    = false;
+        int64_t                last_used = 0;
+    };
+    static constexpr uint32_t MAX_DECODE_GRAPH_TOKENS = 8;
+    static constexpr size_t   MAX_DECODE_GRAPHS       = 32;
+    std::vector<decode_graph> decode_graphs;
+    int64_t                   n_decode_graph_uses = 0;
+
+    // the graph that fits, or else a place for a new one
+    decode_graph & get_decode_graph(const llm_graph_params & gparams);
+
+    void reset_decode_graphs();
+
+    ggml_backend_sched * sched_active = nullptr;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
