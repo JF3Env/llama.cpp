@@ -35,6 +35,11 @@ public:
         else static_assert(0);
     }
 
+    // oneDNN computes wrong products of 16-bit values if a matrix starts at an address that is not a multiple of 4
+    static bool is_aligned(const void * data) {
+        return reinterpret_cast<uintptr_t>(data) % 4 == 0;
+    }
+
     static void gemm(ggml_backend_sycl_context & ctx, int m, int n, int k,
         const void * a, dt at, dnnl_dim_t stra0, dnnl_dim_t stra1, dnnl_dim_t stra2,
         const void * b, dt bt, dnnl_dim_t strb0, dnnl_dim_t strb1, dnnl_dim_t strb2,
