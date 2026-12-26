@@ -66,6 +66,7 @@
 #include "ggml-sycl/backend.hpp"
 #include "ggml-sycl/binbcast.hpp"
 #include "ggml-sycl/common.hpp"
+#include "ggml-sycl/dense.hpp"
 #include "ggml-sycl/element_wise.hpp"
 #include "ggml-sycl/fusion.hpp"
 #include "ggml-sycl/fwht.hpp"
@@ -128,6 +129,7 @@ int g_ggml_sycl_fuse_conv_window = 1;
 int g_ggml_sycl_enable_esimd = 1;
 int g_ggml_sycl_mmid_esimd = 1;
 std::atomic<uint64_t> g_ggml_sycl_layout_changes{ 0 };
+int g_ggml_sycl_dense_fp32 = 1;
 int g_ggml_sycl_dense_esimd_max_cols = -1;  // -1: per weight type (ggml_sycl_dense_esimd_max_cols)
 int64_t g_ggml_sycl_dense_esimd_min_weights = 16 * 1024 * 1024;
 int g_ggml_sycl_dense_esimd_gm = 8;
@@ -493,6 +495,7 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_fuse_conv_window = ggml_sycl_get_env("GGML_SYCL_FUSE_CONV_WINDOW", 1);
         g_ggml_sycl_enable_esimd = ggml_sycl_get_env("GGML_SYCL_ENABLE_ESIMD", 1);
         g_ggml_sycl_mmid_esimd = ggml_sycl_get_env("GGML_SYCL_MMID_ESIMD", 1);
+        g_ggml_sycl_dense_fp32 = ggml_sycl_get_env("GGML_SYCL_DENSE_FP32", 1);
         g_ggml_sycl_dense_esimd_max_cols =
             getenv("GGML_SYCL_DENSE_ESIMD_MAX_COLS") ? ggml_sycl_get_env("GGML_SYCL_DENSE_ESIMD_MAX_COLS", 0) : -1;
         g_ggml_sycl_dense_esimd_min_weights = ggml_sycl_get_env("GGML_SYCL_DENSE_ESIMD_MIN_WEIGHTS", 16 * 1024 * 1024);
@@ -657,6 +660,7 @@ static void ggml_check_sycl() try {
         GGML_LOG_INFO("  GGML_SYCL_XMX_GATHER_TYPES: %d\n", g_ggml_sycl_xmx_gather_types);
         GGML_LOG_INFO("  GGML_SYCL_MMID_SCHED: %d\n", g_ggml_sycl_mmid_sched);
         GGML_LOG_INFO("  GGML_SYCL_MMID_ESIMD: %d\n", g_ggml_sycl_mmid_esimd);
+        GGML_LOG_INFO("  GGML_SYCL_DENSE_FP32: %d\n", g_ggml_sycl_dense_fp32);
         if (g_ggml_sycl_dense_esimd_max_cols < 0) {
             GGML_LOG_INFO("  GGML_SYCL_DENSE_ESIMD_MAX_COLS: per weight type\n");
         } else {
@@ -6013,6 +6017,13 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
         return;
     }
 
+    if (ggml_sycl_can_mul_mat_dense(ctx, dst)) {
+        opt_for_reorder(&ctx, src0, src1, dst, mul_mat_algo::MMVQ);
+        if (ggml_sycl_mul_mat_dense(ctx, dst)) {
+            return;
+        }
+    }
+
     const bool split = ggml_backend_buffer_is_sycl_split(src0->buffer);
 
     // Dense ESIMD dequant GEMM (on by default) for the products where it beats the other kernels: more columns than
@@ -8098,6 +8109,16 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             continue;
         }
 
+        int n_fused = 0;
+        if (n_fused == 0) {
+            n_fused = ggml_sycl_try_fuse_mul_mats(*sycl_ctx, cgraph, i);
+        }
+        if (n_fused > 0) {
+            forget_written(i, i + n_fused - 1);
+            i += n_fused - 1;
+            continue;
+        }
+
         // Run the window and cache updates at the convolution.
         if (conv_window.concat == nullptr && (node->op == GGML_OP_CONCAT || node->op == GGML_OP_GET_ROWS) &&
             ggml_sycl_match_conv_window(cgraph, i, conv_window)) {
@@ -8403,7 +8424,7 @@ static ggml_sycl_graph_hash ggml_sycl_hash_graph(const ggml_cgraph * cgraph) {
 // made before recording started, which SYCL graphs do not allow.
 static bool mul_mat_uses_onednn(const ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
 #if GGML_SYCL_DNNL
-    if (!g_ggml_sycl_enable_dnn) {
+    if (!g_ggml_sycl_enable_dnn || ggml_sycl_can_mul_mat_dense(ctx, dst)) {
         return false;
     }
 
@@ -8817,6 +8838,9 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
             }
         }
     };
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        i = std::max({ i, ggml_sycl_gather_mul_mats(ctx, cgraph, i) });
+    }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         if (cgraph->nodes[i]->op == GGML_OP_CONCAT || cgraph->nodes[i]->op == GGML_OP_GET_ROWS) {
             ggml_sycl_conv_window_match match;

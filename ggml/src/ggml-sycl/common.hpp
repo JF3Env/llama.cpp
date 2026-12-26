@@ -79,6 +79,7 @@ extern int g_ggml_sycl_fuse_conv_window;
 extern int g_ggml_sycl_enable_esimd;
 extern int g_ggml_sycl_mmid_esimd;
 extern std::atomic<uint64_t> g_ggml_sycl_layout_changes; // of weights, in place: launches recorded before read the old layout
+extern int g_ggml_sycl_dense_fp32;
 extern int g_ggml_sycl_dense_esimd_max_cols;
 extern int64_t g_ggml_sycl_dense_esimd_min_weights;
 extern int g_ggml_sycl_dense_esimd_gm;
