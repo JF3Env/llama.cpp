@@ -886,6 +886,9 @@ using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor
 
 class llm_graph_result;
 
+// true if an output row belongs to a sequence without a sampler, so the host needs its logits
+bool llm_graph_needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_seq_id, llama_sampler *> & samplers);
+
 struct llm_graph_params {
     const llama_model * model = nullptr;
 
@@ -932,6 +935,13 @@ struct llm_graph_params {
     llm_graph_cb cb;
 
     llm_graph_result * res;
+
+    // an encoder graph always returns its logits
+    // an adapter can change the output layer, then the logits cannot be computed on demand
+    bool needs_raw_logits() const {
+        return gtype == LLM_GRAPH_TYPE_ENCODER || llm_graph_needs_raw_logits(ubatch, samplers) ||
+            (cparams.logits_on_demand && loras && !loras->empty());
+    }
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
@@ -989,6 +999,10 @@ struct llm_graph_params {
                     ubatch.seq_id[i][0] != other.ubatch.seq_id[i][0]) {
                     return false;
                 }
+            }
+
+            if (needs_raw_logits() != other.needs_raw_logits()) {
+                return false;
             }
         }
 
@@ -1074,6 +1088,8 @@ public:
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+
+    bool raw_logits = false; // t_logits is an output of the graph
 
     std::vector<ggml_tensor *> t_layer_inp;
 
