@@ -687,6 +687,15 @@ Rules for this backend, from the three defects of [BIB-494](bibliography/BIB-494
 - A weight in another layout has more readers than the kernels made for it: reading back, copies, views, `GET_ROWS`, other graphs. Each of them needs the layout of the file or a check (`DEF-048`).
 - Each new kind of such memory or layout gets a case in `tests/test-graph-replay`.
 
+### Experts in RAM: the RTX 4070
+
+The card has 12 GB, so the experts stay in RAM, a cache on the card holds a part of them, and the CPU computes a share of the misses at the same time (`--cpu-moe`, `--moe-cache-mib`, `--moe-cache-cpu-share`). Measured on 2026-12-26 with `spec_bench.py --nvidia` (`MEASURED_LOCAL`):
+
+- UD-Q4_K_XL with the DFlash-2 drafter, 190,000 tokens of context (`-c 204800`), tools, temperature 1.0, cache of 5200 MiB, 2 prompts per category: 72.7 tok/s without the CPU, 94.4 with a share of 0.5, 114.3 with 0.7 and 116.4 with 0.9.
+- The same with `-ub 1024` and 4850 MiB, 3 prompts per category: 112.3 tok/s with a path limit of 0.25, 114.4 with 0.4 and 108.6 with 0.55, all with a share of 0.8, and 102.0 with 0.4 and a share of 0.95. The three limits do not differ by more than the noise.
+- A prompt of 39,732 tokens: 497 tok/s with `-ub 512`, 801 with `-ub 1024`. `-ub 2048` does not start with 4350 MiB, `-ub 4096` not with 3200 MiB.
+- With both cards in the board the 4070 has 8 lanes: 13.1 GB/s from RAM, against about 21 GB/s noted before. The build of 2026-12-21, with the same prompt and settings as then, loses most without the CPU share: 103.3 to 83.3 tok/s with 262144 tokens of context, 87.2 to 61.8 with 409600. With the CPU share it is 105.7 to about 96, and 96.9 to about 87.
+
 ## 11. For another model or another GPU
 
 First of all, search for results with the same model on the same card, also from engines that you do not use. Look at their pull requests and changelogs, not only at papers. Here the first survey covered `llama.cpp`, vLLM, SGLang and engines for NVIDIA cards. Strata, with the same files on the same card, was found only in the third search. Arcane, which runs the same target file and publishes its rounds, was found in the fourth, in the repository of a single person. Their times per round would have been better references from the start than any projection.
