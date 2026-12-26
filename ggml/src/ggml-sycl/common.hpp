@@ -78,6 +78,7 @@ extern int g_ggml_sycl_enable_fusion;
 extern int g_ggml_sycl_fuse_conv_window;
 extern int g_ggml_sycl_enable_esimd;
 extern int g_ggml_sycl_mmid_esimd;
+extern int g_ggml_sycl_moe_tiles;
 extern std::atomic<uint64_t> g_ggml_sycl_layout_changes; // of weights, in place: launches recorded before read the old layout
 extern int g_ggml_sycl_dense_fp32;
 extern int g_ggml_sycl_dense_esimd_max_cols;
@@ -369,6 +370,7 @@ inline dpct::err0 ggml_sycl_set_device(const int device) try {
 struct optimize_feature {
     bool reorder=false;
     bool onednn_optimized_gemm=false;
+    bool tiles=false; // the layout of tiles.hpp
     bool plain=false; // a graph uses the weight in a way that needs the layout of the file
     bool no_tiles=false; // the same, but `reorder` is allowed
 };

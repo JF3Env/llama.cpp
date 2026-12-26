@@ -7,6 +7,7 @@
 #include "ggml-backend-impl.h"
 #include "lightning-indexer.hpp"
 #include "mmvq.hpp"
+#include "moe-tiles.hpp"
 #include "norm.hpp"
 #include "rope.hpp"
 #include "set_rows.hpp"
@@ -2202,7 +2203,7 @@ static bool sycl_match_hc_pre_from_mm(
         if (w == nullptr || act == nullptr || x == nullptr) {
             return false;
         }
-        if ((w->type != GGML_TYPE_Q6_K && w->type != GGML_TYPE_Q8_0) || w->ne[0] != QK_K || w->ne[2] != 1 || w->ne[3] != 1) {
+        if ((w->type != GGML_TYPE_Q6_K && w->type != GGML_TYPE_Q8_0) || w->ne[0] != QK_K || w->ne[2] != 1 || w->ne[3] != 1 || ggml_sycl_is_in_tiles(w)) {
             return false;
         }
         if (act->type != GGML_TYPE_F32 || act->ne[0] != QK_K || act->ne[1] < 1 || act->ne[1] > 16 ||

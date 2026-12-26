@@ -5,6 +5,7 @@
 #include "dense-kernels.hpp"
 #include "fusion.hpp"
 #include "ggml-backend-impl.h"
+#include "moe-tiles.hpp"
 
 #include <algorithm>
 
@@ -90,7 +91,7 @@ static bool feeds_glu(const ggml_cgraph * cgraph, int i) {
 
 static bool can_share_launch(const ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
     const ggml_tensor * t = cgraph->nodes[i];
-    return ggml_sycl_can_mul_mat_dense(ctx, t) && (t->src[0]->type == GGML_TYPE_Q8_0 || t->src[0]->type == GGML_TYPE_BF16) && !ggml_sycl_has_scale(t) &&
+    return ggml_sycl_can_mul_mat_dense(ctx, t) && (t->src[0]->type == GGML_TYPE_Q8_0 || t->src[0]->type == GGML_TYPE_BF16) && !ggml_sycl_is_in_tiles(t->src[0]) && !ggml_sycl_has_scale(t) &&
            !feeds_glu(cgraph, i);
 }
 
