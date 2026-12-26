@@ -40,7 +40,14 @@ With the drafter (`dflash-v9`, Q8_0, up to 7 tokens), K/V in Q8_0, greedy, promp
 
 One block with 18 requests for each build. The tokens per round are about equal, so the gain is the time of a round. This build of upstream compiled its kernels at run time, ours before it for `bmg_g31`. Upstream built like ours gives the same: 159.4 tok/s against 412.2 in 2 blocks, prompt 1,146 to 1,176 tok/s, answer 86 to 87 tok/s (one run of 78). The upstream build ran with `SYCL_CACHE_PERSISTENT=0`: with 1 it stops with a segmentation fault in `libsycl` (`PersistentDeviceCodeCache::getItemFromDisc`). The cause is not known.
 
-Not measured yet: 400,000 tokens of context.
+Behind 400,000 tokens of context, without tools, greedy, `--blocks 1 --prompts 4`, both builds for `bmg_g31`:
+
+| Build | tok/s | ms per round | tokens per round |
+|---|---|---|---|
+| Upstream, graphs off | 88.2 | 50.4 | 3.48 |
+| This fork, graphs on, `--spec-draft-vocab 0 --spec-draft-p-path 0.25` | 369.5 | 11.0 | 3.38 |
+
+Upstream read the 400,000 tokens with 366 to 368 tok/s. It also had 2.94 page faults from the disk or the swap in each round, this fork 0.01, and what they cost is not known.
 
 ## Work on one row
 
