@@ -3,12 +3,28 @@
 #include "ggml-cpu.h"
 #include "repack.h"
 #include "traits.h"
+#include "vec.h"
 #include "ggml-impl.h"
 #include "amx/amx.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <condition_variable>
+#include <fstream>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#    include <immintrin.h>
+#endif
+
+#if defined(__linux__)
+#    include <pthread.h>
+#    include <sched.h>
+#endif
 
 #ifdef GGML_USE_CPU_HBM
 #    include "hbm.h"
@@ -757,6 +773,420 @@ static ggml_backend_feature * ggml_backend_cpu_get_features(ggml_backend_reg_t r
     GGML_UNUSED(reg);
 }
 
+static constexpr int MOE_FAST_MAX_TOKENS = 8;
+static constexpr int MOE_FAST_MAX_ITEMS  = 64;     // (token, expert) pairs of one call
+static constexpr int MOE_FAST_SPIN       = 100000; // polls before a worker sleeps
+static constexpr int MOE_FAST_SWIGLU_N   = 8;      // the SIMD width of ggml_vec_swiglu_f32
+
+static inline void moe_fast_relax() {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_pause();
+#elif defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+    __asm__ __volatile__("yield" ::: "memory");
+#endif
+}
+
+struct moe_fast_topology {
+    std::vector<int> cpus;
+    int n_pcores = 0;
+    int n_phys   = 0;
+};
+
+static moe_fast_topology moe_fast_detect_topology() {
+    moe_fast_topology topo;
+#if defined(__linux__)
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    std::vector<int> allowed;
+    if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+        for (int c = 0; c < CPU_SETSIZE; ++c) {
+            if (CPU_ISSET(c, &mask)) {
+                allowed.push_back(c);
+            }
+        }
+    }
+    if (allowed.empty()) {
+        return topo;
+    }
+    struct core_info {
+        int primary = -1;
+        long max_freq = 0;
+        std::vector<int> cpus;
+    };
+    std::vector<core_info> cores;
+    for (int c : allowed) {
+        int first_sib = c;
+        {
+            std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/topology/thread_siblings_list");
+            int v = -1;
+            if (f >> v) {
+                first_sib = v;
+            }
+        }
+        long freq = 0;
+        {
+            std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/cpufreq/cpuinfo_max_freq");
+            f >> freq;
+        }
+        auto it = std::find_if(cores.begin(), cores.end(), [&](const core_info & ci) { return ci.primary == first_sib; });
+        if (it == cores.end()) {
+            cores.push_back({ first_sib, freq, { c } });
+        } else {
+            it->cpus.push_back(c);
+            if (freq > it->max_freq) {
+                it->max_freq = freq;
+            }
+        }
+    }
+    // Physical cores sorted by max frequency first (P-cores before E-cores), then SMT siblings.
+    std::stable_sort(cores.begin(), cores.end(), [](const core_info & a, const core_info & b) {
+        return a.max_freq > b.max_freq;
+    });
+    const long top_freq = cores.empty() ? 0 : cores[0].max_freq;
+    topo.n_phys = (int) cores.size();
+    for (const auto & ci : cores) {
+        if (top_freq == 0 || ci.max_freq * 10 >= top_freq * 9) {
+            topo.n_pcores++;
+        }
+        topo.cpus.push_back(ci.cpus[0]);
+    }
+    for (const auto & ci : cores) {
+        for (size_t i = 1; i < ci.cpus.size(); ++i) {
+            topo.cpus.push_back(ci.cpus[i]);
+        }
+    }
+#endif
+    return topo;
+}
+
+struct ggml_cpu_moe_fast {
+    int  req_threads  = 0;
+    int  n_threads    = 0;
+    bool dedicate_all = false;
+    std::vector<std::thread> workers;
+    alignas(64) std::atomic<uint64_t> gen{0};
+    alignas(64) std::atomic<int>      done{0};
+    alignas(64) std::atomic<int>      sleeping{0};
+    std::atomic<bool>                 stop{false};
+    std::mutex                        mtx;
+    std::condition_variable           cv;
+
+    void (*job_fn)(int, int, void *) = nullptr;
+    void * job_arg = nullptr;
+
+    std::vector<uint8_t> in_vec;
+    std::vector<float>   hid_f32;
+    std::vector<uint8_t> hid_vec;
+
+    void shutdown() {
+        if (!workers.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                stop.store(true, std::memory_order_seq_cst);
+                gen.fetch_add(1, std::memory_order_seq_cst);
+            }
+            cv.notify_all();
+            for (auto & w : workers) {
+                w.join();
+            }
+            workers.clear();
+            stop.store(false, std::memory_order_relaxed);
+            sleeping.store(0, std::memory_order_relaxed);
+        }
+        req_threads  = 0;
+        n_threads    = 0;
+        dedicate_all = false;
+    }
+
+    void resize(int nth_req) {
+        nth_req = std::max(1, nth_req);
+        if (nth_req == req_threads) {
+            return;
+        }
+        shutdown();
+        req_threads = nth_req;
+        const moe_fast_topology topo = moe_fast_detect_topology();
+        int nth = nth_req;
+        // On hybrid CPUs (P-cores + E-cores), cap static parallel slices to P-cores so slow E-cores never stall the barrier.
+        if (topo.n_pcores >= 4 && topo.n_pcores < topo.n_phys && nth > topo.n_pcores) {
+            nth = topo.n_pcores;
+        }
+        n_threads = nth;
+        if (nth <= 1) {
+            return;
+        }
+        // When spare logical CPUs exist, dedicate all nth pinned P-core workers so the unpinned caller never collides with a worker core.
+        dedicate_all = topo.cpus.size() >= (size_t) nth + 2;
+        const int start_t = dedicate_all ? 0 : 1;
+        const uint64_t init_gen = gen.load(std::memory_order_relaxed);
+        workers.reserve(nth - start_t);
+        for (int t = start_t; t < nth; ++t) {
+            const int pin_cpu = (size_t) t < topo.cpus.size() ? topo.cpus[t] : -1;
+            workers.emplace_back([this, t, pin_cpu, init_gen]() {
+#if defined(__linux__)
+                if (pin_cpu >= 0) {
+                    cpu_set_t cs;
+                    CPU_ZERO(&cs);
+                    CPU_SET(pin_cpu, &cs);
+                    pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
+                }
+#else
+                GGML_UNUSED(pin_cpu);
+#endif
+                uint64_t my_gen = init_gen;
+                for (;;) {
+                    uint64_t g = gen.load(std::memory_order_acquire);
+                    if (g == my_gen) {
+                        for (int spin = 0; spin < MOE_FAST_SPIN; ++spin) {
+                            if (stop.load(std::memory_order_relaxed)) {
+                                return;
+                            }
+                            g = gen.load(std::memory_order_acquire);
+                            if (g != my_gen) {
+                                break;
+                            }
+                            moe_fast_relax();
+                        }
+                        if (g == my_gen) {
+                            std::unique_lock<std::mutex> lk(mtx);
+                            sleeping.fetch_add(1, std::memory_order_seq_cst);
+                            cv.wait(lk, [&]() {
+                                return stop.load(std::memory_order_seq_cst) || gen.load(std::memory_order_seq_cst) != my_gen;
+                            });
+                            sleeping.fetch_sub(1, std::memory_order_seq_cst);
+                            if (stop.load(std::memory_order_acquire)) {
+                                return;
+                            }
+                            g = gen.load(std::memory_order_acquire);
+                        }
+                    }
+                    if (stop.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    my_gen = g;
+                    job_fn(t, n_threads, job_arg);
+                    done.fetch_add(1, std::memory_order_release);
+                }
+            });
+        }
+    }
+
+    void run(void (*f)(int, int, void *), void * a) {
+        if (n_threads <= 1) {
+            f(0, 1, a);
+            return;
+        }
+        job_fn  = f;
+        job_arg = a;
+        done.store(0, std::memory_order_relaxed);
+        gen.fetch_add(1, std::memory_order_seq_cst);
+        if (sleeping.load(std::memory_order_seq_cst) > 0) {
+            std::lock_guard<std::mutex> lk(mtx);
+            cv.notify_all();
+        }
+        if (!dedicate_all) {
+            f(0, n_threads, a);
+        }
+        const int target = dedicate_all ? n_threads : n_threads - 1;
+        while (done.load(std::memory_order_acquire) < target) {
+            moe_fast_relax();
+        }
+    }
+
+    ~ggml_cpu_moe_fast() {
+        shutdown();
+    }
+};
+
+// the rows of the weights read the inputs in the vec_dot type of the weights: in_vec per token, hid_vec per item
+struct ggml_cpu_moe_fast_job {
+    const uint8_t * w_gate;
+    const uint8_t * w_up;
+    const uint8_t * w_down;
+    size_t gate_nb1, gate_nb2;
+    size_t up_nb1, up_nb2;
+    size_t down_nb1, down_nb2;
+    const uint8_t * in_vec;
+    size_t in_vec_row;
+    float * hid_f32;
+    const uint8_t * hid_vec;
+    size_t hid_vec_row;
+    float * out;
+    int n_used;
+    int n_embd;
+    int n_ff;
+    int n_active;
+    struct item {
+        int slot;
+        int tok;
+        int exp;
+    } items[MOE_FAST_MAX_ITEMS];
+    ggml_vec_dot_t dot_gate;
+    ggml_vec_dot_t dot_up;
+    ggml_vec_dot_t dot_down;
+};
+
+// calls f(a, r, n) for the rows [r, r + n) of item a, over the part ith of nth of all n_active x n_rows rows
+template <typename F>
+static void moe_fast_for_rows(int ith, int nth, int n_active, int n_rows, F && f) {
+    const int total = n_active * n_rows;
+    const int end   = ((ith + 1) * total) / nth;
+    for (int idx = (ith * total) / nth; idx < end;) {
+        const int a = idx / n_rows;
+        const int r = idx % n_rows;
+        const int n = std::min(end - idx, n_rows - r);
+        f(a, r, n);
+        idx += n;
+    }
+}
+
+static void moe_fast_phase1(int ith, int nth, void * ptr) {
+    const auto * j = (const ggml_cpu_moe_fast_job *) ptr;
+    moe_fast_for_rows(ith, nth, j->n_active, j->n_ff, [&](int a, int r, int n) {
+        const int e = j->items[a].exp;
+        const uint8_t * wg = j->w_gate + (size_t) e * j->gate_nb2 + (size_t) r * j->gate_nb1;
+        const uint8_t * wu = j->w_up   + (size_t) e * j->up_nb2   + (size_t) r * j->up_nb1;
+        const uint8_t * x  = j->in_vec + (size_t) j->items[a].tok * j->in_vec_row;
+        float * dst = j->hid_f32 + (size_t) a * j->n_ff + r;
+        for (int k = 0; k < n; k += MOE_FAST_SWIGLU_N) {
+            const int chunk = std::min(MOE_FAST_SWIGLU_N, n - k);
+            float gv[MOE_FAST_SWIGLU_N] = {}, uv[MOE_FAST_SWIGLU_N] = {}, yv[MOE_FAST_SWIGLU_N];
+            for (int c = 0; c < chunk; ++c) {
+                j->dot_gate(j->n_embd, &gv[c], 0, wg + (size_t) (k + c) * j->gate_nb1, 0, x, 0, 1);
+                j->dot_up  (j->n_embd, &uv[c], 0, wu + (size_t) (k + c) * j->up_nb1,   0, x, 0, 1);
+            }
+            // full SIMD width also for the tail, so the result matches ggml_compute_forward_swiglu_f32 bit for bit
+            ggml_vec_swiglu_f32(MOE_FAST_SWIGLU_N, yv, gv, uv);
+            memcpy(dst + k, yv, (size_t) chunk * sizeof(float));
+        }
+    });
+}
+
+static void moe_fast_phase2(int ith, int nth, void * ptr) {
+    const auto * j = (const ggml_cpu_moe_fast_job *) ptr;
+    moe_fast_for_rows(ith, nth, j->n_active, j->n_embd, [&](int a, int r, int n) {
+        const int row = j->items[a].tok * j->n_used + j->items[a].slot;
+        const uint8_t * wd = j->w_down + (size_t) j->items[a].exp * j->down_nb2 + (size_t) r * j->down_nb1;
+        const uint8_t * h  = j->hid_vec + (size_t) a * j->hid_vec_row;
+        float * dst = j->out + (size_t) row * j->n_embd + r;
+        for (int k = 0; k < n; ++k) {
+            j->dot_down(j->n_ff, dst + k, 0, wd + (size_t) k * j->down_nb1, 0, h, 0, 1);
+        }
+    });
+}
+
+// the rows of src (n values each) in type: src itself for F32, else converted into buf; used selects the rows, nullptr for all
+static const uint8_t * moe_fast_vec_rows(ggml_type type, const float * src, int n_rows, int n, const bool * used,
+        std::vector<uint8_t> & buf, size_t & row_size) {
+    if (type == GGML_TYPE_F32) {
+        row_size = (size_t) n * sizeof(float);
+        return (const uint8_t *) src;
+    }
+    row_size = ggml_row_size(type, n);
+    if (buf.size() < (size_t) n_rows * row_size) {
+        buf.resize((size_t) n_rows * row_size);
+    }
+    const auto from_float = ggml_get_type_traits_cpu(type)->from_float;
+    for (int i = 0; i < n_rows; ++i) {
+        if (used == nullptr || used[i]) {
+            from_float(src + (size_t) i * n, buf.data() + (size_t) i * row_size, n);
+        }
+    }
+    return buf.data();
+}
+
+static void * ggml_backend_cpu_moe_fast_init(int n_threads) {
+    ggml_cpu_init();
+    auto * pool = new ggml_cpu_moe_fast();
+    pool->resize(n_threads);
+    return pool;
+}
+
+static void ggml_backend_cpu_moe_fast_free(void * handle) {
+    delete (ggml_cpu_moe_fast *) handle;
+}
+
+static bool ggml_backend_cpu_moe_fast_run(
+        void * handle, int n_threads,
+        const struct ggml_tensor * w_gate, const struct ggml_tensor * w_up, const struct ggml_tensor * w_down,
+        const float * input, const int32_t * host_ids, int n_used, int n_tokens, float * out) {
+    if (handle == nullptr || w_gate == nullptr || w_up == nullptr || w_down == nullptr || n_tokens <= 0 || n_tokens > MOE_FAST_MAX_TOKENS) {
+        return false;
+    }
+    const auto * tr_gate = ggml_get_type_traits_cpu(w_gate->type);
+    const auto * tr_up   = ggml_get_type_traits_cpu(w_up->type);
+    const auto * tr_down = ggml_get_type_traits_cpu(w_down->type);
+    if (tr_gate->vec_dot == nullptr || tr_up->vec_dot == nullptr || tr_down->vec_dot == nullptr ||
+            tr_gate->vec_dot_type != tr_up->vec_dot_type) {
+        return false;
+    }
+    const ggml_type in_qtype  = tr_gate->vec_dot_type;
+    const ggml_type hid_qtype = tr_down->vec_dot_type;
+    const auto * tr_in  = ggml_get_type_traits_cpu(in_qtype);
+    const auto * tr_hid = ggml_get_type_traits_cpu(hid_qtype);
+    if ((in_qtype != GGML_TYPE_F32 && tr_in->from_float == nullptr) ||
+            (hid_qtype != GGML_TYPE_F32 && tr_hid->from_float == nullptr)) {
+        return false;
+    }
+    const int n_embd = (int) w_gate->ne[0];
+    const int n_ff   = (int) w_gate->ne[1];
+    if (w_up->ne[0] != n_embd || w_up->ne[1] != n_ff || w_down->ne[0] != n_ff || w_down->ne[1] != n_embd ||
+            w_gate->nb[0] != ggml_type_size(w_gate->type) ||
+            w_up->nb[0]   != ggml_type_size(w_up->type)   ||
+            w_down->nb[0] != ggml_type_size(w_down->type)) {
+        return false;
+    }
+
+    ggml_cpu_moe_fast_job job{};
+    bool tok_used[MOE_FAST_MAX_TOKENS] = { false };
+    for (int tok = 0; tok < n_tokens; ++tok) {
+        for (int slot = 0; slot < n_used; ++slot) {
+            const int32_t e = host_ids[tok * n_used + slot];
+            if (e >= 0) {
+                if (job.n_active >= MOE_FAST_MAX_ITEMS) {
+                    return false;
+                }
+                job.items[job.n_active++] = { slot, tok, e };
+                tok_used[tok] = true;
+            }
+        }
+    }
+    if (job.n_active == 0) {
+        return true;
+    }
+    // the items of one expert read its weights one after another
+    std::sort(job.items, job.items + job.n_active, [](const ggml_cpu_moe_fast_job::item & a, const ggml_cpu_moe_fast_job::item & b) {
+        return a.exp < b.exp;
+    });
+
+    auto * pool = (ggml_cpu_moe_fast *) handle;
+    pool->resize(n_threads);
+    if (pool->hid_f32.size() < (size_t) job.n_active * n_ff) {
+        pool->hid_f32.resize((size_t) job.n_active * n_ff);
+    }
+
+    job.w_gate   = (const uint8_t *) w_gate->data;
+    job.w_up     = (const uint8_t *) w_up->data;
+    job.w_down   = (const uint8_t *) w_down->data;
+    job.gate_nb1 = w_gate->nb[1]; job.gate_nb2 = w_gate->nb[2];
+    job.up_nb1   = w_up->nb[1];   job.up_nb2   = w_up->nb[2];
+    job.down_nb1 = w_down->nb[1]; job.down_nb2 = w_down->nb[2];
+    job.in_vec   = moe_fast_vec_rows(in_qtype, input, n_tokens, n_embd, tok_used, pool->in_vec, job.in_vec_row);
+    job.hid_f32  = pool->hid_f32.data();
+    job.out      = out;
+    job.n_used   = n_used;
+    job.n_embd   = n_embd;
+    job.n_ff     = n_ff;
+    job.dot_gate = tr_gate->vec_dot;
+    job.dot_up   = tr_up->vec_dot;
+    job.dot_down = tr_down->vec_dot;
+
+    pool->run(moe_fast_phase1, &job);
+    job.hid_vec = moe_fast_vec_rows(hid_qtype, job.hid_f32, job.n_active, n_ff, nullptr, pool->hid_vec, job.hid_vec_row);
+    pool->run(moe_fast_phase2, &job);
+    return true;
+}
+
 static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (strcmp(name, "ggml_backend_set_n_threads") == 0) {
         ggml_backend_set_n_threads_t fct = ggml_backend_cpu_set_n_threads;
@@ -794,6 +1224,15 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (strcmp(name, "ggml_backend_cpu_set_threadpool") == 0) {
         return (void *)ggml_backend_cpu_set_threadpool;
+    }
+    if (strcmp(name, "ggml_backend_cpu_moe_fast_init") == 0) {
+        return (void *)ggml_backend_cpu_moe_fast_init;
+    }
+    if (strcmp(name, "ggml_backend_cpu_moe_fast_free") == 0) {
+        return (void *)ggml_backend_cpu_moe_fast_free;
+    }
+    if (strcmp(name, "ggml_backend_cpu_moe_fast_run") == 0) {
+        return (void *)ggml_backend_cpu_moe_fast_run;
     }
 
     return NULL;
