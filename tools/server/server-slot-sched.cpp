@@ -462,8 +462,12 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     return true;
 }
 
-static bool is_better_match(size_t lcp, float f_keep, size_t lcp_best, float f_keep_best) {
-    return f_keep >= 0.25f && f_keep > f_keep_best && lcp > lcp_best;
+// lcp: the tokens that a saved prompt of n_tokens shares with the new one
+// it must share more than the best prompt so far, and keep a larger part of its own tokens or gain more tokens than it drops
+static bool is_better_match(size_t lcp, size_t n_tokens, size_t lcp_best, float f_keep_best) {
+    const float f_keep = float(lcp) / n_tokens;
+
+    return lcp > lcp_best && f_keep >= 0.25f && (f_keep > f_keep_best || lcp - lcp_best >= n_tokens - lcp);
 }
 
 server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min) {
@@ -478,7 +482,7 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
 
         const size_t n_prefix_cur = tokens.get_common_prefix(it->tokens);
 
-        if (is_better_match(n_prefix_cur, float(n_prefix_cur) / n_cur, n_prefix_best, f_keep_min)) {
+        if (is_better_match(n_prefix_cur, n_cur, n_prefix_best, f_keep_min)) {
             n_prefix_best = n_prefix_cur;
             it_best       = it;
         }
@@ -784,7 +788,7 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
 
         SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
 
-        if (is_better_match(lcp_cur, f_keep_cur, lcp, f_keep_best)) {
+        if (is_better_match(lcp_cur, it->prompt.tokens.size(), lcp, f_keep_best)) {
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
             lcp         = lcp_cur;
