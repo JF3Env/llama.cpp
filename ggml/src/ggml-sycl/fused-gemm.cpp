@@ -1,6 +1,7 @@
 #include "fused-gemm.hpp"
 #include "fused-gemm-esimd.hpp"
 
+#include "expert-schedule-kernels.hpp"
 #include "xmx.hpp"
 
 namespace mx = ggml_sycl_xmx::matrix;
@@ -44,39 +45,50 @@ static int fg_pick_combo(dpct::queue_ptr stream, ggml_type src0_type, ggml_type 
     return xmx_pick_combo(stream, src0_type, src1_type, src1_prec, g_ggml_sycl_xmx_gather_shapes);
 }
 
-// Upper bound on the tile count when total_rows rows are routed to n_as experts: the worst case gives
-// each expert one row and fills whole tiles with the rest. The bound depends only on the shape, not
-// on the routing, so the pool reuses one buffer every ubatch instead of keeping one per size seen.
-static constexpr int64_t grouped_gemm_max_tiles(int64_t total_rows, int64_t n_as, int64_t BN) {
-    return total_rows <= n_as ? total_rows : n_as + (total_rows - n_as) / BN;
-}
 // Tiles do not cross experts, so the bound is not ceil(total_rows / BN): 34 rows over 2 experts with
 // BN = 16 split 17 + 17 need 2 + 2 tiles, where the ceil gives 3.
-static_assert(grouped_gemm_max_tiles(34, 2, 16) == 4);
+static_assert(ggml_sycl_mmid_max_tiles(34, 2, 16) == 4);
 
-// src1 [N][K] -> packed [K/V][Npad][V] so B tiles load straight from global memory
+// src1 [N][K] -> packed [K/V][Npad][V] via 16x16 SLM transpose so both loads and stores coalesce
 template <typename E, typename T_src>
 static void fused_gemm_pack_b(const T_src * y, typename E::store * packed, int N, int Npad, int K,
                               dpct::queue_ptr stream) {
     constexpr int V   = 4 / sizeof(typename E::store);
     const int     kqs = K / V;
-    stream->parallel_for(sycl::range<1>((size_t) Npad * kqs), [=](sycl::id<1> id) {
-        const int idx = id[0];
-        const int n   = idx / kqs;
-        const int kq  = idx - n * kqs;
-        typename E::store vals[V] = {};
-        if (n < N) {
-            const T_src * src = y + (size_t) n * K + V * kq;
+    const size_t  n_tiles = (size_t) ((Npad + 15) / 16);
+    const size_t  k_tiles = (size_t) ((kqs + 15) / 16);
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<uint32_t, 1> slm(sycl::range<1>(16 * 17), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>(n_tiles * 16, k_tiles * 16), sycl::range<2>(16, 16)),
+            [=](sycl::nd_item<2> it) {
+                const int ln = it.get_local_id(0);
+                const int lk = it.get_local_id(1);
+                const int bn = it.get_group(0) * 16;
+                const int bk = it.get_group(1) * 16;
+
+                const int rn = bn + ln;
+                const int rk = bk + lk;
+                uint32_t  packed32 = 0;
+                if (rn < N && rk < kqs) {
+                    typename E::store vals[V];
+                    const T_src *     src = y + (size_t) rn * K + (size_t) V * rk;
 #pragma unroll
-            for (int v = 0; v < V; ++v) {
-                vals[v] = E::cvt((float) src[v]);
-            }
-        }
-        typename E::store * out = packed + ((size_t) kq * Npad + n) * V;
-#pragma unroll
-        for (int v = 0; v < V; ++v) {
-            out[v] = vals[v];
-        }
+                    for (int v = 0; v < V; ++v) {
+                        vals[v] = E::cvt((float) src[v]);
+                    }
+                    memcpy(&packed32, vals, sizeof(packed32));
+                }
+                slm[ln * 17 + lk] = packed32;
+                sycl::group_barrier(it.get_group());
+
+                const int wn = bn + lk;
+                const int wk = bk + ln;
+                if (wn < Npad && wk < kqs) {
+                    uint32_t * out = reinterpret_cast<uint32_t *>(packed + ((size_t) wk * Npad + wn) * V);
+                    *out           = slm[lk * 17 + ln];
+                }
+            });
     });
 }
 
@@ -178,18 +190,48 @@ static __dpct_inline__ void fg_pack_quarter(const float * __restrict__ t, typena
     }
 }
 
+static __dpct_inline__ void fg_iq4nl_codes_to_int8_pair(const uint32_t q4, int & val1, int & val2) {
+    constexpr uint32_t M = 0x11111111u;
+    const uint32_t c0 = q4 & M;
+    const uint32_t c1 = (q4 >> 1) & M;
+    const uint32_t c2 = (q4 >> 2) & M;
+    const uint32_t c3 = (q4 >> 3) & M;
+
+    const uint32_t t7E   = (c0 ^ c1) | (c0 ^ c2);
+    const uint32_t c9_14 = c3 & t7E;
+    const uint32_t hi    = (q4 - c9_14) ^ 0x88888888u;
+
+    const uint32_t t08   = c0 & c1 & ~c2;
+    const uint32_t b0_f0 = (~c2 & (~c0 | c1)) | (c2 & ~c1);
+    const uint32_t b0    = ((c3 & ~t08) | (~c3 & b0_f0)) & M;
+    const uint32_t b1_f0 = (~c2 & c1 & c0) | (c2 & (~c0 | c1));
+    const uint32_t b1    = ((c3 & t08) | (~c3 & b1_f0)) & M;
+    const uint32_t b2_f0 = (c1 ^ c2) | (c2 & c0);
+    const uint32_t b2_f1 = (~c2 & c0) | (c2 & ~c1);
+    const uint32_t b2    = ((c3 & b2_f1) | (~c3 & b2_f0)) & M;
+    const uint32_t b3_f1 = (~c2 & (c0 ^ c1)) | (c2 & c1 & ~c0);
+    const uint32_t b3    = ((c3 & b3_f1) | (~c3 & t7E)) & M;
+
+    const uint32_t lo = b0 | (b1 << 1) | (b2 << 2) | (b3 << 3);
+
+    val1 = (int) ((lo & 0x0f0f0f0fu) | ((hi & 0x0f0f0f0fu) << 4));
+    val2 = (int) (((lo >> 4) & 0x0f0f0f0fu) | (hi & 0xf0f0f0f0u));
+}
+
 template <> struct fg_a<block_iq4_nl> {
     template <typename E, typename P> static __dpct_inline__ void stage(const P & p, const int, typename E::pair * a) {
         using L            = ggml_sycl_layout<block_iq4_nl>;
         const float     d  = fg_f16(p.template f<L::D>());
         const auto      qb = fg_load<16>(p.template f<L::QS>());
-        const uint8_t * qs = qb.b;
+        const uint32_t * qw = reinterpret_cast<const uint32_t *>(qb.b);
 #pragma unroll
-        for (int j = 0; j < QK4_NL / 2; j += 2) {
-            const uint8_t q0 = qs[j];
-            const uint8_t q1 = qs[j + 1];
-            a[j / 2]         = E::make(d * kvalues_iq4nl[q0 & 0xf], d * kvalues_iq4nl[q1 & 0xf]);
-            a[j / 2 + 8]     = E::make(d * kvalues_iq4nl[q0 >> 4], d * kvalues_iq4nl[q1 >> 4]);
+        for (int k = 0; k < 4; ++k) {
+            int v1, v2;
+            fg_iq4nl_codes_to_int8_pair(qw[k], v1, v2);
+            a[2 * k + 0]     = E::make(d * (int8_t) (v1 >>  0), d * (int8_t) (v1 >>  8));
+            a[2 * k + 1]     = E::make(d * (int8_t) (v1 >> 16), d * (int8_t) (v1 >> 24));
+            a[2 * k + 8]     = E::make(d * (int8_t) (v2 >>  0), d * (int8_t) (v2 >>  8));
+            a[2 * k + 9]     = E::make(d * (int8_t) (v2 >> 16), d * (int8_t) (v2 >> 24));
         }
     }
 };
@@ -235,11 +277,16 @@ template <> struct fg_a<block_iq4_xs> {
         const int       sl = (*p.template f<L::SL>(ib / 2) >> (4 * (ib % 2))) & 0xf;
         const int       sh = (fg_u16(p.template f<L::SH>()) >> (2 * ib)) & 3;
         const float     d  = fg_f16(p.template f<L::D>()) * ((sl | (sh << 4)) - 32);
-        const uint8_t * q4 = p.template f<L::QS>(16 * ib);
+        const auto      qb = fg_load<16>(p.template f<L::QS>(16 * ib));
+        const uint32_t * qw = reinterpret_cast<const uint32_t *>(qb.b);
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            a[j]     = E::make(d * kvalues_iq4nl[q4[2 * j] & 0xf], d * kvalues_iq4nl[q4[2 * j + 1] & 0xf]);
-            a[8 + j] = E::make(d * kvalues_iq4nl[q4[2 * j] >> 4], d * kvalues_iq4nl[q4[2 * j + 1] >> 4]);
+        for (int k = 0; k < 4; ++k) {
+            int v1, v2;
+            fg_iq4nl_codes_to_int8_pair(qw[k], v1, v2);
+            a[2 * k + 0]     = E::make(d * (int8_t) (v1 >>  0), d * (int8_t) (v1 >>  8));
+            a[2 * k + 1]     = E::make(d * (int8_t) (v1 >> 16), d * (int8_t) (v1 >> 24));
+            a[2 * k + 8]     = E::make(d * (int8_t) (v2 >>  0), d * (int8_t) (v2 >>  8));
+            a[2 * k + 9]     = E::make(d * (int8_t) (v2 >> 16), d * (int8_t) (v2 >> 24));
         }
     }
 };
@@ -1171,7 +1218,7 @@ static bool fg_grouped_run(ggml_type src0_type, bool reordered, const void * src
     const int64_t groups_m = (M + S::SG_ROWS - 1) / S::SG_ROWS;
     const int     Npad     = (int) (n_tiles * S::BN);
 
-    const int64_t max_tiles = grouped_gemm_max_tiles(expert_row_offsets[n_as], n_as, S::BN);
+    const int64_t max_tiles = ggml_sycl_mmid_max_tiles(expert_row_offsets[n_as], n_as, S::BN);
     GGML_ASSERT(n_tiles <= max_tiles);
     ggml_sycl_pool_alloc<ggml_sycl_grouped_gemm_tile> tiles_dev(pool, max_tiles);
     SYCL_CHECK(CHECK_TRY_ERROR(
@@ -1219,116 +1266,37 @@ bool ggml_sycl_grouped_dequant_gemm(ggml_type src0_type, bool reordered, const v
     return launched;
 }
 
-// One work-group sorts routes by expert and builds the tile table.
-static constexpr int MMID_SCHED_WG = 256;
+void ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as, int64_t n_ids,
+                                   int64_t n_tokens, int BN, mmid_row_mapping * row_mapping,
+                                   ggml_sycl_grouped_gemm_tile * tiles, dpct::queue_ptr stream) {
+    ggml_sycl_xe2::expert_schedule schedule;
+    schedule.ids       = ids_dev;
+    schedule.stride    = ids_token_stride;
+    schedule.n_slots   = (int) n_ids;
+    schedule.n_tokens  = (int) n_tokens;
+    schedule.n_experts = (int) n_as;
+    schedule.max_chunk = BN;
+    schedule.n_chunks  = (int) ggml_sycl_mmid_max_tiles(n_ids * n_tokens, n_as, BN);
+    schedule.pairs     = &row_mapping->i1;
+    schedule.chunks    = &tiles->expert;
+    ggml_sycl_xe2::launch_schedule(*stream, schedule);
+}
 
-using mmid_sched_atomic = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
-                                           sycl::memory_scope::work_group,
-                                           sycl::access::address_space::local_space>;
-
-bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as, int64_t n_ids,
-                                   int64_t n_tokens, int64_t n_tiles_max, mmid_row_mapping * row_mapping,
-                                   ggml_sycl_grouped_gemm_tile * tiles, uint32_t * expert_offsets,
-                                   dpct::queue_ptr stream) {
-    if (n_as <= 0 || n_as > GGML_SYCL_MMID_SCHED_MAX_EXPERTS || n_ids <= 0 || n_tokens <= 0 || n_ids > INT32_MAX / n_tokens) {
-        return false;
-    }
-    const int64_t n_routes = n_tokens * n_ids;
-    if (n_tiles_max < grouped_gemm_max_tiles(n_routes, n_as, GGML_SYCL_FG_BN)) {
-        return false;
-    }
-
-    stream->submit([&](sycl::handler & cgh) {
-        // l_cnt is reused: route counts, then the write cursors, then the tile count per expert
-        sycl::local_accessor<uint32_t, 1> l_cnt(n_as + 1, cgh);
-        sycl::local_accessor<uint32_t, 1> l_off(n_as + 1, cgh);
-        sycl::local_accessor<uint32_t, 1> l_toff(n_as + 1, cgh);
-        cgh.parallel_for(
-            sycl::nd_range<1>(MMID_SCHED_WG, MMID_SCHED_WG),
-            [=](sycl::nd_item<1> item) {
-                const auto     grp = item.get_group();
-                const int64_t  tid = item.get_local_id(0);
-                uint32_t * cnt  = l_cnt.get_multi_ptr<sycl::access::decorated::no>().get();
-                uint32_t * off  = l_off.get_multi_ptr<sycl::access::decorated::no>().get();
-                uint32_t * toff = l_toff.get_multi_ptr<sycl::access::decorated::no>().get();
-
-                for (int64_t e = tid; e < n_as; e += MMID_SCHED_WG) {
-                    cnt[e] = 0;
-                }
-                // a dropped route must leave a row that names (0, 0) rather than stale memory
-                for (int64_t r = tid; r < n_routes; r += MMID_SCHED_WG) {
-                    row_mapping[r] = { 0, 0 };
-                }
-                sycl::group_barrier(grp);
-
-                for (int64_t r = tid; r < n_routes; r += MMID_SCHED_WG) {
-                    const int64_t   token  = r / n_ids;
-                    const int64_t   slot   = r - token * n_ids;
-                    const int32_t * id_row = (const int32_t *) ((const char *) ids_dev + token * ids_token_stride);
-                    const int32_t   e      = id_row[slot];
-                    if (e >= 0 && e < n_as) {
-                        mmid_sched_atomic(cnt[e]).fetch_add(1u);
-                    }
-                }
-                sycl::group_barrier(grp);
-
-                sycl::joint_exclusive_scan(grp, cnt, cnt + n_as, off, 0u, sycl::plus<uint32_t>());
-                sycl::group_barrier(grp);
-                if (tid == 0) {
-                    off[n_as] = off[n_as - 1] + cnt[n_as - 1];
-                }
-                sycl::group_barrier(grp);
-
-                for (int64_t e = tid; e < n_as; e += MMID_SCHED_WG) {
-                    cnt[e] = off[e];
-                }
-                sycl::group_barrier(grp);
-
-                // Atomic arrival order can differ from the host sort; each expert gets the same rows.
-                for (int64_t r = tid; r < n_routes; r += MMID_SCHED_WG) {
-                    const int64_t   token  = r / n_ids;
-                    const int64_t   slot   = r - token * n_ids;
-                    const int32_t * id_row = (const int32_t *) ((const char *) ids_dev + token * ids_token_stride);
-                    const int32_t   e      = id_row[slot];
-                    if (e >= 0 && e < n_as) {
-                        const uint32_t pos = mmid_sched_atomic(cnt[e]).fetch_add(1u);
-                        row_mapping[pos]   = { (int32_t) slot, (int32_t) token };
-                    }
-                }
-                sycl::group_barrier(grp);
-
-                for (int64_t e = tid; e < n_as; e += MMID_SCHED_WG) {
-                    cnt[e] = (off[e + 1] - off[e] + GGML_SYCL_FG_BN - 1) / GGML_SYCL_FG_BN;
-                }
-                sycl::group_barrier(grp);
-
-                sycl::joint_exclusive_scan(grp, cnt, cnt + n_as, toff, 0u, sycl::plus<uint32_t>());
-                sycl::group_barrier(grp);
-                if (tid == 0) {
-                    toff[n_as] = toff[n_as - 1] + cnt[n_as - 1];
-                }
-                sycl::group_barrier(grp);
-
-                const uint32_t n_tiles = toff[n_as];
-                for (int64_t e = tid; e < n_as; e += MMID_SCHED_WG) {
-                    const uint32_t base = off[e];
-                    const uint32_t end  = off[e + 1];
-                    for (uint32_t j = 0; j < cnt[e]; ++j) {
-                        const uint32_t n0 = base + j * GGML_SYCL_FG_BN;
-                        const uint32_t n1 = n0 + GGML_SYCL_FG_BN < end ? n0 + GGML_SYCL_FG_BN : end;
-                        tiles[toff[e] + j] = { (int32_t) e, (int32_t) n0, (int32_t) n1 };
-                    }
-                }
-                // the launch is bounded, so the unused tail must be tiles the GEMM skips
-                for (int64_t t = n_tiles + tid; t < n_tiles_max; t += MMID_SCHED_WG) {
-                    tiles[t] = { 0, 0, 0 };
-                }
-                for (int64_t e = tid; e <= n_as; e += MMID_SCHED_WG) {
-                    expert_offsets[e] = off[e];
-                }
-            });
-    });
-    return true;
+void ggml_sycl_zero_skipped_rows(const ggml_sycl_grouped_gemm_rows & dst, int64_t M, const int32_t * ids_dev,
+                                 size_t ids_token_stride, int64_t n_ids, int64_t n_tokens, dpct::queue_ptr stream) {
+    const int nth = (int) std::min<int64_t>(M, 256);
+    stream->parallel_for(
+        sycl::nd_range<2>(sycl::range<2>(n_tokens, n_ids * nth), sycl::range<2>(1, nth)), [=](sycl::nd_item<2> item) {
+            const int64_t token = item.get_group(0);
+            const int64_t slot  = item.get_group(1);
+            if (((const int32_t *) ((const char *) ids_dev + token * ids_token_stride))[slot] != -1) {
+                return;
+            }
+            float * row = (float *) (dst.base + slot * dst.nb1 + token * dst.nb2);
+            for (int64_t j = item.get_local_id(1); j < M; j += nth) {
+                row[j] = 0.0f;
+            }
+        });
 }
 
 template <typename S>
@@ -1341,18 +1309,14 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
         return false;
     } else {
         const int64_t total_rows = n_tokens * n_ids;
-        const int64_t max_tiles = grouped_gemm_max_tiles(total_rows, n_as, S::BN);
+        const int64_t max_tiles = ggml_sycl_mmid_max_tiles(total_rows, n_as, S::BN);
         if (max_tiles > INT32_MAX / S::BN) {
             return false;
         }
         const int Npad = (int) (max_tiles * S::BN);
         ggml_sycl_pool_alloc<mmid_row_mapping> rows(pool, total_rows);
         ggml_sycl_pool_alloc<ggml_sycl_grouped_gemm_tile> tiles(pool, max_tiles);
-        ggml_sycl_pool_alloc<uint32_t> offsets(pool, n_as + 1);
-        if (!ggml_sycl_build_mmid_schedule(ids_dev, ids_token_stride, n_as, n_ids, n_tokens, max_tiles,
-                                           rows.get(), tiles.get(), offsets.get(), stream)) {
-            return false;
-        }
+        ggml_sycl_build_mmid_schedule(ids_dev, ids_token_stride, n_as, n_ids, n_tokens, S::BN, rows.get(), tiles.get(), stream);
         src1.map = rows.get();
         dst.map = rows.get();
         ggml_sycl_pool_alloc<typename S::tsb> packed_b(pool, (size_t) K * Npad);
@@ -1399,18 +1363,13 @@ bool ggml_sycl_grouped_dequant_gemm_device_supported(ggml_type src0_type, bool r
     }
     const int64_t total_rows = n_ids * n_tokens;
     // The active expert count is unknown until the GPU builds the schedule.
-    if (g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
+    if (!g_ggml_sycl_enable_esimd || g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
         !ggml_sycl_xmx_gather_type_enabled(src0_type) || !fg_visit_type(src0_type, reordered, [](auto) {}) ||
         !ggml_sycl_grouped_dequant_gemm_shape_ok(src0_type, M, K, total_rows, std::min(n_as, total_rows),
                                                 (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_UNBOUNDED) != 0)) {
         return false;
     }
-    const sycl::device device = stream->get_device();
-    if (device.get_info<sycl::info::device::max_work_group_size>() < MMID_SCHED_WG ||
-        device.get_info<sycl::info::device::local_mem_size>() < 3 * (n_as + 1) * sizeof(uint32_t)) {
-        return false;
-    }
-    if (grouped_gemm_max_tiles(total_rows, n_as, GGML_SYCL_FG_BN) > INT32_MAX / GGML_SYCL_FG_BN) {
+    if (ggml_sycl_mmid_max_tiles(total_rows, n_as, GGML_SYCL_FG_BN) > INT32_MAX / GGML_SYCL_FG_BN) {
         return false;
     }
     const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, src0_type, GGML_TYPE_F32, src1_prec), src0_type, reordered);

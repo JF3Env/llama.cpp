@@ -5,6 +5,7 @@
 
 // Static-only check: fused-XMX oneDNN Graph SDPA path==flash-attn op
 // (f16 KV, no softcap/ALiBi, single stream, tuned head_dim, prefill-sized q.)
+// use_shape_limit = false: whether a smaller ubatch or one with a single stream can take the path, to size the graph reserve
 bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use_shape_limit = true);
 
 // True once a oneDNN SDPA execute has failed on this device. Not part of _supported(): that also sizes the

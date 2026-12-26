@@ -2492,7 +2492,7 @@ extern "C" {
     //   beta  : [1, H_v, n_tokens, n_seqs]
     //   state : [S_v, S_v, H_v, n_seqs] -- initial recurrent state s0
     //
-    // q, k and v are F32 or BF16 (one type for the three), the other inputs and the output are F32
+    // q, k and v are F32 or BF16 (one type for the three), the state is F32 or F16, the other inputs and the output are F32
     //
     // the output packs the attention scores [S_v, H_v, n_tokens, n_seqs] followed by the final state [S_v, S_v, H_v, n_seqs]
     //
@@ -2538,7 +2538,8 @@ extern "C" {
     // k:       [n_embd_idx, 1,          n_kv,    ne3 ]
     // weights: [n_head_idx, n_batch,    1,       ne3 ] !! prescaled !!
     // mask:    [n_kv,       n_batch,    1,       ne33] !! f16 !!
-    // res:     [n_kv,       n_batch,    1,       ne3 ]
+    //       or [2,          n_batch,    1,       ne33] !! i32 !! the keys [first, end) that each row of the batch sees
+    // res:     [n_kv,       n_batch,    1,       ne3 ] -inf for the masked keys
     //
     // broadcast:
     //   ne3 % ne33 == 0

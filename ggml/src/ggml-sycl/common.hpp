@@ -13,10 +13,13 @@
 #ifndef GGML_SYCL_COMMON_HPP
 #define GGML_SYCL_COMMON_HPP
 
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -70,10 +73,12 @@ void ggml_sycl_host_free(void* ptr);
 
 extern int g_ggml_sycl_debug;
 extern int g_ggml_sycl_enable_optimize;
+extern int g_ggml_sycl_enable_graph;
 extern int g_ggml_sycl_enable_fusion;
 extern int g_ggml_sycl_fuse_conv_window;
 extern int g_ggml_sycl_enable_esimd;
 extern int g_ggml_sycl_mmid_esimd;
+extern std::atomic<uint64_t> g_ggml_sycl_layout_changes; // of weights, in place: launches recorded before read the old layout
 extern int g_ggml_sycl_dense_esimd_max_cols;
 extern int64_t g_ggml_sycl_dense_esimd_min_weights;
 extern int g_ggml_sycl_dense_esimd_gm;
@@ -363,6 +368,8 @@ inline dpct::err0 ggml_sycl_set_device(const int device) try {
 struct optimize_feature {
     bool reorder=false;
     bool onednn_optimized_gemm=false;
+    bool plain=false; // a graph uses the weight in a way that needs the layout of the file
+    bool no_tiles=false; // the same, but `reorder` is allowed
 };
 
 struct sycl_device_info {
@@ -409,7 +416,7 @@ static inline bool ggml_sycl_xmx_enabled(int device) {
     return g_ggml_sycl_enable_xmx_esimd && ggml_sycl_xmx_supports_arch(ggml_sycl_info().devices[device].hw_info.arch);
 }
 
-static constexpr size_t SYCL_BUFFER_ALIGNMENT = 128;
+static constexpr size_t SYCL_BUFFER_ALIGNMENT = 256;
 
 struct ggml_sycl_pool {
     virtual ~ggml_sycl_pool() = default;
@@ -477,6 +484,7 @@ struct ggml_tensor_extra_gpu {
   dpct::event_ptr events[GGML_SYCL_MAX_DEVICES]
                         [GGML_SYCL_MAX_STREAMS]; // events for synchronizing multiple GPUs
   optimize_feature optimized_feature;
+  void * copy = nullptr; // another form of the data that some kernels read: the sketch of an output matrix (output-search.hpp)
 };
 
 extern int g_ggml_sycl_use_level_zero_api;
@@ -502,29 +510,18 @@ struct ggml_sycl_grouped_gemm_tile {
 namespace sycl_ex = sycl::ext::oneapi::experimental;
 
 #ifdef GGML_SYCL_GRAPH
+// The recorded commands of a cgraph. Any cgraph with the same shapes can run them, after an update if its addresses are different.
 struct ggml_sycl_graph {
-    // src data/ne/nb are kept next to the node copy: the scheduler can hand back the same src
-    // pointer with different contents or shape, see https://github.com/ggml-org/llama.cpp/pull/21736
-    struct node_properties {
-        ggml_tensor node;
-        void *      node_src_data_ptrs[GGML_MAX_SRC];
-        int64_t     node_src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
-        size_t      node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
-    };
+    std::unique_ptr<sycl_ex::command_graph<sycl_ex::graph_state::executable>> exec_graph;
 
-    std::unique_ptr<sycl_ex::command_graph<sycl_ex::graph_state::executable>> exec_graph = nullptr;
-    std::vector<node_properties> node_props;
-    bool     warmup_complete = false;
-    int      stable_calls    = 0;   // consecutive calls with unchanged node properties, capped at GGML_SYCL_GRAPH_RECORD_THRESHOLD
-    uint64_t uid             = 0;
-    int64_t  last_used_time  = 0;
-
-    // result of check_graph_compatibility() and the uid it was made for
-    bool     compatible     = false;
-    uint64_t compatible_uid = 0;
+    uint64_t uid            = 0;      // of the cgraph that ran last
+    uint64_t shapes         = 0;      // hash of the operations and the shapes
+    uint64_t addresses      = 0;      // hash of the addresses
+    uint64_t layouts        = 0;      // g_ggml_sycl_layout_changes when its launches were made
+    int      stable_calls   = 0;      // calls in a row with the same launches, capped at GGML_SYCL_GRAPH_RECORD_THRESHOLD
+    int64_t  last_used_time = 0;
+    bool     compatible     = false;  // result of check_graph_compatibility()
 };
-
-static_assert(std::is_trivial<ggml_sycl_graph::node_properties>::value, "node_properties must be trivial");
 #endif
 
 #if GGML_SYCL_DNNL
@@ -538,6 +535,12 @@ struct sdpa_partition {
 };
 #endif
 
+// Counters in device memory for the work groups of a launch. They start at 0 and keep their values from launch to launch.
+struct ggml_sycl_group_counters {
+    uint32_t router_done[16];
+    uint32_t delta_net_readers[32];  // see delta-net-kernels.hpp
+};
+
 struct ggml_backend_sycl_context {
     int device;
     std::string name;
@@ -550,6 +553,238 @@ struct ggml_backend_sycl_context {
         name(GGML_SYCL_NAME + std::to_string(device)) {
         opt_feature = ggml_sycl_info().devices[device].opt_feature;
     }
+
+    ~ggml_backend_sycl_context() {
+        if (set_async_ring != nullptr && set_async_ring_q != nullptr) {
+            try {
+                for (size_t i = 0; i < set_async_ring_slots; ++i) {
+                    if (set_async_pending[i]) {
+                        set_async_events[i].wait();
+                    }
+                }
+                sycl::free(set_async_ring, *set_async_ring_q);
+            } catch (...) {
+            }
+            set_async_ring = nullptr;
+        }
+        for (const auto & [sizes, info] : gemm_batch_infos) {
+            sycl::free(info, *stream());
+        }
+        for (const auto & [parameters, table] : rope_tables) {
+            sycl::free(table, *stream());
+        }
+        if (moe_dedup_buf != nullptr && moe_dedup_q != nullptr) {
+            try {
+                sycl::free(moe_dedup_buf, *moe_dedup_q);
+            } catch (...) {
+            }
+            moe_dedup_buf = nullptr;
+        }
+        if (group_counters != nullptr && group_counters_q != nullptr) {
+            try {
+                sycl::free(group_counters, *group_counters_q);
+            } catch (...) {
+            }
+            group_counters = nullptr;
+        }
+        if (q8_1_cache_pool != nullptr && q8_1_cache_q != nullptr) {
+            try {
+                sycl::free(q8_1_cache_pool, *q8_1_cache_q);
+            } catch (...) {
+            }
+            q8_1_cache_pool = nullptr;
+        }
+        for (uint32_t * buf : top_k_rows_bufs) {
+            try {
+                sycl::free(buf, *top_k_rows_q);
+            } catch (...) {
+            }
+        }
+    }
+
+    static constexpr size_t q8_1_cache_slots      = 4;
+    static constexpr size_t q8_1_cache_slot_bytes = 256 * 1024;
+
+    struct q8_1_cache_entry {
+        const void * src_ptr     = nullptr;
+        size_t       src_bytes   = 0;
+        int64_t      ne10        = 0;
+        int64_t      nrows       = 0;
+        int          padded_cols = 0;
+        bool         is_soa      = false;
+        bool         valid       = false;
+    };
+
+    char *            q8_1_cache_pool    = nullptr;
+    sycl::queue *     q8_1_cache_q       = nullptr;
+    q8_1_cache_entry  q8_1_entries[q8_1_cache_slots];
+    size_t            q8_1_next_slot     = 0;
+    bool              q8_1_cache_active  = false;
+
+    bool ensure_q8_1_cache(sycl::queue * q) {
+        if (q8_1_cache_pool == nullptr) {
+            q8_1_cache_pool = sycl::malloc_device<char>(q8_1_cache_slots * q8_1_cache_slot_bytes, *q);
+            q8_1_cache_q    = q;
+        }
+        return q8_1_cache_pool != nullptr;
+    }
+
+    void q8_1_cache_reset() {
+        for (size_t i = 0; i < q8_1_cache_slots; ++i) {
+            q8_1_entries[i].valid = false;
+        }
+        q8_1_next_slot = 0;
+    }
+
+    char * q8_1_cache_lookup(const void * src_ptr, int64_t ne10, int64_t nrows, int padded_cols, bool is_soa) const {
+        if (!q8_1_cache_active || q8_1_cache_pool == nullptr) {
+            return nullptr;
+        }
+        for (size_t i = 0; i < q8_1_cache_slots; ++i) {
+            const auto & e = q8_1_entries[i];
+            if (e.valid && e.src_ptr == src_ptr && e.ne10 == ne10 && e.nrows == nrows &&
+                e.padded_cols == padded_cols && e.is_soa == is_soa) {
+                return q8_1_cache_pool + i * q8_1_cache_slot_bytes;
+            }
+        }
+        return nullptr;
+    }
+
+    char * q8_1_cache_alloc_slot(const void * src_ptr, size_t src_bytes, int64_t ne10, int64_t nrows, int padded_cols, bool is_soa) {
+        if (!q8_1_cache_active || q8_1_cache_pool == nullptr) {
+            return nullptr;
+        }
+        const size_t idx = q8_1_next_slot;
+        q8_1_next_slot   = (q8_1_next_slot + 1) % q8_1_cache_slots;
+        auto & e         = q8_1_entries[idx];
+        e.src_ptr        = src_ptr;
+        e.src_bytes      = src_bytes;
+        e.ne10           = ne10;
+        e.nrows          = nrows;
+        e.padded_cols    = padded_cols;
+        e.is_soa         = is_soa;
+        e.valid          = true;
+        return q8_1_cache_pool + idx * q8_1_cache_slot_bytes;
+    }
+
+    void q8_1_cache_invalidate(const void * dst_ptr, size_t dst_bytes) {
+        if (!q8_1_cache_active || dst_ptr == nullptr || dst_bytes == 0) {
+            return;
+        }
+        const uintptr_t d_lo = (uintptr_t) dst_ptr;
+        const uintptr_t d_hi = d_lo + dst_bytes;
+        for (size_t i = 0; i < q8_1_cache_slots; ++i) {
+            if (!q8_1_entries[i].valid) {
+                continue;
+            }
+            const uintptr_t s_lo = (uintptr_t) q8_1_entries[i].src_ptr;
+            const uintptr_t s_hi = s_lo + q8_1_entries[i].src_bytes;
+            if (d_lo < s_hi && s_lo < d_hi) {
+                q8_1_entries[i].valid = false;
+            }
+        }
+    }
+
+    void * get_moe_dedup_buf(sycl::queue * q) {
+        if (moe_dedup_buf == nullptr) {
+            moe_dedup_buf = sycl::malloc_device(1024, *q);
+            moe_dedup_q   = q;
+        }
+        return moe_dedup_buf;
+    }
+
+    ggml_sycl_group_counters * get_group_counters(sycl::queue * q) {
+        if (group_counters == nullptr) {
+            group_counters = sycl::malloc_device<ggml_sycl_group_counters>(1, *q);
+            q->memset(group_counters, 0, sizeof(*group_counters)).wait();
+            group_counters_q = q;
+        }
+        return group_counters;
+    }
+
+    void moe_dedup_invalidate(const void * dst_ptr, size_t dst_bytes) {
+        if (last_dedup_ids == nullptr || dst_ptr == nullptr || dst_bytes == 0) {
+            return;
+        }
+        const uintptr_t d_lo = (uintptr_t) dst_ptr;
+        const uintptr_t d_hi = d_lo + dst_bytes;
+        const uintptr_t s_lo = (uintptr_t) last_dedup_ids;
+        const uintptr_t s_hi = s_lo + last_dedup_bytes;
+        if (d_lo < s_hi && s_lo < d_hi) {
+            last_dedup_ids    = nullptr;
+            last_dedup_tensor = nullptr;
+            last_dedup_bytes  = 0;
+        }
+    }
+
+    // Zeroed memory for at least elems elements, or nullptr. Each user clears what it has written.
+    // A larger buffer does not replace the earlier ones: launches on their way and recorded graphs still use them.
+    uint32_t * ensure_top_k_rows_buf(sycl::queue * q, size_t elems) {
+        if (elems > top_k_rows_buf_elems) {
+            elems = std::max(elems, 2 * top_k_rows_buf_elems);
+            uint32_t * buf = sycl::malloc_device<uint32_t>(elems, *q);
+            if (buf == nullptr) {
+                return nullptr;
+            }
+            q->memset(buf, 0, elems * sizeof(uint32_t)).wait();
+            top_k_rows_bufs.push_back(buf);
+            top_k_rows_buf_elems = elems;
+            top_k_rows_q         = q;
+        }
+        return top_k_rows_bufs.empty() ? nullptr : top_k_rows_bufs.back();
+    }
+
+    // Sizes of the grouped gemm_batch calls, in host memory. oneMKL reads them after the call returned, and a recorded graph reads them on each replay, so each set of sizes has its own block that lives as long as the context.
+    using gemm_batch_sizes = std::array<int64_t, 7>; // m, n, k, lda, ldb, ldc, batch size
+
+    std::map<gemm_batch_sizes, matrix_info_t<float> *> gemm_batch_infos;
+
+    matrix_info_t<float> * gemm_batch_info(const gemm_batch_sizes & sizes) {
+        matrix_info_t<float> *& info = gemm_batch_infos[sizes];
+        if (info == nullptr) {
+            info = sycl::malloc_host<matrix_info_t<float>>(1, *stream());
+            GGML_ASSERT(info != nullptr);
+        }
+        return info;
+    }
+
+    // The angles of a rope in device memory, by the parameters of the rope. See heads.cpp.
+    std::map<std::array<int32_t, 8>, void *> rope_tables;
+
+    void *                     moe_dedup_buf          = nullptr;
+    sycl::queue *              moe_dedup_q            = nullptr;
+    ggml_sycl_group_counters * group_counters         = nullptr;
+    sycl::queue *              group_counters_q       = nullptr;
+    std::vector<uint32_t *>    top_k_rows_bufs;
+    size_t                     top_k_rows_buf_elems   = 0;
+    sycl::queue *              top_k_rows_q           = nullptr;
+    const void *               last_dedup_ids         = nullptr;
+    const void *               last_dedup_tensor      = nullptr;
+    size_t                     last_dedup_bytes       = 0;
+    int                        last_dedup_n_experts   = 0;
+    int                        last_dedup_n_tokens    = 0;
+    size_t                     last_dedup_stride      = 0;
+
+    // The backends of a device share one queue, so a wait of one is a wait for the work of all.
+    // This is false while there is no unfinished work of this backend in the queue.
+    bool has_submitted = false;
+
+    static constexpr size_t set_async_ring_slots = 4;
+    static constexpr size_t set_async_slot_size  = 2 * 1024 * 1024;
+    static constexpr size_t set_async_max_ops    = 32;
+    struct set_async_op {
+        char *   dst;
+        uint32_t src_off;
+        uint32_t nbytes;
+    };
+    char *                  set_async_ring       = nullptr;
+    sycl::queue *           set_async_ring_q     = nullptr;
+    size_t                  set_async_slot       = 0;
+    size_t                  set_async_used       = 0;
+    uint32_t                set_async_n_ops      = 0;
+    set_async_op            set_async_ops[set_async_max_ops];
+    sycl::event             set_async_events[set_async_ring_slots];
+    bool                    set_async_pending[set_async_ring_slots] = { false };
 
     queue_ptr stream(int device, int stream) {
         if (qptrs[device][stream] == nullptr) {
@@ -608,19 +843,49 @@ struct ggml_backend_sycl_context {
     }
 
     std::unordered_map<std::string, sdpa_partition> sdpa_partitions;
+
+    struct dnnl_gemm_cache_key {
+        const void * q_ptr;
+        int64_t outer, ra, rb, m, n, k;
+        int64_t stra0, stra1, stra2;
+        int64_t strb0, strb1, strb2;
+        int at, bt, ct;
+        bool det;
+        bool operator==(const dnnl_gemm_cache_key & o) const {
+            return q_ptr == o.q_ptr && outer == o.outer && ra == o.ra && rb == o.rb &&
+                   m == o.m && n == o.n && k == o.k &&
+                   stra0 == o.stra0 && stra1 == o.stra1 && stra2 == o.stra2 &&
+                   strb0 == o.strb0 && strb1 == o.strb1 && strb2 == o.strb2 &&
+                   at == o.at && bt == o.bt && ct == o.ct && det == o.det;
+        }
+    };
+    struct dnnl_gemm_cache_hash {
+        size_t operator()(const dnnl_gemm_cache_key & s) const {
+            uint64_t h = (uintptr_t) s.q_ptr;
+            auto mix = [&](uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); };
+            mix(s.outer); mix(s.ra); mix(s.rb); mix(s.m); mix(s.n); mix(s.k);
+            mix(s.stra0); mix(s.stra1); mix(s.stra2);
+            mix(s.strb0); mix(s.strb1); mix(s.strb2);
+            mix(((uint64_t) s.at << 16) | ((uint64_t) s.bt << 8) | (uint64_t) s.ct | ((uint64_t) s.det << 24));
+            return (size_t) h;
+        }
+    };
+    struct dnnl_gemm_cache_val {
+        dnnl::memory::desc a_md;
+        dnnl::memory::desc b_md;
+        dnnl::matmul::primitive_desc pd;
+        dnnl::matmul prim;
+    };
+    std::unordered_map<dnnl_gemm_cache_key, dnnl_gemm_cache_val, dnnl_gemm_cache_hash> gemm_prim_cache;
 #endif
 
     // pool
     std::unique_ptr<ggml_sycl_pool> pools[GGML_SYCL_MAX_DEVICES];
 
-    std::unique_ptr<ggml_sycl_pool> host_pools[GGML_SYCL_MAX_DEVICES];
-
     std::vector<mmid_row_mapping> mmid_row_mapping_host;
     std::vector<ggml_sycl_grouped_gemm_tile> mmid_tile_schedule_host;
 
     static std::unique_ptr<ggml_sycl_pool> new_pool_for_device(queue_ptr qptr, int device);
-
-    static std::unique_ptr<ggml_sycl_pool> new_pool_for_host(queue_ptr qptr, int device);
 
     ggml_sycl_pool & pool(int device) {
         if (pools[device] == nullptr) {
@@ -634,55 +899,19 @@ struct ggml_backend_sycl_context {
     }
 
 #ifdef GGML_SYCL_GRAPH
-    // Map from first node pointer to graph - allows multiple graphs per context when the
-    // computation is split across CPU/GPU (e.g. with --n-cpu-moe)
-    std::unordered_map<const void *, std::unique_ptr<ggml_sycl_graph>> sycl_graphs;
-
-    int64_t last_graph_eviction_sweep = 0;
-    std::optional<bool> graph_compatible;
-
-    ggml_sycl_graph * sycl_graph(const void * first_node_ptr) {
-        const int64_t time_now = ggml_time_us();
-        const int64_t eviction_timeout_us = g_ggml_sycl_graph_eviction_timeout * 1'000'000LL;
-
-        // sweep every half the eviction timeout, evicting graphs unused for >= the eviction timeout
-        if (time_now - last_graph_eviction_sweep >= eviction_timeout_us / 2) {
-            last_graph_eviction_sweep = time_now;
-            for (auto it = sycl_graphs.begin(); it != sycl_graphs.end(); ) {
-                if (time_now - it->second->last_used_time >= eviction_timeout_us) {
-                    it = sycl_graphs.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-        }
-
-        auto it = sycl_graphs.find(first_node_ptr);
-        if (it == sycl_graphs.end()) {
-            it = sycl_graphs.emplace(first_node_ptr, std::make_unique<ggml_sycl_graph>()).first;
-        }
-        it->second->last_used_time = time_now;
-        return it->second.get();
-    }
+    static constexpr size_t      MAX_SYCL_GRAPHS = 64;
+    std::vector<ggml_sycl_graph> sycl_graphs;
+    int64_t                      last_graph_eviction_sweep = 0;
+    std::optional<bool>          graph_compatible;
 #endif
-
-    ggml_sycl_pool & host_pool(int device) {
-        if (host_pools[device] == nullptr) {
-            host_pools[device] = new_pool_for_host(stream(device, 0), device);
-        }
-        return *host_pools[device];
-    }
-
-    ggml_sycl_pool & host_pool() { return host_pool(device); }
 };
 
 // common device functions
 
 static __dpct_inline__ float warp_reduce_sum(float x,
     const sycl::nd_item<3>& item_ct1) {
-#pragma unroll
-    for (int mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {
-        x += dpct::permute_sub_group_by_xor(item_ct1.get_sub_group(), x, mask);
+    if constexpr (WARP_SIZE > 1) {
+        return sycl::reduce_over_group(item_ct1.get_sub_group(), x, sycl::plus<float>());
     }
     return x;
 }
@@ -1240,6 +1469,59 @@ static __dpct_inline__ float ggml_sycl_ue4m3_to_fp32(uint8_t x) {
         return (float) man * (1.0f / 1024.0f);
     }
     return sycl::bit_cast<float>(((exp + 119u) << 23) | (man << 20));
+}
+
+// Replace small graph-recorded D2D memcpy with a kernel so exec_graph->update() avoids node_type::memcpy.
+static inline void ggml_sycl_memcpy_d2d(queue_ptr stream, void * dst, const void * src, size_t nbytes) {
+    if (nbytes == 0 || dst == src) {
+        return;
+    }
+    if (g_ggml_sycl_enable_graph && nbytes <= 16u * 1024u * 1024u) {
+        constexpr size_t wg = 256;
+        if ((((uintptr_t) dst | (uintptr_t) src | nbytes) & 15u) == 0) {
+            const size_t        n16  = nbytes >> 4;
+            const size_t        grid = ((n16 + wg - 1) / wg) * wg;
+            const sycl::uint4 * s4   = (const sycl::uint4 *) src;
+            sycl::uint4 *       d4   = (sycl::uint4 *) dst;
+            stream->parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(grid), sycl::range<1>(wg)),
+                [=](sycl::nd_item<1> item) {
+                    const size_t idx = item.get_global_id(0);
+                    if (idx < n16) {
+                        d4[idx] = s4[idx];
+                    }
+                });
+            return;
+        }
+        if ((((uintptr_t) dst | (uintptr_t) src | nbytes) & 3u) == 0) {
+            const size_t     n4   = nbytes >> 2;
+            const size_t     grid = ((n4 + wg - 1) / wg) * wg;
+            const uint32_t * s4   = (const uint32_t *) src;
+            uint32_t *       d4   = (uint32_t *) dst;
+            stream->parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(grid), sycl::range<1>(wg)),
+                [=](sycl::nd_item<1> item) {
+                    const size_t idx = item.get_global_id(0);
+                    if (idx < n4) {
+                        d4[idx] = s4[idx];
+                    }
+                });
+            return;
+        }
+        const size_t    grid = ((nbytes + wg - 1) / wg) * wg;
+        const uint8_t * s1   = (const uint8_t *) src;
+        uint8_t *       d1   = (uint8_t *) dst;
+        stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(grid), sycl::range<1>(wg)),
+            [=](sycl::nd_item<1> item) {
+                const size_t idx = item.get_global_id(0);
+                if (idx < nbytes) {
+                    d1[idx] = s1[idx];
+                }
+            });
+        return;
+    }
+    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(dst, src, nbytes)));
 }
 
 #endif // GGML_SYCL_COMMON_HPP

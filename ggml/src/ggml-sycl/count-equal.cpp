@@ -52,7 +52,21 @@ void ggml_sycl_count_equal(ggml_backend_sycl_context &ctx, ggml_tensor *dst) {
     const int64_t dne =
         GGML_PAD((ne + 4 * nsm - 1) / (4 * nsm), SYCL_COUNT_EQUAL_CHUNK_SIZE);
 
-    SYCL_CHECK(CHECK_TRY_ERROR(stream->memset(dst_d, 0, ggml_nbytes(dst))));
+    if (g_ggml_sycl_enable_graph) {
+        const size_t n_dst = (size_t) ggml_nelements(dst);
+        const size_t wg    = 32;
+        const size_t grid  = ((std::max<size_t>(1, n_dst) + wg - 1) / wg) * wg;
+        stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(grid), sycl::range<1>(wg)),
+            [=](sycl::nd_item<1> item) {
+                const size_t idx = item.get_global_id(0);
+                if (idx < n_dst) {
+                    dst_d[idx] = 0;
+                }
+            });
+    } else {
+        SYCL_CHECK(CHECK_TRY_ERROR(stream->memset(dst_d, 0, ggml_nbytes(dst))));
+    }
 
     const dpct::dim3 block_dims(WARP_SIZE, 1, 1);
     const dpct::dim3 block_nums(

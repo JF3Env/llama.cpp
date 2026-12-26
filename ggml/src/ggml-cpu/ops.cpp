@@ -11367,8 +11367,8 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
     const int64_t K = ggml_get_op_params_i32(dst, 0);
     GGML_ASSERT(K >= 1);
-    // per-seq stride in floats (seq s starts at state + s * seq_stride)
-    const int64_t state_seq_stride = src_state->nb[3] / sizeof(float);
+    // per-seq stride in elements (seq s starts at state + s * seq_stride)
+    const int64_t state_seq_stride = src_state->nb[3] / ggml_type_size(src_state->type);
 
     // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
     const ggml_tensor * src_pk    = dst->src[6];
@@ -11400,7 +11400,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     // snapshot slot mapping: slot 0 = most recent state, slot s = s tokens back.
     // When n_tokens < K only slots 0..n_tokens-1 are written; older slots are caller-owned.
 
-    const float * state_in_base = (const float *)src_state->data;
+    const char * state_in_base = (const char *)src_state->data;
 
   //const int64_t rq1 = nev1 / neq1;
   //const int64_t rk1 = nev1 / nek1;
@@ -11427,8 +11427,12 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
 
         // copy input state into the working buffer and operate in-place
         // state layout [S_v, S_v, H, n_seqs]: seq iv3 starts at iv3 * state_seq_stride.
-        const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
-        memcpy(s_out, s_in, S_v * S_v * sizeof(float));
+        const int64_t s_in_elem = iv3 * state_seq_stride + iv1 * S_v * S_v;
+        if (src_state->type == GGML_TYPE_F16) {
+            ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) state_in_base + s_in_elem, s_out, S_v * S_v);
+        } else {
+            memcpy(s_out, (const float *) state_in_base + s_in_elem, S_v * S_v * sizeof(float));
+        }
 
         if (src_pk) {
             const int64_t n_r = ((const int32_t *) src_n_rep->data)[iv3];
@@ -12041,7 +12045,7 @@ static void ggml_compute_forward_top_k_rows_grouped(
     const int64_t ne2     = top_k->ne[2];
     const int64_t ne3     = top_k->ne[3];
     const int64_t n_grp1  = (ne1 + n_group - 1)/n_group;
-    const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
+    const int64_t n_blk   = blocks ? blocks->ne[0] : ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 2);
     const int64_t n_pick  = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
     const int64_t n_extra = extra ? extra->ne[0] : 0;
     const bool    is_list = dst->type == GGML_TYPE_I32;
@@ -12103,7 +12107,7 @@ static void ggml_compute_forward_top_k_rows_grouped(
                 continue;
             }
             for (int64_t i = 0; i < n_blk; ++i) {
-                const int32_t c = blocks ? *(const int32_t *) ((const char *) blocks->data + i*blocks->nb[0] + p*blocks->nb[1]) : (int32_t) p;
+                const int32_t c = blocks ? *(const int32_t *) ((const char *) blocks->data + i*blocks->nb[0] + p*blocks->nb[1]) : (int32_t) (p*n_blk + i);
                 emit(e++, c, rows_of[p]);
             }
         }
@@ -12143,7 +12147,7 @@ static void ggml_compute_forward_top_k_rows(
     const int64_t ne2     = dst->ne[2];
     const int64_t n_rows  = ggml_nrows(dst);
     const int64_t n_top   = top_k->ne[0];
-    const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
+    const int64_t n_blk   = blocks ? blocks->ne[0] : ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 2);
     const int64_t n_pick  = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
     const int64_t n_extra = extra ? extra->ne[0] : 0;
 
@@ -12178,7 +12182,7 @@ static void ggml_compute_forward_top_k_rows(
                     live = s > -INFINITY;
                 }
                 if (live) {
-                    c = blocks ? *(const int32_t *) ((const char *) blocks->data + (e % n_blk)*blocks->nb[0] + p*blocks->nb[1]) : p;
+                    c = blocks ? *(const int32_t *) ((const char *) blocks->data + (e % n_blk)*blocks->nb[0] + p*blocks->nb[1]) : (int32_t) (p*n_blk + e % n_blk);
                 }
             } else if (e < n_top*n_blk + n_extra) {
                 c = *(const int32_t *) (extra_row + (e - n_top*n_blk)*extra->nb[0]);
@@ -12487,14 +12491,118 @@ static void ggml_compute_forward_internal_saxpy(
     }
 }
 
+static void ggml_compute_forward_internal_dflash2_conv(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * hidden  = dst->src[0];
+    const ggml_tensor * dynamic = dst->src[1];
+    const ggml_tensor * base    = dst->src[2];
+
+    const int32_t * op_p      = (const int32_t *) (&dst->op_params[GGML_INTERNAL_OP_PARAMS]);
+    const int64_t block_size  = op_p[0];
+    const int64_t kernel_size = op_p[1];
+    const int64_t group_size  = op_p[2];
+    const int64_t side        = op_p[3];
+
+    const int64_t hidden_size = hidden->ne[0];
+    const int64_t n_tokens    = hidden->ne[1];
+    const int64_t n_groups    = hidden_size / group_size;
+    const int64_t n_taps      = std::min(kernel_size, block_size);
+
+    const float * hidden_p = (const float *) hidden->data;
+    const float * dyn_p    = (const float *) dynamic->data;
+    const float * base_p   = (const float *) base->data;
+    float *       dst_p    = (float *) dst->data;
+
+    const int64_t s_base2 = base->nb[2] / sizeof(float);
+
+    for (int64_t tok = params->ith; tok < n_tokens; tok += params->nth) {
+        const int64_t t = tok % block_size;
+        const int64_t active_taps = std::min(n_taps, t + 1);
+        float * out = dst_p + tok * hidden_size;
+        for (int64_t c = 0; c < hidden_size; ++c) {
+            const int64_t g = c / group_size;
+            float acc = 0.0f;
+            for (int64_t tap = 0; tap < active_taps; ++tap) {
+                const float w = base_p[side * s_base2 + tap * hidden_size + c] +
+                                dyn_p[((tok * 2 + side) * kernel_size + tap) * n_groups + g];
+                acc += w * hidden_p[(tok - tap) * hidden_size + c];
+            }
+            out[c] = acc;
+        }
+    }
+}
+
+// The rows of a block: the candidates of a position, then the score of each one behind each candidate of the position before.
+// score[previous][next] = logit[next] + sum(E_next[next] * E_previous[previous] * gate)
+static void ggml_compute_forward_internal_dflash2_selector(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * tokens     = dst->src[0];
+    const ggml_tensor * candidates = dst->src[1];
+    const ggml_tensor * logits     = dst->src[2];
+    const ggml_tensor * gate       = dst->src[3];
+    const ggml_tensor * e_previous = dst->src[4];
+    const ggml_tensor * e_next     = dst->src[5];
+
+    const int64_t tokens_per_block = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS);
+    const int64_t n_positions      = dst->ne[1] / (ggml_nelements(tokens) / tokens_per_block);
+    const int64_t top_k            = candidates->ne[0];
+    const int64_t rank             = gate->ne[0];
+
+    std::vector<float> previous(rank), next(rank);
+
+    const auto get_row = [](const ggml_tensor * table, int32_t id, std::vector<float> & row) {
+        GGML_ASSERT(id >= 0 && id < table->ne[1]);
+        const char * from = (const char *) table->data + id * table->nb[1];
+        if (table->type == GGML_TYPE_F32) {
+            memcpy(row.data(), from, ggml_row_size(table->type, row.size()));
+        } else {
+            ggml_get_type_traits(table->type)->to_float(from, row.data(), row.size());
+        }
+    };
+
+    for (int64_t ir = params->ith; ir < dst->ne[1]; ir += params->nth) {
+        const int64_t first    = ir / n_positions * tokens_per_block;
+        const int64_t position = ir % n_positions;
+        const int64_t t        = first + position;
+
+        float * out = (float *) ((char *) dst->data + ir * dst->nb[1]);
+        std::fill(out, out + dst->ne[0], 0.0f);
+        if (position == 0) {
+            continue;
+        }
+
+        const int32_t * ids       = (const int32_t *) ((const char *) candidates->data + t * candidates->nb[1]);
+        const int32_t * ids_prev  = (const int32_t *) ((const char *) candidates->data + (t - 1) * candidates->nb[1]);
+        const float *   of_ids    = (const float *) ((const char *) logits->data + t * logits->nb[1]);
+        const float *   of_token  = (const float *) ((const char *) gate->data + t * gate->nb[1]);
+
+        std::copy(ids, ids + top_k, out);
+        for (int64_t i = 0; i < top_k; ++i) {
+            get_row(e_next, ids[i], next);
+            for (int64_t j = 0; j < top_k; ++j) {
+                get_row(e_previous, position > 1 ? ids_prev[j] : ((const int32_t *) tokens->data)[first], previous);
+                float sum = of_ids[i];
+                for (int64_t r = 0; r < rank; ++r) {
+                    sum += next[r] * previous[r] * of_token[r];
+                }
+                out[top_k * (j + 1) + i] = sum;
+            }
+        }
+    }
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
     const char         * id;
     ggml_internal_op_fun fun;
 } ggml_internal_ops[] = {
-    { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
-    { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
+    { "ggml_internal_saxpy",            ggml_compute_forward_internal_saxpy            },
+    { "ggml_internal_top_k_rows",       ggml_compute_forward_top_k_rows                },
+    { "ggml_internal_dflash2_conv",     ggml_compute_forward_internal_dflash2_conv     },
+    { "ggml_internal_dflash2_selector", ggml_compute_forward_internal_dflash2_selector },
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {
@@ -12986,7 +13094,7 @@ void ggml_compute_forward_lightning_indexer(
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(   q->type == GGML_TYPE_F32);
     GGML_ASSERT(   w->type == GGML_TYPE_F32);
-    GGML_ASSERT(   m->type == GGML_TYPE_F16);
+    GGML_ASSERT(   m->type == GGML_TYPE_F16 || m->type == GGML_TYPE_I32);
 
     GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
     GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
@@ -13031,9 +13139,15 @@ void ggml_compute_forward_lightning_indexer(
     for (int s = 0; s < n_stream; ++s) {
         for (int t = 0; t < n_tokens; ++t) {
             const float       *   w_row =       (float *) ((char *)   w->data + t*nbw1 +        s*nbw3);
-            const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
+            const char        *   m_ptr =                 (char *)   m->data + t*nbm1 + (s%nem3)*nbm3;
+            const ggml_fp16_t *   m_row = m->type == GGML_TYPE_F16 ? (const ggml_fp16_t *) m_ptr : nullptr;
+            const int32_t     *   m_rng = m->type == GGML_TYPE_I32 ? (const int32_t *)     m_ptr : nullptr;
             float             * dst_row =       (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
             for (int ik = ir0; ik < ir1; ++ik) {
+                if (m_rng && (ik < m_rng[0] || ik >= m_rng[1])) {
+                    dst_row[ik] = -INFINITY;
+                    continue;
+                }
                 char * k_row = (char *) k->data + ik*nbk2 + s*nbk3;
                 if (k_to_float) {
                     k_to_float(k_row, k_row_f32, n_embd);
@@ -13050,7 +13164,7 @@ void ggml_compute_forward_lightning_indexer(
                     score += MAX(qk, 0.0f) * w_row[h];
                 }
                 // apply mask
-                dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
+                dst_row[ik] = m_rng ? score : (score + GGML_CPU_FP16_TO_FP32(m_row[ik]));
             }
         }
     }

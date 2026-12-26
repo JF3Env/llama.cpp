@@ -9,13 +9,15 @@ void ggml_sycl_ssm_conv_fused(ggml_backend_sycl_context & ctx, ggml_tensor * dst
 
 // Match the recurrent window, rollback cache copies, convolution and SiLU.
 struct ggml_sycl_conv_window_match {
-    const ggml_tensor * concat   = nullptr;
-    ggml_tensor *       conv     = nullptr;
-    ggml_tensor *       add      = nullptr;
-    ggml_tensor *       silu     = nullptr;
-    int                 conv_idx = -1;
-    int                 last_idx = -1;  // the silu node: the last node the kernel writes
-    int                 n_slots  = 0;
+    bool                is_replay = false;
+    const ggml_tensor * get_rows  = nullptr;
+    const ggml_tensor * concat    = nullptr;
+    ggml_tensor *       conv      = nullptr;
+    ggml_tensor *       add       = nullptr;
+    ggml_tensor *       silu      = nullptr;
+    int                 conv_idx  = -1;
+    int                 last_idx  = -1;  // the silu node: the last node the kernel writes
+    int                 n_slots   = 0;
     const ggml_tensor * cont[GGML_SYCL_CONV_WINDOW_MAX_SLOTS] = {};
     const ggml_tensor * cpy[GGML_SYCL_CONV_WINDOW_MAX_SLOTS]  = {};
 };

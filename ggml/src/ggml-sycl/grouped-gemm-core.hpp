@@ -145,8 +145,9 @@ template <int MR, typename HW> struct slice {
         if constexpr (HW::block_2d) {
             if (!aos) {
                 const unsigned pitch = (unsigned) (bpr * f.size);
+                const properties weight_props{ cache_hint_L1<cache_hint::uncached>, cache_hint_L2<cache_hint::cached> };
                 return xmx::load_2d<HW, uint32_t, W, MR>((const uint32_t *) (x + (size_t) nblocks * f.pre), pitch - 1,
-                                                         M - 1, pitch - 1, (ib * f.size + f.off + inner) / 4, m0);
+                                                         M - 1, pitch - 1, (ib * f.size + f.off + inner) / 4, m0, weight_props);
             }
         }
         const simd<uint32_t, MR> o = at(f, ib, inner);
@@ -242,8 +243,10 @@ template <typename F, typename T, typename A, int NT, int KS, bool A_FIRST> stru
     // B tile nt of k step kb: [16 k pairs][NW columns]. bw: bytes of one packed B row
     static ESIMD_INLINE simd<uint32_t, 16 * NW> load_b(const uint32_t * bp, const unsigned bw, const int K,
                                                        const int b0, const int kb, const int nt) {
+        using namespace sycl::ext::intel::esimd;
+        const properties b_props{ cache_hint_L1<cache_hint::cached>, cache_hint_L2<cache_hint::cached> };
         return ggml_sycl_xmx::esimd::load_2d<typename A::HW, uint32_t, NW, 16>(bp, bw - 1, K / 2 - 1, bw - 1,
-                                                                             b0 + nt * NW, kb * 16);
+                                                                             b0 + nt * NW, kb * 16, b_props);
     }
 
     // The A operand of row group g, k half h (rows x k [16h, 16h+16), row major), from the decoded or

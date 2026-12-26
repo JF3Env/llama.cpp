@@ -1465,7 +1465,7 @@ void ggml_sycl_cpy(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, co
     char * src1_ddc = (char *) src1->data;
     if ((src0->type == src1->type) && (ggml_is_contiguous(src0) && ggml_is_contiguous(src1))) {
         GGML_SYCL_DEBUG("%s: memcpy path\n", __func__);
-        main_stream->memcpy(src1_ddc, src0_ddc, ggml_nbytes(src0));
+        ggml_sycl_memcpy_d2d(main_stream, src1_ddc, src0_ddc, ggml_nbytes(src0));
     } else if (src0->type == GGML_TYPE_F32 && ggml_sycl_is_quantized_type(src1->type)) {
         GGML_ASSERT(ggml_sycl_can_quantize_rows_sycl(src1->type));
         ggml_sycl_quantize_rows_sycl<float>(src0_ddc, src1_ddc, src0, src1, ne, ne00, ne01, ne02, nb00, nb01,

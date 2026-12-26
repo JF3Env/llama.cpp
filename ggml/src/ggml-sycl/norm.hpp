@@ -25,6 +25,10 @@ void ggml_sycl_op_rms_norm_scale_fused(ggml_backend_sycl_context& ctx, ggml_tens
 
 void ggml_sycl_op_rms_norm_fused_add(ggml_backend_sycl_context& ctx, ggml_tensor* dst, ggml_tensor* mul_tensor, ggml_tensor* add_tensor);
 
+void ggml_sycl_op_rms_norm_mul_gate(ggml_backend_sycl_context & ctx, const ggml_tensor * rms_norm,
+                                    const ggml_tensor * norm_w, const ggml_tensor * gate,
+                                    ggml_unary_op gate_op, ggml_tensor * dst);
+
 bool ggml_sycl_op_add_rms_norm_fused(ggml_backend_sycl_context & ctx,
                                      ggml_tensor *               add,
                                      ggml_tensor *               rms,

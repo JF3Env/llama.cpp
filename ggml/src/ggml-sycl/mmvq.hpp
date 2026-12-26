@@ -50,26 +50,43 @@ bool ggml_sycl_mul_mat_vec_q_id(
     size_t             ids_token_stride,     // bytes between tokens in ids_dev (ids->nb[1])
     dpct::queue_ptr    stream);
 
+struct ggml_sycl_moe_dedup_slot {
+    int32_t expert_id;
+    uint8_t count;
+    uint8_t tok[4];
+    uint8_t slot[4];
+    uint8_t pad[3];
+};
+
+void ggml_sycl_build_moe_dedup(
+    const int32_t *             ids_dev,
+    ggml_sycl_moe_dedup_slot *  table,
+    int                         n_experts_used,
+    int                         n_tokens,
+    size_t                      ids_token_stride,
+    dpct::queue_ptr             stream);
+
 // Reorder (SoA) variant of the fused MoE expert GEMV.
 // vx_base: each expert slice (stride expert_weight_stride == src0->nb[2]) is a self-contained reorder/SoA layout.
 // vy: src1 quantized with quantize_and_reorder_q8_1_soa (per-row SoA). Returns false if src0_type isn't handled.
 bool ggml_sycl_mul_mat_vec_q_id_reorder(
-    enum ggml_type     src0_type,
-    const void *       vx_base,
-    const void *       vy,
-    const int32_t *    ids_dev,
-    float *            dst_base,
-    int                ncols,
-    int                nrows,
-    int                n_experts_used,
-    int                n_tokens,
-    size_t             expert_weight_stride,
-    size_t             dst_row_stride,
-    size_t             dst_token_stride,
-    size_t             src1_row_stride,
-    size_t             src1_token_stride,
-    size_t             ids_token_stride,
-    dpct::queue_ptr    stream);
+    enum ggml_type                   src0_type,
+    const void *                     vx_base,
+    const void *                     vy,
+    const int32_t *                  ids_dev,
+    float *                          dst_base,
+    int                              ncols,
+    int                              nrows,
+    int                              n_experts_used,
+    int                              n_tokens,
+    size_t                           expert_weight_stride,
+    size_t                           dst_row_stride,
+    size_t                           dst_token_stride,
+    size_t                           src1_row_stride,
+    size_t                           src1_token_stride,
+    size_t                           ids_token_stride,
+    dpct::queue_ptr                  stream,
+    const ggml_sycl_moe_dedup_slot * dedup = nullptr);
 
 // Fused dense-FFN GEMV: writes glu(gate . y, up . y) instead of the two mat-vec results.
 // vx / vgate must share shape, stride and reorder layout. Returns false if unhandled.
@@ -127,5 +144,27 @@ bool ggml_sycl_mul_mat_vec_q_glu_plain(
 
 bool ggml_sycl_mul_mat_vec_q_id_supports_type(enum ggml_type src0_type);
 bool ggml_sycl_mul_mat_vec_q_id_reorder_supports_type(enum ggml_type src0_type);
+
+// Fused MoE gate+up+GLU on reordered expert slices sharing quantized q8_1 activations.
+bool ggml_sycl_mul_mat_vec_q_id_glu_reorder(
+    enum ggml_type                   src0_type,
+    enum ggml_glu_op                 glu_op,
+    const void *                     vx_gate,
+    const void *                     vx_up,
+    const void *                     vy,
+    const int32_t *                  ids_dev,
+    float *                          dst_base,
+    int                              ncols,
+    int                              nrows,
+    int                              n_experts_used,
+    int                              n_tokens,
+    size_t                           expert_weight_stride,
+    size_t                           dst_row_stride,
+    size_t                           dst_token_stride,
+    size_t                           src1_row_stride,
+    size_t                           src1_token_stride,
+    size_t                           ids_token_stride,
+    dpct::queue_ptr                  stream,
+    const ggml_sycl_moe_dedup_slot * dedup = nullptr);
 
 #endif // GGML_SYCL_MMVQ_HPP
