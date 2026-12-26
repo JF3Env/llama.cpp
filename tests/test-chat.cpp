@@ -9844,6 +9844,93 @@ static void test_prompt_parts() {
     assert_equals(false, prompt.parts[0].is_input());
 }
 
+// A special token is one only if the template wrote it. All other text gets the tokens that it has in one piece.
+static void test_prompt_split_at_special() {
+    LOG_DBG("%s\n", __func__);
+
+    struct test_case {
+        const char * tmpl;
+        const char * vocab;
+        bool         has_tools;
+    };
+    const test_case cases[] = {
+        { "Qwen4-35B-A3B",                 "qwen35",    true  },
+        { "Qwen3-Coder",                   "qwen35",    true  },
+        { "Qwen-Qwen3-0.6B",               "qwen35",    true  },
+        { "google-gemma-4-31B-it",         "gemma-4",   true  },
+        { "microsoft-Phi-3.5-mini-instruct", "phi-3",   false },
+        { "google-gemma-2-2b-it",          "llama-spm", false },
+    };
+
+    common_chat_tool read_file;
+    read_file.name        = "read";
+    read_file.description = "Read a file";
+    read_file.parameters  = R"({"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["path"]})";
+
+    const auto tokenize = [](const llama_vocab * vocab, const common_chat_prompt & prompt) {
+        llama_tokens tokens;
+        for (const auto & part : prompt.parts) {
+            const llama_tokens more = common_tokenize(vocab, part.text, /* add_special */ false, /* parse_special */ !part.is_input());
+            tokens.insert(tokens.end(), more.begin(), more.end());
+        }
+        return tokens;
+    };
+
+    for (const auto & test : cases) {
+        LOG_DBG("  %s\n", test.tmpl);
+        llama_model_params params = llama_model_default_params();
+        params.vocab_only = true;
+        llama_model_ptr model(llama_model_load_from_file((std::string("models/ggml-vocab-") + test.vocab + ".gguf").c_str(), params));
+        assert_equals(true, model != nullptr);
+        const llama_vocab * vocab = llama_model_get_vocab(model.get());
+        const auto          tmpls = read_templates(std::string("models/templates/") + test.tmpl + ".jinja");
+
+        const auto render = [&](const std::string & text) {
+            common_chat_templates_inputs inputs;
+            common_chat_msg              user, assistant, last;
+            user.role         = "user";
+            user.content      = (test.has_tools ? "\n Read it: " : "Read it: ") + text; // some tokens of the others take the spaces behind them
+            assistant.role    = "assistant";
+            assistant.content = text + " is what I found.";
+            last.role         = "user";
+            last.content      = text;
+            inputs.messages   = { user, assistant };
+            if (test.has_tools) {
+                common_chat_msg result;
+                result.role         = "tool";
+                result.tool_call_id = "call00001";
+                result.content      = "1: " + text + "\n2: end\n";
+                inputs.tools = { read_file };
+                inputs.messages[1].reasoning_content = "The user wants " + text + ".\n";
+                inputs.messages[1].tool_calls        = { { "read", common_json{ { "path", "src/" + text + ".cpp" }, { "limit", 20 } }.dump(), "call00001" } };
+                inputs.messages.push_back(result);
+            }
+            inputs.messages.push_back(last);
+            return common_chat_templates_apply(tmpls.get(), inputs).prompt;
+        };
+        const auto n_control = [&](const llama_tokens & tokens) {
+            return std::count_if(tokens.begin(), tokens.end(), [&](llama_token token) { return llama_vocab_is_control(vocab, token); });
+        };
+
+        const common_chat_prompt plain        = render("a file = value");
+        const llama_tokens       plain_tokens = tokenize(vocab, plain.split_at_special(vocab));
+        assert_equals(plain.str(), plain.split_at_special(vocab).str());
+        assert_equals(true, plain_tokens == common_tokenize(vocab, plain.str(), false, true));
+
+        std::string tags;
+        for (llama_token token = 0; token < llama_vocab_n_tokens(vocab); token++) {
+            const std::string text = llama_vocab_get_text(vocab, token);
+            if (llama_vocab_is_control(vocab, token) && text.find("unused") == std::string::npos && tags.size() < 2000) {
+                tags += text + " x";
+            }
+        }
+        const common_chat_prompt tagged = render(tags);
+        assert_equals(tagged.str(), tagged.split_at_special(vocab).str());
+        assert_equals(n_control(plain_tokens), n_control(tokenize(vocab, tagged.split_at_special(vocab))));
+        assert_equals(true, n_control(plain_tokens) < n_control(common_tokenize(vocab, tagged.str(), false, true)));
+    }
+}
+
 static void test_tool_choice_prompt_hints() {
     LOG_DBG("%s\n", __func__);
     const std::string tmpl_src = R"jinja(
@@ -10403,6 +10490,7 @@ int main(int argc, char ** argv) {
         test_template_generation_prompt();
         test_reasoning_effort_caps();
         test_prompt_parts();
+        test_prompt_split_at_special();
         test_tool_choice_prompt_hints();
         test_chat_session();
         test_qwen4_chat_session();

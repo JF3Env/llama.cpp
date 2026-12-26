@@ -1917,6 +1917,50 @@ void common_chat_prompt::replace_last(const std::string & from, const std::strin
     }
 }
 
+common_chat_prompt common_chat_prompt::split_at_special(const llama_vocab * vocab) const {
+    const auto is_space = [](char c) { return std::isspace((unsigned char) c) != 0; };
+
+    common_chat_prompt out;
+    for (const auto & part : parts) {
+        const std::string & s = part.text;
+        if (part.is_input()) {
+            out.append(s, COMMON_CHAT_MARK_INPUT);
+            continue;
+        }
+        size_t first = std::string::npos; // start of the first special token
+        size_t end   = 0;                 // end of the last one
+        for (const llama_token token : common_tokenize(vocab, s, /* add_special */ false, /* parse_special */ true)) {
+            const llama_token_attr attr = llama_vocab_get_attr(vocab, token);
+            if (!(attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN))) {
+                continue;
+            }
+            const std::string text = llama_vocab_get_text(vocab, token);
+            const size_t      pos  = s.find(text, end);
+            if (pos == std::string::npos) {
+                continue;
+            }
+            if (first == std::string::npos) {
+                first = pos;
+                while ((attr & LLAMA_TOKEN_ATTR_LSTRIP) && first > 0 && is_space(s[first - 1])) {
+                    first--;
+                }
+            }
+            end = pos + text.size();
+            while ((attr & LLAMA_TOKEN_ATTR_RSTRIP) && end < s.size() && is_space(s[end])) {
+                end++;
+            }
+        }
+        if (first == std::string::npos) {
+            out.append(s, COMMON_CHAT_MARK_INPUT);
+            continue;
+        }
+        out.append(s.substr(0, first), COMMON_CHAT_MARK_INPUT);
+        out.append(s.substr(first, end - first));
+        out.append(s.substr(end), COMMON_CHAT_MARK_INPUT);
+    }
+    return out;
+}
+
 void common_chat_input::append(const std::string & piece, llama_token token) {
     if (piece.empty()) {
         return;

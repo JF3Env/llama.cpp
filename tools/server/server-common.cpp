@@ -1160,7 +1160,7 @@ server_tokens tokenize_chat_prompt(
         const mtmd_helper_init_opt & init_opt,
         bool is_placeholder) {
     // with chat_input_special, the whole prompt is one template part
-    const common_chat_prompt prompt = chat_input_special ? common_chat_prompt(session.prompt().str()) : session.prompt();
+    const common_chat_prompt prompt = chat_input_special ? common_chat_prompt(session.prompt().str()) : session.prompt().split_at_special(vocab);
 
     if (mctx == nullptr) {
         // BOS and EOS go around the whole sequence, not around each part (same as mtmd_tokenize)
