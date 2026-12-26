@@ -48,7 +48,7 @@ The numbers of open upstream work were seen on 2026-12-26.
 | Nr | Topic | Commits | Proof | Compare with | State |
 |---|---|---|---|---|---|
 | 1.1 | `supports_op` and wrong results, one pull request per op family | `08ec0feaf` | `test-backend-ops` on Arc and on an integrated GPU | #35770, #35355, #35496 | todo |
-| 1.2 | F16 input of the pooling ops | `0045476d4` | upstream's own `POOL_2D` cases stop the program (`pool.cpp:117`), all pass after it | - | ready: `up/1.2-sycl-pool-f16`, first one to send |
+| 1.2 | F16 input of the pooling ops | `0045476d4` | upstream's own `POOL_2D` cases stop the program (`pool.cpp:117`), all pass after it | - | open: [35919](https://github.com/ggml-org/llama.cpp/pull/35919), branch `up/1.2-sycl-pool-f16` |
 | 1.3 | oneDNN and 16-bit matrices at odd addresses | `59d81259c` | 7 of 3533 `MUL_MAT` cases fail before, one of them is upstream's own; 0 after it | #34417 | ready: `up/1.3-sycl-onednn-16bit-alignment` |
 | 1.4 | masked values in `soft_max` get exactly zero | `b7a3b3781` | needs a new case with `-inf` | - | todo |
 | 1.5 | race in the convolution window, fusions whose inputs are gone | `7f8a44658` `7f07e4d7e` | repeated greedy text, new op case | - | todo |
