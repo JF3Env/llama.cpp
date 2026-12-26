@@ -6926,6 +6926,9 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         src1_row.data = src1_contiguous.get();
         dst_row.data  =  dst_contiguous.get();
 
+        // the pool gives the same memory to many nodes, so the cache may hold other rows from this address
+        ctx.q8_1_cache_invalidate(src1_contiguous.get(), sizeof(float)*n_routed_rows*ne10);
+
         // how many "owned" routed rows to pass to each expert
         std::vector<int64_t> expert_row_counts;
         // where each expert's slice starts and the previous ends (row indices, right-exclusive)
