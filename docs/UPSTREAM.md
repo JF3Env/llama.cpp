@@ -47,7 +47,7 @@ Behind 400,000 tokens of context, without tools, greedy, `--blocks 1 --prompts 4
 | Upstream, graphs off | 88.2 | 50.4 | 3.48 |
 | This fork, graphs on, `--spec-draft-vocab 0 --spec-draft-p-path 0.25` | 369.5 | 11.0 | 3.38 |
 
-Upstream read the 400,000 tokens with 366 to 368 tok/s. It also had 2.94 page faults from the disk or the swap in each round, this fork 0.01, and what they cost is not known.
+Upstream read the 400,000 tokens with 366 to 368 tok/s, this fork with 2,082 to 2,084. It also had 2.94 page faults from the disk or the swap in each round, this fork 0.01, and what they cost is not known.
 
 ## Work on one row
 
