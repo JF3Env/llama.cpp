@@ -13,10 +13,13 @@
 #ifndef GGML_SYCL_COMMON_HPP
 #define GGML_SYCL_COMMON_HPP
 
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -71,6 +74,10 @@ void ggml_sycl_host_free(void* ptr);
 extern int g_ggml_sycl_debug;
 extern int g_ggml_sycl_enable_optimize;
 extern int g_ggml_sycl_enable_fusion;
+extern int g_ggml_sycl_moe_tiles;
+extern std::atomic<uint64_t> g_ggml_sycl_layout_changes; // of weights, in place: launches recorded before read the old layout
+extern int g_ggml_sycl_dense_fp32;
+extern int g_ggml_sycl_output_search;
 extern int g_ggml_sycl_fuse_conv_window;
 extern int g_ggml_sycl_enable_esimd;
 extern int g_ggml_sycl_mmid_esimd;
@@ -167,6 +174,7 @@ static inline bool ggml_sycl_src1_f16_ok(const ggml_tensor * dst) {
 extern int g_ggml_sycl_enable_flash_attention;
 extern int g_ggml_sycl_dev2dev_memcpy;
 extern int g_ggml_sycl_fa_onednn;
+extern int g_ggml_sycl_fa_few;
 extern int g_ggml_sycl_fa_onednn_max_kv;
 extern int g_ggml_sycl_enable_mkl_fa;
 extern int g_ggml_sycl_fa_dpas;
@@ -362,6 +370,9 @@ inline dpct::err0 ggml_sycl_set_device(const int device) try {
 //////////////////////
 struct optimize_feature {
     bool reorder=false;
+    bool tiles=false; // the layout of tiles.hpp
+    bool plain=false; // a graph uses the weight in a way that needs the layout of the file
+    bool no_tiles=false; // the same, but `reorder` is allowed
     bool onednn_optimized_gemm=false;
 };
 
@@ -477,6 +488,7 @@ struct ggml_tensor_extra_gpu {
   dpct::event_ptr events[GGML_SYCL_MAX_DEVICES]
                         [GGML_SYCL_MAX_STREAMS]; // events for synchronizing multiple GPUs
   optimize_feature optimized_feature;
+  void * copy = nullptr; // another form of the data that some kernels read: the sketch of an output matrix (output-search.hpp)
 };
 
 extern int g_ggml_sycl_use_level_zero_api;
@@ -522,6 +534,8 @@ struct ggml_sycl_graph {
     // result of check_graph_compatibility() and the uid it was made for
     bool     compatible     = false;
     uint64_t compatible_uid = 0;
+
+    uint64_t layouts = 0;  // g_ggml_sycl_layout_changes when the commands were recorded
 };
 
 static_assert(std::is_trivial<ggml_sycl_graph::node_properties>::value, "node_properties must be trivial");
@@ -537,6 +551,12 @@ struct sdpa_partition {
     bool   ok = false;
 };
 #endif
+
+// Counters in device memory for the work groups of a launch. They start at 0 and keep their values from launch to launch.
+struct ggml_sycl_group_counters {
+    uint32_t router_done[16];
+    uint32_t delta_net_readers[32];  // see delta-net-kernels.hpp
+};
 
 struct ggml_backend_sycl_context {
     int device;
@@ -674,6 +694,23 @@ struct ggml_backend_sycl_context {
     }
 
     ggml_sycl_pool & host_pool() { return host_pool(device); }
+
+    ggml_sycl_group_counters * get_group_counters(sycl::queue * q) {
+        if (group_counters == nullptr) {
+            group_counters = sycl::malloc_device<ggml_sycl_group_counters>(1, *q);
+            q->memset(group_counters, 0, sizeof(*group_counters)).wait();
+        }
+        return group_counters;
+    }
+    ggml_sycl_group_counters * group_counters = nullptr;
+    std::map<std::array<int32_t, 8>, void *> rope_tables;  // by the parameters of the rope
+
+    ~ggml_backend_sycl_context() {
+        sycl::free(group_counters, *stream());
+        for (const auto & [parameters, table] : rope_tables) {
+            sycl::free(table, *stream());
+        }
+    }
 };
 
 // common device functions
