@@ -67,6 +67,7 @@
 #include "ggml-sycl/common.hpp"
 #include "ggml-sycl/dense.hpp"
 #include "ggml-sycl/element_wise.hpp"
+#include "ggml-sycl/fusion.hpp"
 #include "ggml-sycl/fwht.hpp"
 #include "ggml-sycl/fused-gemm.hpp"
 #include "ggml-sycl/gemm.hpp"
@@ -123,6 +124,7 @@ int g_ggml_sycl_memtrace_step = 64;
 int g_ggml_sycl_enable_vmm = 1;
 int g_ggml_sycl_enable_fusion = 1;
 std::atomic<uint64_t> g_ggml_sycl_layout_changes{ 0 };
+int g_ggml_sycl_dense_fp32 = 1;
 int g_ggml_sycl_fuse_conv_window = 1;
 int g_ggml_sycl_enable_esimd = 1;
 int g_ggml_sycl_mmid_esimd = 1;
@@ -486,6 +488,7 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_memtrace_step = ggml_sycl_get_env("GGML_SYCL_MEMTRACE_STEP", 64);
         g_ggml_sycl_enable_vmm = ggml_sycl_get_env("GGML_SYCL_ENABLE_VMM", 1);
         g_ggml_sycl_enable_fusion = ggml_sycl_get_env("GGML_SYCL_ENABLE_FUSION", 1);
+        g_ggml_sycl_dense_fp32 = ggml_sycl_get_env("GGML_SYCL_DENSE_FP32", 1);
         g_ggml_sycl_fuse_conv_window = ggml_sycl_get_env("GGML_SYCL_FUSE_CONV_WINDOW", 1);
         g_ggml_sycl_enable_esimd = ggml_sycl_get_env("GGML_SYCL_ENABLE_ESIMD", 1);
         g_ggml_sycl_mmid_esimd = ggml_sycl_get_env("GGML_SYCL_MMID_ESIMD", 1);
@@ -5394,7 +5397,7 @@ static void ggml_sycl_settle_layouts(const ggml_cgraph * cgraph) {
     };
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * node = cgraph->nodes[i];
-        if (ggml_op_is_empty(node->op) || ggml_is_empty(node)) {
+        if (ggml_sycl_is_idle(node)) {
             continue;
         }
         if (node->view_src != nullptr) {
@@ -5452,6 +5455,11 @@ static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor *
     }
 
     reorder_weight(*ctx, src0);
+}
+
+void ggml_sycl_opt_for_reorder_dmmv(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
+                                    const ggml_tensor * src1, ggml_tensor * dst) {
+    opt_for_reorder(&ctx, src0, src1, dst, mul_mat_algo::DMMV);
 }
 
 // Lazily reorder supported MoE expert weights once their fused path is used.
@@ -5593,7 +5601,8 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
         return;
     }
 
-    if (ggml_sycl_can_mul_mat_dense(ctx, dst)) {
+    // for one token the kernels below are faster
+    if (src1->ne[1] > 1 && ggml_sycl_can_mul_mat_dense(ctx, dst)) {
         opt_for_reorder(&ctx, src0, src1, dst, mul_mat_algo::MMVQ);
         if (ggml_sycl_mul_mat_dense(ctx, dst)) {
             return;
@@ -7328,6 +7337,12 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             continue;
         }
 
+        int n_fused = ggml_sycl_try_fuse_mul_mats(*sycl_ctx, cgraph, i);
+        if (n_fused > 0) {
+            i += n_fused - 1;
+            continue;
+        }
+
         // Run the window and cache updates at the convolution.
         if (conv_window.concat == nullptr && node->op == GGML_OP_CONCAT &&
             ggml_sycl_match_conv_window(cgraph, i, conv_window)) {
@@ -7844,7 +7859,10 @@ static void ggml_backend_sycl_event_wait(ggml_backend_t backend, ggml_backend_ev
 
 static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph,
                                               ggml_backend_graph_optimize_params * params) {
-    GGML_UNUSED(backend);
+    auto & ctx = *static_cast<ggml_backend_sycl_context *>(backend->context);
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        i = std::max(i, ggml_sycl_gather_mul_mats(ctx, cgraph, i));
+    }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_sycl_conv_window_match match;
         if (cgraph->nodes[i]->op != GGML_OP_CONCAT || !ggml_sycl_match_conv_window(cgraph, i, match)) {

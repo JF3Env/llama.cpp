@@ -3,6 +3,48 @@
 
 #include <algorithm>
 
+static size_t sycl_tensor_span_bytes(const ggml_tensor * t) {
+    if (ggml_is_empty(t)) {
+        return 0;
+    }
+    size_t span = ggml_type_size(t->type);
+    const int64_t blck = ggml_blck_size(t->type);
+    if (t->ne[0] > blck) {
+        span += ((size_t) (t->ne[0] - 1) / (size_t) blck) * t->nb[0];
+    }
+    for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+        if (t->ne[d] > 1) {
+            span += (size_t) (t->ne[d] - 1) * t->nb[d];
+        }
+    }
+    return std::max(span, ggml_nbytes(t));
+}
+
+bool ggml_sycl_spans_disjoint(const ggml_tensor * a, const ggml_tensor * b) {
+    if (a == nullptr || b == nullptr || a->data == nullptr || b->data == nullptr) {
+        return true;
+    }
+    const uintptr_t ab = reinterpret_cast<uintptr_t>(a->data);
+    const uintptr_t bb = reinterpret_cast<uintptr_t>(b->data);
+    return ab + sycl_tensor_span_bytes(a) <= bb || bb + sycl_tensor_span_bytes(b) <= ab;
+}
+
+const ggml_tensor * ggml_sycl_view_root(const ggml_tensor * t) {
+    while (t->view_src != nullptr) {
+        t = t->view_src;
+    }
+    return t;
+}
+
+bool ggml_sycl_is_idle(const ggml_tensor * node) {
+    return ggml_is_empty(node) || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || node->op == GGML_OP_NONE || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_VIEW ||
+           node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE;
+}
+
+bool ggml_sycl_has_scale(const ggml_tensor * mul_mat) {
+    return ggml_get_src_scale(mul_mat, 0) != nullptr || ggml_get_src_scale(mul_mat, 1) != nullptr;
+}
+
 // mul_mat(gate) + mul_mat(up) + GLU: graph shape and tensor properties only. Backend state
 // (weight layout, split buffers, DMMV) is checked by ggml_sycl_op_mul_mat_glu_fused().
 static bool ggml_sycl_should_fuse_mul_mat_glu(const ggml_tensor * gate, const ggml_tensor * up,
