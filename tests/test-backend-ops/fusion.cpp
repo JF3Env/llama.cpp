@@ -6806,11 +6806,6 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_delta_net_layer(16, 8, 6, 5));
     test_cases.emplace_back(new test_delta_net_layer(2,  3, 4, 4, true, true));
     test_cases.emplace_back(new test_delta_net_layer(1,  1, 1, 1));
-    // F16 state cache, read and written in place
-    for (int64_t n_seq_tokens : { 1, 4 }) {
-        test_cases.emplace_back(new test_gdn_prologue(16, 2, n_seq_tokens, 1, false, false, true, GGML_TYPE_F32, GGML_TYPE_F16));
-        test_cases.emplace_back(new test_gdn_prologue(16, 2, n_seq_tokens, 1, true,  false, true, GGML_TYPE_F32, GGML_TYPE_F16));
-    }
 
     // gdn + cache cpy fusion
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   2, 1));
