@@ -247,7 +247,7 @@ static void top_k_rows_grouped_sycl(ggml_backend_sycl_context & ctx, ggml_tensor
     T             * dst_d    = static_cast<T *>(dst->data);
 
     const int64_t n_top   = top_k->ne[0];
-    const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
+    const int64_t n_blk   = blocks ? blocks->ne[0] : std::max(1, ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 2));
     const int64_t n_extra = extra  ? extra->ne[0]  : 0;
 
     const size_t si = sizeof(int32_t);
@@ -347,7 +347,7 @@ static void top_k_rows_grouped_sycl(ggml_backend_sycl_context & ctx, ggml_tensor
                 if (rows != 0) {
                     const int64_t e0 = (n_listed + rank) * n_blk;
                     for (int64_t i = 0; i < n_blk; ++i) {
-                        emit(e0 + i, blocks_d ? blocks_d[i * sb0 + p * sb1] : static_cast<int32_t>(p), rows);
+                        emit(e0 + i, blocks_d ? blocks_d[i * sb0 + p * sb1] : static_cast<int32_t>(p * n_blk + i), rows);
                     }
                 }
                 n_listed += total;
@@ -386,7 +386,7 @@ static void top_k_rows_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
     const int64_t ne2     = top_k->ne[2];
     const int64_t n_top   = top_k->ne[0];
     const int64_t n_pick  = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
-    const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
+    const int64_t n_blk   = blocks ? blocks->ne[0] : std::max(1, ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 2));
     const int64_t n_extra = extra  ? extra->ne[0]  : 0;
 
     GGML_ASSERT(dst->nb[0] == sizeof(T));
@@ -479,7 +479,7 @@ static void top_k_rows_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
                             live = score_d[p * ss0 + i1 * ss1 + i2 * ss2 + i3 * ss3] > -INFINITY;
                         }
                         if (live) {
-                            c = blocks_d ? blocks_d[(e % n_blk) * sb0 + p * sb1] : p;
+                            c = blocks_d ? blocks_d[(e % n_blk) * sb0 + p * sb1] : static_cast<int32_t>(p * n_blk + e % n_blk);
                         }
                     } else if (e < n_top * n_blk + n_extra) {
                         c = extra_d[(e - n_top * n_blk) * se0 + i1 * se1 + i2 * se2 + i3 * se3];
