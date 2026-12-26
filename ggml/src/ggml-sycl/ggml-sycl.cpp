@@ -122,6 +122,7 @@ int g_ggml_sycl_memtrace = 0;
 int g_ggml_sycl_memtrace_step = 64;
 int g_ggml_sycl_enable_vmm = 1;
 int g_ggml_sycl_enable_fusion = 1;
+std::atomic<uint64_t> g_ggml_sycl_layout_changes{ 0 };
 int g_ggml_sycl_fuse_conv_window = 1;
 int g_ggml_sycl_enable_esimd = 1;
 int g_ggml_sycl_mmid_esimd = 1;
@@ -873,12 +874,46 @@ static bool ggml_backend_buffer_is_sycl(ggml_backend_buffer_t buffer) {
     return buffer->buft->iface.get_name == ggml_backend_sycl_buffer_type_get_name;
 }
 
+static void restore_weight(const ggml_tensor * w);
+
+// the extra of the tensor that owns the memory, null if its layout never changes
+static ggml_tensor_extra_gpu * ggml_sycl_layout_of(const ggml_tensor * tensor) {
+    const ggml_tensor * w = tensor->view_src != nullptr ? tensor->view_src : tensor;
+    return w->extra != nullptr && w->buffer != nullptr && ggml_backend_buffer_is_sycl(w->buffer) ? static_cast<ggml_tensor_extra_gpu *>(w->extra) : nullptr;
+}
+
+// Brings the data back into the layout of the file, for a reader that knows no other one
+static void ggml_sycl_restore_layout(const ggml_tensor * tensor) {
+    const auto * extra = ggml_sycl_layout_of(tensor);
+    if (extra != nullptr && extra->optimized_feature.reorder) {
+        restore_weight(tensor->view_src != nullptr ? tensor->view_src : tensor);
+    }
+}
+
+// New data comes in the layout of the file, so nothing that was made of the old data can stay
+static void ggml_sycl_forget_layout(const ggml_tensor * tensor, size_t size) {
+    auto * extra = ggml_sycl_layout_of(tensor);
+    if (extra == nullptr || !extra->optimized_feature.reorder) {
+        return;
+    }
+    const ggml_tensor * w = tensor->view_src != nullptr ? tensor->view_src : tensor;
+    if (size != ggml_nbytes(w)) {
+        ggml_sycl_restore_layout(w);
+    }
+    sycl::queue & q = *static_cast<ggml_backend_sycl_buffer_context *>(w->buffer->context)->stream;
+    q.wait();
+    extra->optimized_feature = {};
+    ++g_ggml_sycl_layout_changes;
+}
+
 static void
 ggml_backend_sycl_buffer_free_buffer(ggml_backend_buffer_t buffer) try {
     ggml_backend_sycl_buffer_context * ctx = ( ggml_backend_sycl_buffer_context *)buffer->context;
     ggml_sycl_set_device(ctx->device);
 
     delete ctx;
+    // a new weight can get the address of one that was here, but not its layout
+    ++g_ggml_sycl_layout_changes;
 }
 catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -974,6 +1009,7 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
     GGML_SYCL_DEBUG(" size=%zu offset=%zu\n", size, offset);
     ggml_backend_sycl_buffer_context * ctx = ( ggml_backend_sycl_buffer_context *)buffer->context;
     ggml_sycl_set_device(ctx->device);
+    ggml_sycl_forget_layout(tensor, size);
 
     // copy through pinned memory so the device never reads mmap()ed pages directly
     // chunks pipeline on the in-order compute queue, so no drain per tensor is needed
@@ -1027,6 +1063,7 @@ static void ggml_backend_sycl_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_backend_sycl_buffer_context * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
     const char * src = (const char *) data;
     ggml_sycl_set_device(ctx->device);
+    ggml_sycl_forget_layout(tensor, size * n_copies);
 
     if (stride_tensor != size || size > ctx->staging_slot_size || !ggml_sycl_buffer_init_staging(ctx)) {
         // dst rows not contiguous, row larger than a staging slot, or no staging: same as the generic fallback
@@ -1120,6 +1157,7 @@ static void ggml_backend_sycl_buffer_get_tensor(ggml_backend_buffer_t buffer,
     ggml_backend_sycl_buffer_context * ctx = ( ggml_backend_sycl_buffer_context *)buffer->context;
 
     ggml_sycl_set_device(ctx->device);
+    ggml_sycl_restore_layout(tensor);
     auto stream = dpct::dev_mgr::instance().get_device(ctx->device).default_queue();
 
     if (!ggml_sycl_buffer_download_staged(ctx, (char *) data, (const char *) tensor->data + offset, size)) {
@@ -1220,6 +1258,8 @@ ggml_backend_sycl_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
         SYCL_CHECK(CHECK_TRY_ERROR(
             dpct::dev_mgr::instance().get_device(src_ctx->device).queues_wait_and_throw()));
         ggml_sycl_set_device(dst_ctx->device);
+        ggml_sycl_restore_layout(src);
+        ggml_sycl_forget_layout(dst, ggml_nbytes(dst));
         /*
         DPCT1009:199: SYCL uses exceptions to report errors and does not use the
         error codes. The original code was commented out and a warning string
@@ -1302,6 +1342,7 @@ static void ggml_backend_sycl_buffer_memset_tensor(ggml_backend_buffer_t buffer,
     if (tensor->data == nullptr) {
         GGML_ABORT("Error: Tensor data pointer is null.\n");
     }
+    ggml_sycl_forget_layout(tensor, size);
     void * target_ptr = static_cast<char *>(tensor->data) + offset;
     SYCL_CHECK(CHECK_TRY_ERROR((*stream).memset(target_ptr, value, size)));
     SYCL_CHECK(CHECK_TRY_ERROR((*stream).wait()));
@@ -5297,6 +5338,81 @@ static bool reorder_qw(const ggml_tensor * src0, dpct::queue_ptr stream) {
     }
 }
 
+// Changes the layout of a weight in place, but not in a recording: each replay would do it again.
+static void reorder_weight(ggml_backend_sycl_context & ctx, const ggml_tensor * w) {
+    if (ctx.stream()->ext_oneapi_get_state() != sycl_ex::queue_state::recording && reorder_qw(w, ctx.stream())) {
+        static_cast<ggml_tensor_extra_gpu *>(w->extra)->optimized_feature.reorder = true;
+        ++g_ggml_sycl_layout_changes;
+    }
+}
+
+// The way back. A change of the layout only moves bytes, so the numbers of the bytes show where each one came from.
+static void restore_weight(const ggml_tensor * w) {
+    auto *          extra  = static_cast<ggml_tensor_extra_gpu *>(w->extra);
+    dpct::queue_ptr stream = static_cast<ggml_backend_sycl_buffer_context *>(w->buffer->context)->stream;
+    GGML_ASSERT(stream->ext_oneapi_get_state() != sycl_ex::queue_state::recording);
+    dpct::dev_mgr::instance().get_device(static_cast<ggml_backend_sycl_buffer_context *>(w->buffer->context)->device).queues_wait_and_throw();
+
+    const size_t          size = ggml_nbytes(w);
+    std::vector<uint64_t> source(size);
+    std::vector<uint8_t>  bytes(size);
+    ggml_tensor           numbers = *w;
+    numbers.data                  = ggml_sycl_malloc_device(size, *stream);
+    GGML_ASSERT(numbers.data != nullptr && "no memory to restore the layout of a weight");
+    for (int shift = 0; shift < 64 && (size - 1) >> shift != 0; shift += 8) {
+        for (size_t i = 0; i < size; ++i) {
+            bytes[i] = (uint8_t) (i >> shift);
+        }
+        stream->memcpy(numbers.data, bytes.data(), size).wait();
+        GGML_ASSERT(reorder_qw(&numbers, stream));
+        stream->memcpy(bytes.data(), numbers.data, size).wait();
+        for (size_t i = 0; i < size; ++i) {
+            source[i] |= (uint64_t) bytes[i] << shift;
+        }
+    }
+    ggml_sycl_free_device(numbers.data, *stream);
+
+    std::vector<uint8_t> plain(size);
+    stream->memcpy(bytes.data(), w->data, size).wait();
+    for (size_t i = 0; i < size; ++i) {
+        plain[source[i]] = bytes[i];
+    }
+    stream->memcpy(w->data, plain.data(), size).wait();
+    extra->optimized_feature.reorder = false;
+    ++g_ggml_sycl_layout_changes;
+}
+
+// Weights that a graph writes, reads through a view, or gives to an op other than a product keep the layout of the file from now on
+static void ggml_sycl_settle_layouts(const ggml_cgraph * cgraph) {
+    const auto settle = [](const ggml_tensor * t) {
+        auto * extra = ggml_sycl_layout_of(t);
+        if (extra == nullptr || extra->optimized_feature.plain) {
+            return;
+        }
+        ggml_sycl_restore_layout(t);
+        extra->optimized_feature.plain = true;
+    };
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (ggml_op_is_empty(node->op) || ggml_is_empty(node)) {
+            continue;
+        }
+        if (node->view_src != nullptr) {
+            settle(node);
+        }
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            const ggml_tensor * src = node->src[j];
+            if (src == nullptr || (src->extra == nullptr && src->view_src == nullptr)) {
+                continue;
+            }
+            const bool is_product = node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID;
+            if (j != 0 || src->view_src != nullptr || (!is_product && node->op != GGML_OP_GET_ROWS)) {
+                settle(src);
+            }
+        }
+    }
+}
+
 static bool should_reorder_tensor(ggml_backend_sycl_context& ctx, const ggml_tensor * dst) {
     return g_ggml_sycl_enable_optimize && //allow optimize, controlled by $GGML_SYCL_ENABLE_OPT
            ctx.opt_feature.reorder &&      //allow this device due to good perf, skip the devices with bad perf.
@@ -5313,7 +5429,7 @@ static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor *
     }
 
     ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
-    if (!extra || extra->optimized_feature.reorder) {
+    if (!extra || extra->optimized_feature.reorder || extra->optimized_feature.plain) {
         return;  // Skip permutations and already reordered tensors
     }
 
@@ -5335,9 +5451,7 @@ static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor *
             break;
     }
 
-    if (reorder_qw(src0, ctx->stream())) {
-        extra->optimized_feature.reorder = true;  // Used to decode/dequan in next steps and avoid re-reordering
-    }
+    reorder_weight(*ctx, src0);
 }
 
 // Lazily reorder supported MoE expert weights once their fused path is used.
@@ -5384,12 +5498,10 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
         return;
     }
     ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
-    if (!extra || extra->optimized_feature.reorder) {
+    if (!extra || extra->optimized_feature.reorder || extra->optimized_feature.plain) {
         return;
     }
-    if (reorder_qw(src0, ctx->stream())) {
-        extra->optimized_feature.reorder = true;
-    }
+    reorder_weight(*ctx, src0);
 }
 
 
@@ -6996,6 +7108,7 @@ static void ggml_backend_sycl_set_tensor_async(ggml_backend_t backend,
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) && "unsupported buffer type");
+    ggml_sycl_forget_layout(tensor, size);
     const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
     SYCL_CHECK(CHECK_TRY_ERROR(
         (stream)->memcpy((char *)tensor->data + offset, data, size)));
@@ -7017,6 +7130,7 @@ static void ggml_backend_sycl_get_tensor_async(ggml_backend_t backend,
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) && "unsupported buffer type");
+    ggml_sycl_restore_layout(tensor);
     const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
     SYCL_CHECK(CHECK_TRY_ERROR((stream)->memcpy(
         data, (const char *)tensor->data + offset, size)));
@@ -7591,6 +7705,7 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
     // set the device on every call: a graph replay does not go through
     // ggml_backend_sycl_graph_compute_impl()
     ggml_sycl_set_main_device(sycl_ctx->device);
+    ggml_sycl_settle_layouts(cgraph);
 
 #ifdef GGML_SYCL_GRAPH
     bool              use_sycl_graph = false;
@@ -7627,7 +7742,8 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
         }
     }
     if (use_sycl_graph) {
-        const bool properties_changed = ggml_sycl_graph_update_required(graph, cgraph);
+        const bool properties_changed = ggml_sycl_graph_update_required(graph, cgraph) || graph->layouts != g_ggml_sycl_layout_changes;
+        graph->layouts = g_ggml_sycl_layout_changes;
         bool replay_graph = false;
         bool sycl_graph_update_required = false;
 
