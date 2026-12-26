@@ -1111,6 +1111,10 @@ static struct llama_sampler_i llama_sampler_greedy_i = {
     /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_greedy>,
 };
 
+bool llama_sampler_is_greedy(const struct llama_sampler * sampler) {
+    return sampler && sampler->iface == &llama_sampler_greedy_i;
+}
+
 struct llama_sampler * llama_sampler_init_greedy() {
     return llama_sampler_init(
         /* .iface = */ &llama_sampler_greedy_i,
@@ -1522,6 +1526,13 @@ static struct llama_sampler_i llama_sampler_top_k_i = {
     /* .backend_reset     = */ nullptr,
     /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_top_k>,
 };
+
+int32_t llama_sampler_get_top_k(const struct llama_sampler * sampler) {
+    if (!sampler || sampler->iface != &llama_sampler_top_k_i) {
+        return -1;
+    }
+    return ((const llama_sampler_top_k *) sampler->ctx)->k;
+}
 
 struct llama_sampler * llama_sampler_init_top_k(int32_t k) {
     const bool is_empty = (k <= 0);

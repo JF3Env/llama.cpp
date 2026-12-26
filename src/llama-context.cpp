@@ -2508,6 +2508,27 @@ static void copy_tensor_async_rows(
     }
 }
 
+// copy the rows of a 2D tensor to the rows of dst, which are stride elements apart
+template<typename T>
+static void copy_tensor_async_2d(
+    ggml_tensor * tensor,
+    const buffer_view<T> & dst,
+    size_t stride,
+    uint32_t row_offset,
+    ggml_backend_sched_t sched,
+    std::vector<uint32_t> & counts) {
+    const size_t n_elements = tensor->ne[0];
+    const size_t n_rows     = tensor->ne[1];
+    GGML_ASSERT(ggml_is_contiguous(tensor) && ggml_is_matrix(tensor));
+    GGML_ASSERT(n_elements <= stride && (row_offset + n_rows) * stride <= dst.size);
+    GGML_ASSERT(row_offset + n_rows <= counts.size());
+
+    ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched, tensor);
+    ggml_backend_tensor_get_2d_async(backend, tensor, dst.data + row_offset * stride, 0,
+            n_elements * sizeof(T), n_rows, tensor->nb[1], stride * sizeof(T));
+    std::fill_n(counts.begin() + row_offset, n_rows, (uint32_t) n_elements);
+}
+
 static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_seq_id, llama_sampler *> & samplers) {
     for (uint32_t i = 0; i < ubatch.n_tokens; i++) {
         if (!ubatch.output[i]) {
@@ -2939,10 +2960,21 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             const auto stride = n_vocab;
 
             // async copy the sampling data from the backend to the host
-            copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, sched.get());
-            copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
-            copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
-            copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+            if (res->t_sampled_2d) {
+                GGML_ASSERT(ggml_nelements(res->t_sampled_2d) == n_outputs);
+                GGML_ASSERT((size_t) (n_outputs_prev + n_outputs) <= sampling.sampled.size);
+                ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), res->t_sampled_2d);
+                ggml_backend_tensor_get_async(backend_res, res->t_sampled_2d, sampling.sampled.data + n_outputs_prev, 0, n_outputs*sizeof(llama_token));
+            } else if (res->t_top_k_ids) {
+                GGML_ASSERT(res->t_top_k_ids->ne[1] == n_outputs);
+                copy_tensor_async_2d(res->t_top_k_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), sampling.logits_count);
+                copy_tensor_async_2d(res->t_top_k_ids,    sampling.candidates, stride, n_outputs_prev, sched.get(), sampling.candidates_count);
+            } else {
+                copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, sched.get());
+                copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
+                copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
+                copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+            }
         }
 
         n_outputs_prev += n_outputs;

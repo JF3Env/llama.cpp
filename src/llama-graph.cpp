@@ -1640,6 +1640,9 @@ void llm_graph_result::reset() {
     t_sampled_probs.clear();
     t_sampled_logits.clear();
     t_candidates.clear();
+    t_sampled_2d   = nullptr;
+    t_top_k_ids    = nullptr;
+    t_top_k_logits = nullptr;
     t_sampling_all.clear();
     t_moe_ids.clear();
 
@@ -4973,6 +4976,30 @@ void llm_graph_context::build_h_nextn_dev() const {
     res->add_input(std::move(inp));
 }
 
+// The k when the sequences of all rows use the same single sampler: 0 for greedy, k for top-k.
+// Returns -1 when the rows need a node each.
+static int32_t shared_top_k(
+        const std::map<llama_seq_id, llama_sampler *> & samplers,
+        const std::map<llama_seq_id, std::vector<uint32_t>> & sampling_rows) {
+    int32_t res = -1;
+
+    for (const auto & [seq_id, rows] : sampling_rows) {
+        const auto it = samplers.find(seq_id);
+        if (it == samplers.end() || llama_sampler_chain_n(it->second) != 1) {
+            return -1;
+        }
+        const llama_sampler * sampler = llama_sampler_chain_get(it->second, 0);
+
+        const int32_t k = llama_sampler_is_greedy(sampler) ? 0 : llama_sampler_get_top_k(sampler);
+        if (k < 0 || (res >= 0 && k != res)) {
+            return -1;
+        }
+        res = k;
+    }
+
+    return res;
+}
+
 void llm_graph_context::build_sampling() const {
     if (samplers.empty() || !res->t_logits) {
         return;
@@ -4999,6 +5026,30 @@ void llm_graph_context::build_sampling() const {
 
     // res->t_logits will contain logits for all tokens that want the logits calculated (logits=1 or output=1)
     GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
+
+    // one node for all rows when every row uses the same argmax or top-k
+    // the reserve marks fewer outputs than the logits have rows, so take the rows from the tensor
+    const int64_t n_logits = res->t_logits->ne[1];
+    const int32_t top_k    = shared_top_k(samplers, sampling_rows);
+    if (top_k == 0) {
+        res->t_sampled_2d = ggml_argmax(ctx0, res->t_logits);
+        ggml_set_name(res->t_sampled_2d, "greedy_argmax_2d");
+        ggml_build_forward_expand(gf, res->t_sampled_2d);
+        res->t_sampling_all.push_back(res->t_sampled_2d);
+        return;
+    }
+    if (top_k > 0 && top_k < res->t_logits->ne[0]) {
+        res->t_top_k_ids = ggml_top_k(ctx0, res->t_logits, top_k);
+        ggml_set_name(res->t_top_k_ids, "top_k_2d");
+        ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_logits);
+        res->t_top_k_logits = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, logits_rows, res->t_top_k_ids), top_k, n_logits);
+        ggml_set_name(res->t_top_k_logits, "top_k_rows_2d");
+        ggml_build_forward_expand(gf, res->t_top_k_ids);
+        ggml_build_forward_expand(gf, res->t_top_k_logits);
+        res->t_sampling_all.push_back(res->t_top_k_ids);
+        res->t_sampling_all.push_back(res->t_top_k_logits);
+        return;
+    }
 
     // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all
     ggml_tensor * logits_t = ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);

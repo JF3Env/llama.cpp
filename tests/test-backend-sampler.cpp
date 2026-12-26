@@ -1786,6 +1786,76 @@ static void test_multi_output_multi_sequence_dist(const test_params & params) {
     printf("backend multi-sequence multi-output dist test PASSED\n");
 }
 
+// ubatches of 4 rows: some have one kind of sampler, which can share a node, and some have a mix
+static void test_multi_output_top_k(const test_params & params) {
+    const int32_t top_k[] = { 0, 8, 3 }; // per sequence, 0 is greedy
+    const std::vector<std::vector<llama_seq_id>> batches = {
+        { 0, 0, 0, 0,  1, 1, 1, 1,  0, 1, 0, 1,  2, 2, 2, 2 },
+        { 2, 2, 2, 2,  1, 2, 1, 2,  0, 0, 0, 0,  1, 1, 1, 1 },
+    };
+
+    std::vector<llama_sampler_ptr> chains;
+    std::vector<llama_sampler_seq_config> configs;
+    for (const int32_t k : top_k) {
+        chains.emplace_back(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+        llama_sampler_chain_add(chains.back().get(), k == 0 ? llama_sampler_init_greedy() : llama_sampler_init_top_k(k));
+        configs.push_back({ (llama_seq_id) configs.size(), chains.back().get() });
+    }
+    test_context test_ctx(params, configs, 3, 16, 4, 8);
+
+    std::vector<llama_sampler_seq_config> reference_configs;
+    test_context reference_ctx(params, reference_configs, 3, 16, 4);
+
+    auto decode = [](llama_context * ctx, const std::vector<llama_seq_id> & seq_ids, std::vector<int32_t> pos) {
+        common_batch batch(ctx);
+        for (const llama_seq_id seq_id : seq_ids) {
+            batch.add(100 + 37*batch.size(), pos[seq_id]++, seq_id, true);
+        }
+        GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+        return pos;
+    };
+    auto is_close = [](float a, float b) {
+        return std::fabs(a - b) <= 1e-4f * std::max(1.0f, std::fabs(b));
+    };
+
+    std::vector<int32_t> pos(configs.size(), 0);
+    for (const auto & seq_ids : batches) {
+        decode(reference_ctx.ctx.get(), seq_ids, pos);
+        pos = decode(test_ctx.ctx.get(), seq_ids, pos);
+
+        for (int i = 0; i < (int) seq_ids.size(); ++i) {
+            const float * reference = llama_get_logits_ith(reference_ctx.ctx.get(), i);
+            const uint32_t k = top_k[seq_ids[i]];
+
+            if (k == 0) {
+                const llama_token token = llama_get_sampled_token_ith(test_ctx.ctx.get(), i);
+                GGML_ASSERT(token >= 0 && token < test_ctx.n_vocab);
+                GGML_ASSERT(is_close(reference[token], *std::max_element(reference, reference + test_ctx.n_vocab)));
+                continue;
+            }
+
+            GGML_ASSERT(llama_get_sampled_token_ith(test_ctx.ctx.get(), i) == LLAMA_TOKEN_NULL);
+            GGML_ASSERT(llama_get_sampled_logits_count_ith(test_ctx.ctx.get(), i) == k);
+            GGML_ASSERT(llama_get_sampled_candidates_count_ith(test_ctx.ctx.get(), i) == k);
+
+            const float * logits = llama_get_sampled_logits_ith(test_ctx.ctx.get(), i);
+            const llama_token * candidates = llama_get_sampled_candidates_ith(test_ctx.ctx.get(), i);
+            for (uint32_t j = 0; j < k; ++j) {
+                GGML_ASSERT(candidates[j] >= 0 && candidates[j] < test_ctx.n_vocab);
+                GGML_ASSERT(is_close(logits[j], reference[candidates[j]]));
+            }
+
+            std::vector<float> sorted(logits, logits + k);
+            std::sort(sorted.begin(), sorted.end(), std::greater<float>());
+            std::vector<float> expected(k);
+            std::partial_sort_copy(reference, reference + test_ctx.n_vocab, expected.begin(), expected.end(), std::greater<float>());
+            GGML_ASSERT(std::equal(sorted.begin(), sorted.end(), expected.begin(), is_close));
+        }
+    }
+
+    printf("backend multi-output top-k test PASSED\n");
+}
+
 static void test_multi_output_dist_transaction(const test_params & params) {
     const llama_seq_id seq_id = 0;
     const uint32_t seed = 95;
@@ -2089,6 +2159,7 @@ static const backend_test_case BACKEND_TESTS[] = {
     // multiple outputs per sequence
     { "test_multi_output_limit",                  test_multi_output_limit,               true },
     { "test_multi_output_multi_sequence_dist",    test_multi_output_multi_sequence_dist, true },
+    { "test_multi_output_top_k",                  test_multi_output_top_k,               true },
     { "test_multi_output_dist_transaction",       test_multi_output_dist_transaction,    true },
     { "test_multi_output_sampling_chain",         test_multi_output_sampling_chain,      true },
     { "test_multi_output_cpu_suffix",             test_multi_output_cpu_suffix,          true },
