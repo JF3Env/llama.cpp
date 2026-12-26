@@ -79,6 +79,8 @@ Upstream finds a recorded graph by the address of its first node and records it 
 
 ## Part 2: speed of the SYCL backend
 
+The direction of this part is asked in [issue 35954](https://github.com/ggml-org/llama.cpp/issues/35954), open since 2026-12-26. Read the answers there before a pull request of this part.
+
 Gains are ms per round with the drafter and short prompts, from the [playbook](PLAYBOOK.md#speed-trail). They were measured on our code, one after the other, and are not promises for upstream.
 
 | Nr | Topic | Commits | Measured here | Compare with | State |
