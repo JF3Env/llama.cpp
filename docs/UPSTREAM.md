@@ -21,6 +21,8 @@ States: `todo`, `ready` (branch, tests and text exist), `open`, `merged`, `refus
 
 Done when: the table of part 1 has a yes or no for each defect and part 2 has a measured base line.
 
+Seen on 2026-12-26 with upstream `5595b906d` on the B70: `test-backend-ops` stops at `POOL_2D` (1.2), then at `IM2COL` with a BF16 output (`im2col.cpp:146`, #35496 of somebody else covers it). The speed is not measured yet.
+
 ## Work on one row
 
 1. Search upstream again for open and merged work on the topic. If somebody has it, the row becomes `not needed`, or we test and comment there after the user agreed.
@@ -46,13 +48,13 @@ The numbers of open upstream work were seen on 2026-12-26.
 | Nr | Topic | Commits | Proof | Compare with | State |
 |---|---|---|---|---|---|
 | 1.1 | `supports_op` and wrong results, one pull request per op family | `08ec0feaf` | `test-backend-ops` on Arc and on an integrated GPU | #35770, #35355, #35496 | todo |
-| 1.2 | F16 input of the pooling ops | `0045476d4` | cases of `POOL_1D`, `POOL_2D` stop the program before | - | todo |
-| 1.3 | oneDNN and 16-bit matrices at odd addresses | `59d81259c` | cases with views and odd sizes, NMSE 0.1 to 1.8 before | #34417 | todo |
+| 1.2 | F16 input of the pooling ops | `0045476d4` | upstream's own `POOL_2D` cases stop the program (`pool.cpp:117`), all pass after it | - | ready: `up/1.2-sycl-pool-f16`, first one to send |
+| 1.3 | oneDNN and 16-bit matrices at odd addresses | `59d81259c` | 7 of 3533 `MUL_MAT` cases fail before, one of them is upstream's own; 0 after it | #34417 | ready: `up/1.3-sycl-onednn-16bit-alignment` |
 | 1.4 | masked values in `soft_max` get exactly zero | `b7a3b3781` | needs a new case with `-inf` | - | todo |
 | 1.5 | race in the convolution window, fusions whose inputs are gone | `7f8a44658` `7f07e4d7e` | repeated greedy text, new op case | - | todo |
 | 1.6 | order of the rows of an expert, sizes of the grouped gemm calls | `9d1ccba0e` `77d5342a9` `2a6135f94` | same bits in repeated runs | #34643 | todo |
 | 1.7 | recorded graphs: found by all nodes, row buffers, changed layouts | `040eb8359` `8e09d4470` `bd70d5f36` `d00531512` | `test-graph-replay`; speed with changing batch sizes | #34643 | todo |
-| 1.8 | layout of a weight for its other readers | `64006950a` `77d3a2d49` | layout cases of `test-graph-replay` | #34070, #35569 | todo |
+| 1.8 | layout of a weight for its other readers | `64006950a` `77d3a2d49` | 59 of 232 cases of `test-graph-replay` fail on upstream, also without recorded graphs. No effect on normal use found: the expert cache gives right text | #34070, #35569 | todo |
 
 Upstream finds a recorded graph by the address of its first node and records it after 8 equal calls (`GGML_SYCL_GRAPH_RECORD_THRESHOLD`), and recording is off by default. So 1.7 must be written again for upstream, and its gain there is unknown.
 
