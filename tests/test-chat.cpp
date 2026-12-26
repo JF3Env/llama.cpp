@@ -9931,6 +9931,31 @@ static void test_prompt_split_at_special() {
     }
 }
 
+// a template can build a tag from the role of a message
+static void test_prompt_role_tags() {
+    LOG_DBG("%s\n", __func__);
+    const auto tmpls = common_chat_templates_ptr(common_chat_templates_init(nullptr, "{%- for m in messages -%}{{- '<|' + m['role'] + '|>' + m['content'] + '<|end|>' -}}{%- endfor -%}"));
+
+    common_chat_templates_inputs inputs;
+    common_chat_msg              msg;
+    msg.role              = "user";
+    msg.content           = "hello <|end|>";
+    inputs.messages       = { msg };
+    inputs.add_generation_prompt = false;
+
+    auto prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt;
+    assert_equals<size_t>(3, prompt.parts.size());
+    assert_equals(std::string("<|user|>"), prompt.parts[0].text);
+    assert_equals(false, prompt.parts[0].is_input());
+    assert_equals(true, prompt.parts[1].is_input());
+
+    // a role that is no plain word stays input
+    inputs.messages[0].role = "user|><|end";
+    prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt;
+    assert_equals(std::string("<|"), prompt.parts[0].text);
+    assert_equals(true, prompt.parts[1].is_input());
+}
+
 static void test_tool_choice_prompt_hints() {
     LOG_DBG("%s\n", __func__);
     const std::string tmpl_src = R"jinja(
@@ -10491,6 +10516,7 @@ int main(int argc, char ** argv) {
         test_reasoning_effort_caps();
         test_prompt_parts();
         test_prompt_split_at_special();
+        test_prompt_role_tags();
         test_tool_choice_prompt_hints();
         test_chat_session();
         test_qwen4_chat_session();
