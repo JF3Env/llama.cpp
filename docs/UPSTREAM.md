@@ -94,7 +94,7 @@ Gains are ms per round with the drafter and short prompts, from the [playbook](P
 |---|---|---|---|---|---|
 | 2.1 | vector attention without unrolled loops for long rows | `2fc906ce0` | kernel 1.2x to 2.2x on UHD 770 | #34832, #35447 | todo |
 | 2.2 | MoE blocks on the systolic array: a tiles, b shared expert, c choice of the experts | `28e44a5e0` `849ab9299` `25cea6ce3` `0ec375ecc` | a 20.2 to 17.4, b 14.4 to 13.8 | #33717, #32961 | todo |
-| 2.3 | dense matrices on Xe2: a ESIMD helpers and FP32 kernel, b joined launches | `189a2584a` `d00498c1f` `a29b47f16` `1c1fdf2f1` `0ffdf7727` `c2ca5621e` | a KL 0.0164 to 0.0105, same time | #32604 | todo |
+| 2.3 | dense matrices on Xe2: a ESIMD helpers and FP32 kernel, b joined launches | `189a2584a` `d00498c1f` `a29b47f16` `1c1fdf2f1` `0ffdf7727` `c2ca5621e` | a KL 0.0164 to 0.0105, same time | #32604 | a: ported to upstream for 2 to 8 tokens, local branch `up/2.3a-sycl-dense-fp32-xe2`; 6 % less time per round with the drafter there. With one token it is 5 % slower than the kernels of upstream, so that case stays with them. b: todo |
 | 2.4 | attention for up to 8 tokens | `7f65744da` `1e3b6fe10` `ee68f90b7` `36b4786a3` `88924b79e` `fc780dbb6` | 12.2 to 11.9, then 11.0 to 10.7 together with 2.3b | #34832, #35447 | todo |
 | 2.5 | delta net and its convolution window | `8de14c456` `7cea44c8a` `ba64b8664` | 13.8 to 13.4 | #35005 | todo |
 | 2.6 | hyper-connections | `595cb02d8` `3703f5830` | 11.9 to 11.3 together with 2.7 | - | todo |
