@@ -72,6 +72,7 @@ void ggml_sycl_host_free(void* ptr);
 extern int g_ggml_sycl_debug;
 extern int g_ggml_sycl_enable_optimize;
 extern int g_ggml_sycl_enable_fusion;
+extern int g_ggml_sycl_moe_tiles;
 extern std::atomic<uint64_t> g_ggml_sycl_layout_changes; // of weights, in place: launches recorded before read the old layout
 extern int g_ggml_sycl_dense_fp32;
 extern int g_ggml_sycl_fuse_conv_window;
@@ -365,7 +366,9 @@ inline dpct::err0 ggml_sycl_set_device(const int device) try {
 //////////////////////
 struct optimize_feature {
     bool reorder=false;
+    bool tiles=false; // the layout of tiles.hpp
     bool plain=false; // a graph uses the weight in a way that needs the layout of the file
+    bool no_tiles=false; // the same, but `reorder` is allowed
     bool onednn_optimized_gemm=false;
 };
 
@@ -544,6 +547,11 @@ struct sdpa_partition {
 };
 #endif
 
+// Counters in device memory for the work groups of a launch. They start at 0 and keep their values from launch to launch.
+struct ggml_sycl_group_counters {
+    uint32_t router_done[16];
+};
+
 struct ggml_backend_sycl_context {
     int device;
     std::string name;
@@ -680,6 +688,19 @@ struct ggml_backend_sycl_context {
     }
 
     ggml_sycl_pool & host_pool() { return host_pool(device); }
+
+    ggml_sycl_group_counters * get_group_counters(sycl::queue * q) {
+        if (group_counters == nullptr) {
+            group_counters = sycl::malloc_device<ggml_sycl_group_counters>(1, *q);
+            q->memset(group_counters, 0, sizeof(*group_counters)).wait();
+        }
+        return group_counters;
+    }
+    ggml_sycl_group_counters * group_counters = nullptr;
+
+    ~ggml_backend_sycl_context() {
+        sycl::free(group_counters, *stream());
+    }
 };
 
 // common device functions

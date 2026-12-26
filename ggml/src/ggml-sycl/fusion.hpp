@@ -2,6 +2,7 @@
 #define GGML_SYCL_FUSION_HPP
 
 #include <initializer_list>
+#include <vector>
 
 #include "common.hpp"
 
@@ -26,6 +27,17 @@ const ggml_tensor * ggml_sycl_view_root(const ggml_tensor * t);
 
 // true if the backend has nothing to do for the node
 bool ggml_sycl_is_idle(const ggml_tensor * node);
+
+struct ggml_backend_graph_optimize_params;
+
+// A launch can compute nodes that are not neighbors. graph_optimize moves them into one run, with the views of their results, and the launch is found again at the first node of the run.
+// `nodes` has all nodes that the launch computes, the last one in the graph is the last one here. The rest of the graph reads only `outputs`, a part of them, and what the nodes store into other tensors.
+//
+// ggml_sycl_gather_run() returns the index of the last node of the run, -1 if the nodes cannot be moved.
+// ggml_sycl_match_run() returns the number of nodes in the run that starts at node i, 0 if these are not the nodes or an output overlaps an input or another output. Only the memory of `updated` may be an input and an output.
+// The launch can use the memory of `scratch` for other data. These are results that only the run reads.
+int ggml_sycl_gather_run(ggml_cgraph * cgraph, const std::vector<const ggml_tensor *> & nodes, const std::vector<const ggml_tensor *> & outputs, ggml_backend_graph_optimize_params * params);
+int ggml_sycl_match_run(const ggml_cgraph * cgraph, int i, const std::vector<const ggml_tensor *> & nodes, const std::vector<const ggml_tensor *> & outputs, const ggml_tensor * updated = nullptr, const std::vector<const ggml_tensor *> & scratch = {});
 
 void ggml_sycl_opt_for_reorder_dmmv(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
                                     const ggml_tensor * src1, ggml_tensor * dst);

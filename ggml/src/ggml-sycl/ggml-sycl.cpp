@@ -66,6 +66,7 @@
 #include "ggml-sycl/backend.hpp"
 #include "ggml-sycl/common.hpp"
 #include "ggml-sycl/dense.hpp"
+#include "ggml-sycl/moe-tiles.hpp"
 #include "ggml-sycl/element_wise.hpp"
 #include "ggml-sycl/fusion.hpp"
 #include "ggml-sycl/fwht.hpp"
@@ -123,6 +124,7 @@ int g_ggml_sycl_memtrace = 0;
 int g_ggml_sycl_memtrace_step = 64;
 int g_ggml_sycl_enable_vmm = 1;
 int g_ggml_sycl_enable_fusion = 1;
+int g_ggml_sycl_moe_tiles = 1;
 std::atomic<uint64_t> g_ggml_sycl_layout_changes{ 0 };
 int g_ggml_sycl_dense_fp32 = 1;
 int g_ggml_sycl_fuse_conv_window = 1;
@@ -488,6 +490,7 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_memtrace_step = ggml_sycl_get_env("GGML_SYCL_MEMTRACE_STEP", 64);
         g_ggml_sycl_enable_vmm = ggml_sycl_get_env("GGML_SYCL_ENABLE_VMM", 1);
         g_ggml_sycl_enable_fusion = ggml_sycl_get_env("GGML_SYCL_ENABLE_FUSION", 1);
+        g_ggml_sycl_moe_tiles = ggml_sycl_get_env("GGML_SYCL_MOE_TILES", 1);
         g_ggml_sycl_dense_fp32 = ggml_sycl_get_env("GGML_SYCL_DENSE_FP32", 1);
         g_ggml_sycl_fuse_conv_window = ggml_sycl_get_env("GGML_SYCL_FUSE_CONV_WINDOW", 1);
         g_ggml_sycl_enable_esimd = ggml_sycl_get_env("GGML_SYCL_ENABLE_ESIMD", 1);
@@ -888,7 +891,7 @@ static ggml_tensor_extra_gpu * ggml_sycl_layout_of(const ggml_tensor * tensor) {
 // Brings the data back into the layout of the file, for a reader that knows no other one
 static void ggml_sycl_restore_layout(const ggml_tensor * tensor) {
     const auto * extra = ggml_sycl_layout_of(tensor);
-    if (extra != nullptr && extra->optimized_feature.reorder) {
+    if (extra != nullptr && (extra->optimized_feature.reorder || extra->optimized_feature.tiles)) {
         restore_weight(tensor->view_src != nullptr ? tensor->view_src : tensor);
     }
 }
@@ -896,10 +899,14 @@ static void ggml_sycl_restore_layout(const ggml_tensor * tensor) {
 // New data comes in the layout of the file, so nothing that was made of the old data can stay
 static void ggml_sycl_forget_layout(const ggml_tensor * tensor, size_t size) {
     auto * extra = ggml_sycl_layout_of(tensor);
-    if (extra == nullptr || !extra->optimized_feature.reorder) {
+    if (extra == nullptr) {
         return;
     }
-    const ggml_tensor * w = tensor->view_src != nullptr ? tensor->view_src : tensor;
+    const ggml_tensor *      w   = tensor->view_src != nullptr ? tensor->view_src : tensor;
+    const optimize_feature & has = extra->optimized_feature;
+    if (!has.reorder && !has.tiles) {
+        return;
+    }
     if (size != ggml_nbytes(w)) {
         ggml_sycl_restore_layout(w);
     }
@@ -5367,7 +5374,11 @@ static void restore_weight(const ggml_tensor * w) {
             bytes[i] = (uint8_t) (i >> shift);
         }
         stream->memcpy(numbers.data, bytes.data(), size).wait();
-        GGML_ASSERT(reorder_qw(&numbers, stream));
+        if (extra->optimized_feature.tiles) {
+            ggml_sycl_to_tiles(*stream, &numbers);
+        } else {
+            GGML_ASSERT(reorder_qw(&numbers, stream));
+        }
         stream->memcpy(bytes.data(), numbers.data, size).wait();
         for (size_t i = 0; i < size; ++i) {
             source[i] |= (uint64_t) bytes[i] << shift;
@@ -5382,18 +5393,22 @@ static void restore_weight(const ggml_tensor * w) {
     }
     stream->memcpy(w->data, plain.data(), size).wait();
     extra->optimized_feature.reorder = false;
+    extra->optimized_feature.tiles   = false;
     ++g_ggml_sycl_layout_changes;
 }
 
 // Weights that a graph writes, reads through a view, or gives to an op other than a product keep the layout of the file from now on
 static void ggml_sycl_settle_layouts(const ggml_cgraph * cgraph) {
-    const auto settle = [](const ggml_tensor * t) {
+    const auto settle = [](const ggml_tensor * t, bool optimize_feature::* rule) {
         auto * extra = ggml_sycl_layout_of(t);
-        if (extra == nullptr || extra->optimized_feature.plain) {
+        if (extra == nullptr || extra->optimized_feature.*rule) {
             return;
         }
-        ggml_sycl_restore_layout(t);
-        extra->optimized_feature.plain = true;
+        if (extra->optimized_feature.tiles || rule == &optimize_feature::plain) {
+            ggml_sycl_restore_layout(t);
+        }
+        extra->optimized_feature.no_tiles = true;
+        extra->optimized_feature.*rule    = true;
     };
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * node = cgraph->nodes[i];
@@ -5401,7 +5416,7 @@ static void ggml_sycl_settle_layouts(const ggml_cgraph * cgraph) {
             continue;
         }
         if (node->view_src != nullptr) {
-            settle(node);
+            settle(node, &optimize_feature::plain);
         }
         for (int j = 0; j < GGML_MAX_SRC; ++j) {
             const ggml_tensor * src = node->src[j];
@@ -5410,7 +5425,9 @@ static void ggml_sycl_settle_layouts(const ggml_cgraph * cgraph) {
             }
             const bool is_product = node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID;
             if (j != 0 || src->view_src != nullptr || (!is_product && node->op != GGML_OP_GET_ROWS)) {
-                settle(src);
+                settle(src, &optimize_feature::plain);
+            } else if (!is_product || node->src[1]->type != GGML_TYPE_F32 || (node->op == GGML_OP_MUL_MAT && ggml_nrows(node->src[1]) != node->src[1]->ne[1])) {
+                settle(src, &optimize_feature::no_tiles);
             }
         }
     }
@@ -5432,7 +5449,7 @@ static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor *
     }
 
     ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
-    if (!extra || extra->optimized_feature.reorder || extra->optimized_feature.plain) {
+    if (!extra || extra->optimized_feature.reorder || extra->optimized_feature.tiles || extra->optimized_feature.plain) {
         return;  // Skip permutations and already reordered tensors
     }
 
@@ -5506,7 +5523,7 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
         return;
     }
     ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
-    if (!extra || extra->optimized_feature.reorder || extra->optimized_feature.plain) {
+    if (!extra || extra->optimized_feature.reorder || extra->optimized_feature.tiles || extra->optimized_feature.plain) {
         return;
     }
     reorder_weight(*ctx, src0);
@@ -5598,6 +5615,11 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
     // asserts GGML_OP_MUL_MAT for the same reason.
     if (dst->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(dst, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
         ggml_sycl_op_fwht(ctx, src1, dst)) {
+        return;
+    }
+
+    if (ggml_sycl_is_in_tiles(src0)) {
+        ggml_sycl_mul_mat_tiles(ctx, dst);
         return;
     }
 
@@ -5845,6 +5867,9 @@ static bool ggml_sycl_mul_mat_glu_fused(ggml_backend_sycl_context & ctx, ggml_cg
     // this writes glu->data directly rather than the per-device row slices that
     // ggml_sycl_op_mul_mat() stitches back together, so it cannot serve split weights
     if (ggml_backend_buffer_is_sycl_split(wu->buffer) || ggml_backend_buffer_is_sycl_split(wg->buffer)) {
+        return false;
+    }
+    if (ggml_sycl_is_in_tiles(wu) || ggml_sycl_is_in_tiles(wg)) {
         return false;
     }
 
@@ -6244,6 +6269,11 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
 
     const ggml_tensor *ids = dst->src[2];
     GGML_TENSOR_BINARY_OP_LOCALS
+
+    if (ggml_sycl_is_in_tiles(src0)) {
+        ggml_sycl_mul_mat_id_tiles(ctx, dst);
+        return;
+    }
 
     const queue_ptr stream = ctx.stream();
 
@@ -7337,7 +7367,10 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             continue;
         }
 
-        int n_fused = ggml_sycl_try_fuse_mul_mats(*sycl_ctx, cgraph, i);
+        int n_fused = ggml_sycl_try_fuse_moe_tiles(*sycl_ctx, cgraph, i);
+        if (n_fused == 0) {
+            n_fused = ggml_sycl_try_fuse_mul_mats(*sycl_ctx, cgraph, i);
+        }
         if (n_fused > 0) {
             i += n_fused - 1;
             continue;
@@ -7517,7 +7550,7 @@ static bool ggml_sycl_graph_update_required(ggml_sycl_graph * graph, ggml_cgraph
 // made before recording started, which SYCL graphs do not allow.
 static bool mul_mat_uses_onednn(int device, ggml_tensor * dst) {
 #if GGML_SYCL_DNNL
-    if (!g_ggml_sycl_enable_dnn) {
+    if (!g_ggml_sycl_enable_dnn || ggml_sycl_is_in_tiles(dst->src[0])) {
         return false;
     }
 
@@ -7579,7 +7612,7 @@ static bool ggml_sycl_mul_mat_id_needs_sync(ggml_backend_sycl_context * ctx, con
         return true;
     }
     const bool reordered = src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
-    if (ggml_sycl_mul_mat_id_should_use_mmvq(dst)) {
+    if (ggml_sycl_is_in_tiles(src0) || ggml_sycl_mul_mat_id_should_use_mmvq(dst)) {
         return false;
     }
     return !ggml_sycl_mul_mat_id_device_sched_eligible(dst) ||
@@ -7642,6 +7675,10 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
             GGML_LOG_DEBUG("%s: disabling SYCL graphs due to node %s not being device local\n", __func__,
                            ggml_op_name(node_op));
             return false;
+        }
+
+        if (node_op == GGML_OP_MUL_MAT_ID) {
+            ggml_sycl_prepare_moe_tiles(*ctx, cgraph, i);
         }
 
         // Reorder expert weights before recording, so the reorder state that
@@ -7721,6 +7758,7 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
     // ggml_backend_sycl_graph_compute_impl()
     ggml_sycl_set_main_device(sycl_ctx->device);
     ggml_sycl_settle_layouts(cgraph);
+    sycl_ctx->get_group_counters(sycl_ctx->stream());
 
 #ifdef GGML_SYCL_GRAPH
     bool              use_sycl_graph = false;
@@ -7861,9 +7899,14 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
                                               ggml_backend_graph_optimize_params * params) {
     auto & ctx = *static_cast<ggml_backend_sycl_context *>(backend->context);
     for (int i = 0; i < cgraph->n_nodes; ++i) {
-        i = std::max(i, ggml_sycl_gather_mul_mats(ctx, cgraph, i));
+        i = std::max({ i, ggml_sycl_gather_moe_tiles(ctx, cgraph, i, params), ggml_sycl_gather_mul_mats(ctx, cgraph, i) });
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        // these runs got their dependencies when they were gathered
+        if (const int n = ggml_sycl_match_moe_tiles(ctx, cgraph, i)) {
+            i += n - 1;
+            continue;
+        }
         ggml_sycl_conv_window_match match;
         if (cgraph->nodes[i]->op != GGML_OP_CONCAT || !ggml_sycl_match_conv_window(cgraph, i, match)) {
             continue;

@@ -63,6 +63,11 @@ template <int MAX, typename T> static ESIMD_INLINE T take_share(const T (&list)[
     return mine;
 }
 
+// a / b for 0 <= a < 2^20 and 0 < b < 2^20. The GPU has no division of integers, the compiler calls a function for it.
+static ESIMD_INLINE int divide(int a, int b) {
+    return (int) ((a + 0.5f) / b);
+}
+
 // WORDS 4-byte words for v, from word `at` on. Messages of up to 512 bytes, the big ones need 8-byte alignment.
 template <int WORDS, int N, typename Props> static ESIMD_INLINE void load_words(simd<uint32_t, N> & v, int at, const void * from, Props props) {
     const uint32_t * p = static_cast<const uint32_t *>(from);
@@ -102,6 +107,25 @@ template <int COUNT, int SIZE, typename T = float> static ESIMD_INLINE simd<T, C
         constexpr int HALF = COUNT * SIZE / 2;
         return sum_neighbours<COUNT, SIZE / 2, T>(simd<T, HALF>(v.template select<HALF, 2>(0) + v.template select<HALF, 2>(1)));
     }
+}
+
+// the maxima of SIZE neighbours, SIZE is a power of 2
+template <int COUNT, int SIZE, typename T = float> static ESIMD_INLINE simd<T, COUNT> max_neighbours(simd<T, COUNT * SIZE> v) {
+    if constexpr (SIZE == 1) {
+        return v;
+    } else if constexpr (COUNT * SIZE == 2) {
+        return max<T>(simd<T, 1>(v.template select<1, 1>(0)), simd<T, 1>(v.template select<1, 1>(1)));
+    } else {
+        constexpr int HALF = COUNT * SIZE / 2;
+        return max_neighbours<COUNT, SIZE / 2, T>(max<T>(simd<T, HALF>(v.template select<HALF, 2>(0)), simd<T, HALF>(v.template select<HALF, 2>(1))));
+    }
+}
+
+static constexpr float LOG2_E = 1.44269504088896341f;
+static constexpr float LN_2   = 0.693147180559945309f;
+
+template <int N> static ESIMD_INLINE simd<float, N> sigmoid(simd<float, N> x) {
+    return 1.0f / (1.0f + exp2(simd<float, N>(x * -LOG2_E)));
 }
 
 // rows [n_inputs, n_tokens]
