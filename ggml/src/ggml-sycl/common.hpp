@@ -13,6 +13,7 @@
 #ifndef GGML_SYCL_COMMON_HPP
 #define GGML_SYCL_COMMON_HPP
 
+#include <atomic>
 #include <cstddef>
 #include <fstream>
 #include <iostream>
@@ -71,6 +72,7 @@ void ggml_sycl_host_free(void* ptr);
 extern int g_ggml_sycl_debug;
 extern int g_ggml_sycl_enable_optimize;
 extern int g_ggml_sycl_enable_fusion;
+extern std::atomic<uint64_t> g_ggml_sycl_layout_changes; // of weights, in place: launches recorded before read the old layout
 extern int g_ggml_sycl_fuse_conv_window;
 extern int g_ggml_sycl_enable_esimd;
 extern int g_ggml_sycl_mmid_esimd;
@@ -362,6 +364,7 @@ inline dpct::err0 ggml_sycl_set_device(const int device) try {
 //////////////////////
 struct optimize_feature {
     bool reorder=false;
+    bool plain=false; // a graph uses the weight in a way that needs the layout of the file
     bool onednn_optimized_gemm=false;
 };
 
@@ -522,6 +525,8 @@ struct ggml_sycl_graph {
     // result of check_graph_compatibility() and the uid it was made for
     bool     compatible     = false;
     uint64_t compatible_uid = 0;
+
+    uint64_t layouts = 0;  // g_ggml_sycl_layout_changes when the commands were recorded
 };
 
 static_assert(std::is_trivial<ggml_sycl_graph::node_properties>::value, "node_properties must be trivial");
