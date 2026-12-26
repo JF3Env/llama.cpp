@@ -21,7 +21,16 @@ States: `todo`, `ready` (branch, tests and text exist), `open`, `merged`, `refus
 
 Done when: the table of part 1 has a yes or no for each defect and part 2 has a measured base line.
 
-Seen on 2026-12-26 with upstream `5595b906d` on the B70: `test-backend-ops` stops at `POOL_2D` (1.2), then at `IM2COL` with a BF16 output (`im2col.cpp:146`, #35496 of somebody else covers it). The speed is not measured yet.
+Seen on 2026-12-26 with upstream `5595b906d` on the B70: `test-backend-ops` stops at `POOL_2D` (1.2), then at `IM2COL` with a BF16 output (`im2col.cpp:146`, #35496 of somebody else covers it). 
+
+Speed of UD-Q4_K_XL on the B70 without a drafter, `llama-bench -fa 1 -lzm off -p 4096 -n 128 -r 2`, one card, tok/s:
+
+| Cache | Upstream: prompt, answer | This fork: prompt, answer |
+|---|---|---|
+| F16 | 1178 to 1181, 87.1 | 3303, 133.1 |
+| Q8_0 | 1158 to 1161, 86.0 | 3040 to 3054, 133.6 |
+
+Not measured yet: the drafter, and 400,000 tokens of context.
 
 ## Work on one row
 
@@ -50,7 +59,7 @@ The numbers of open upstream work were seen on 2026-12-26.
 | 1.1 | `supports_op` and wrong results, one pull request per op family | `08ec0feaf` | `test-backend-ops` on Arc and on an integrated GPU | #35770, #35355, #35496 | todo |
 | 1.2 | F16 input of the pooling ops | `0045476d4` | upstream's own `POOL_2D` cases stop the program (`pool.cpp:117`), all pass after it | - | open: [35919](https://github.com/ggml-org/llama.cpp/pull/35919), branch `up/1.2-sycl-pool-f16` |
 | 1.3 | oneDNN and 16-bit matrices at odd addresses | `59d81259c` | 7 of 3533 `MUL_MAT` cases fail before, one of them is upstream's own; 0 after it | #34417 | ready: `up/1.3-sycl-onednn-16bit-alignment` |
-| 1.4 | masked values in `soft_max` get exactly zero | `b7a3b3781` | needs a new case with `-inf` | - | todo |
+| 1.4 | masked values in `soft_max` get exactly zero | `b7a3b3781` | 2 new `SOFT_MAX` cases with `-inf` fail before, 243 of 243 pass after it | - | ready: `up/1.4-sycl-soft-max-masked` |
 | 1.5 | race in the convolution window, fusions whose inputs are gone | `7f8a44658` `7f07e4d7e` | repeated greedy text, new op case | - | todo |
 | 1.6 | order of the rows of an expert, sizes of the grouped gemm calls | `9d1ccba0e` `77d5342a9` `2a6135f94` | same bits in repeated runs | #34643 | todo |
 | 1.7 | recorded graphs: found by all nodes, row buffers, changed layouts | `040eb8359` `8e09d4470` `bd70d5f36` `d00531512` | `test-graph-replay`; speed with changing batch sizes | #34643 | todo |
