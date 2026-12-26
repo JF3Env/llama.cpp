@@ -477,6 +477,12 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
 
+    if (ctx.mmq_glu_pending == dst) {
+        ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
+        GGML_ASSERT(ctx.mmq_glu_pending == nullptr);
+        return false;
+    }
+
     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
         return false;
     }
@@ -625,6 +631,12 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     if (scale_fold) {
         fusion.x_scale   = ggml_get_src_scale(dst, 0);
         fusion.prec_src1 = ggml_prec_get_src(dst, 1);
+    }
+
+    if (ctx.mmq_glu_pending == dst) {
+        ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, scale_fold ? &fusion : nullptr);
+        GGML_ASSERT(ctx.mmq_glu_pending == nullptr);
+        return scale_fold;
     }
 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]

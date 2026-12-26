@@ -12,7 +12,7 @@
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
 static __global__ void flash_attn_mask_to_KV_max(
-        const half2 * mask_ptr, int * KV_max_ptr, const int ne30, const int64_t s31, const uint3 ne33, const int64_t s33) {
+        const half2 * mask_ptr, int * KV_max_ptr, const int ne30, const int64_t s31, const uint3 ne33, const int64_t s33, const int nbatch_fa) {
     const half2 * GGML_CUDA_RESTRICT mask   = mask_ptr;
     int         * GGML_CUDA_RESTRICT KV_max = KV_max_ptr;
 
@@ -31,6 +31,7 @@ static __global__ void flash_attn_mask_to_KV_max(
     __syncthreads();
 
     int KV_max_sj = (ne30 - 1) * FATTN_KQ_STRIDE;
+    int thread_all_inf = 1;
     for (; KV_max_sj >= 0; KV_max_sj -= FATTN_KQ_STRIDE) {
         int all_inf = 1;
 
@@ -39,6 +40,7 @@ static __global__ void flash_attn_mask_to_KV_max(
             const float2 tmp = __half22float2(mask[j*s31 + KV_max_sj/2 + tid]);
             all_inf = all_inf && int(isinf(tmp.x)) && int(isinf(tmp.y));
         }
+        thread_all_inf = all_inf;
 
         all_inf = warp_reduce_all(all_inf);
         if (tid % WARP_SIZE == 0) {
@@ -54,25 +56,43 @@ static __global__ void flash_attn_mask_to_KV_max(
         }
     }
 
-    // If the break in the loop was not triggered, KV_max_sj is now -FATTN_KQ_STRIDE.
-    // If the break was triggered it's the lower edge of the tile with the first non-masked values.
-    // In either case, walk back the decrementation by FATTN_KQ_STRIDE.
-    KV_max_sj += FATTN_KQ_STRIDE;
-
-    if (threadIdx.x != 0) {
+    if (KV_max_sj < 0) {
+        if (tid == 0) {
+            KV_max[sequence*ne31 + jt] = 0;
+        }
         return;
     }
 
-    KV_max[sequence*ne31 + jt] = KV_max_sj;
+    // Refine within the 256-column tile to nbatch_fa granularity so kernels with small nbatch_fa
+    // (e.g. 32 on DKQ=256) skip trailing masked blocks without changing FATTN_KQ_STRIDE.
+    int local_max = thread_all_inf ? 0 : (2*tid + 2);
+    local_max = warp_reduce_max(local_max);
+    if (tid % WARP_SIZE == 0) {
+        buf_iw[tid / WARP_SIZE] = local_max;
+    }
+    __syncthreads();
+
+    if (tid != 0) {
+        return;
+    }
+
+    int tile_max = 0;
+#pragma unroll
+    for (int w = 0; w < (FATTN_KQ_STRIDE / 2) / WARP_SIZE; ++w) {
+        tile_max = max(tile_max, buf_iw[w]);
+    }
+    const int step = (nbatch_fa > 0 && (FATTN_KQ_STRIDE % nbatch_fa) == 0) ? nbatch_fa : FATTN_KQ_STRIDE;
+    const int rounded = ((tile_max + step - 1) / step) * step;
+    KV_max[sequence*ne31 + jt] = KV_max_sj + rounded;
 }
 
 template <int ncols1>
-void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params, const half2 * mask, int * KV_max, int iter_k, int64_t s31, uint3 ne33, int64_t s33) {
-    ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, params, mask, KV_max, iter_k, s31, ne33, s33);
+void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params, const half2 * mask, int * KV_max, int iter_k, int64_t s31, uint3 ne33, int64_t s33, int nbatch_fa) {
+    ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, params, mask, KV_max, iter_k, s31, ne33, s33, nbatch_fa);
 }
 
 #define DECL_FATTN_MASK(ncols1) \
-    template void launch_fattn_mask_to_KV_max<ncols1>(const ggml_cuda_kernel_launch_params &, const half2 *, int *, int, int64_t, uint3, int64_t)
+    template void launch_fattn_mask_to_KV_max<ncols1>(const ggml_cuda_kernel_launch_params &, const half2 *, int *, int, int64_t, uint3, int64_t, int)
 
 DECL_FATTN_MASK(1);
 DECL_FATTN_MASK(2);

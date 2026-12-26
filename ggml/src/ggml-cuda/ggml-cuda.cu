@@ -932,6 +932,16 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
 
     auto it = cuda_graphs.find(first_node_ptr);
     if (it == cuda_graphs.end()) {
+        constexpr size_t max_cached_graphs = 4;
+        if (cuda_graphs.size() >= max_cached_graphs) {
+            auto oldest = cuda_graphs.begin();
+            for (auto it2 = std::next(oldest); it2 != cuda_graphs.end(); ++it2) {
+                if (it2->second->last_used_time < oldest->second->last_used_time) {
+                    oldest = it2;
+                }
+            }
+            cuda_graphs.erase(oldest);
+        }
         it = cuda_graphs.emplace(first_node_ptr, std::make_unique<ggml_cuda_graph>()).first;
     }
     it->second->last_used_time = time_now;
@@ -1033,6 +1043,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
 
+    q8_1_cache.release(device);
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
@@ -2542,8 +2553,30 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
     return use_cuda_graph;
 }
 
+// the key also mixes in the op and shape of the first 8 and last 4 nodes: a graph of other shapes that starts with the same node gets its own CUDA graph
 static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
-    return cgraph->nodes[0];
+    static const bool shape_key = ggml_cuda_env_int("GGML_CUDA_GRAPH_SHAPE_KEY", 1) != 0;
+    if (!shape_key) {
+        return cgraph->nodes[0];
+    }
+    uint64_t h = (uintptr_t) cgraph->nodes[0];
+    const auto mix = [&h](uint64_t v) {
+        h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+    };
+    const auto mix_node = [&](int i) {
+        const ggml_tensor * t = cgraph->nodes[i];
+        mix(t->op);
+        mix((uint64_t) t->ne[0] ^ ((uint64_t) t->ne[1] << 21) ^ ((uint64_t) t->ne[2] << 42));
+    };
+    const int n = cgraph->n_nodes;
+    mix(n);
+    for (int i = 0; i < std::min(n, 8); ++i) {
+        mix_node(i);
+    }
+    for (int i = std::max(8, n - 4); i < n; ++i) {
+        mix_node(i);
+    }
+    return (const void *) (uintptr_t) h;
 }
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
@@ -2672,6 +2705,12 @@ static int ggml_cuda_graph_chunk_size() {
     return chunk_size;
 }
 
+// a short first chunk lets the GPU start while the host launches the next chunks (0: the first chunk has chunk_size nodes too)
+static int ggml_cuda_graph_first_chunk_size(int chunk_size) {
+    static const int first_chunk = ggml_cuda_env_int("GGML_CUDA_GRAPH_FIRST_CHUNK_SIZE", 64);
+    return first_chunk > 0 && first_chunk < chunk_size ? first_chunk : chunk_size;
+}
+
 // end the capture of chunk `idx`, update or create its executable and launch it
 static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
     cudaGraph_t cuda_graph = nullptr;
@@ -2689,6 +2728,7 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
     }
     CUDA_CHECK(cudaGraphDestroy(cuda_graph));
 
+    ggml_cuda_internal_async_arm(*cuda_ctx);
     CUDA_CHECK(cudaGraphLaunch(graph->instances[idx], cuda_ctx->stream()));
 
     // the next chunk is instantiated after the host calls of this one: the runtime does not instantiate a graph while a host function waits
@@ -2708,10 +2748,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     bool                         should_launch_concurrent_events = false;
 
 #ifdef USE_CUDA_GRAPH
-    ggml_cuda_graph * graph      = use_cuda_graph ? cuda_ctx->cuda_graph(graph_key) : nullptr;
-    const int         chunk_size = ggml_cuda_graph_chunk_size();
-    int               chunk_end  = chunk_size;
-    size_t            n_chunks   = 0;
+    ggml_cuda_graph * graph       = use_cuda_graph ? cuda_ctx->cuda_graph(graph_key) : nullptr;
+    const int         chunk_size  = ggml_cuda_graph_chunk_size();
+    const int         first_chunk = ggml_cuda_graph_first_chunk_size(chunk_size);
+    int               chunk_end   = first_chunk;
+    size_t            n_chunks    = 0;
 #endif // USE_CUDA_GRAPH
 
     const auto try_launch_concurrent_event = [&](const ggml_tensor * node) {
@@ -2737,6 +2778,20 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         // Only perform the graph execution if CUDA graphs are not enabled, or we are capturing the graph.
         // With the use of CUDA graphs, the execution will be performed by the graph launch.
         if (!use_cuda_graph || cuda_graph_update_required) {
+            // the q8_1 copies are valid inside one evaluation only
+            struct q8_1_cache_scope {
+                ggml_backend_cuda_context * ctx;
+                q8_1_cache_scope(ggml_backend_cuda_context * ctx, bool capturing) : ctx(ctx) {
+                    ctx->q8_1_cache.invalidate_all();
+                    ctx->q8_1_cache.graph_active = true;
+                    ctx->q8_1_cache.capturing    = capturing;
+                }
+                ~q8_1_cache_scope() {
+                    GGML_ASSERT(ctx->mmq_glu_pending == nullptr);
+                    ctx->q8_1_cache.graph_active = false;
+                }
+            } q8_1_scope(cuda_ctx, use_cuda_graph && cuda_graph_update_required);
+
             [[maybe_unused]] int prev_i = 0;
 
             if (stream_ctx.concurrent_events.size() > 0) {
@@ -2806,10 +2861,15 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #ifdef USE_CUDA_GRAPH
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
-                if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx)) {
+                // side ops stay open across a whole graph in some cases: some nodes later, the cut joins them
+                // a cut drops the q8_1 copies, so it waits until the down projection has read the GLU output
+                if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && cuda_ctx->mmq_glu_pending == nullptr &&
+                        (!ggml_cuda_internal_async_open(*cuda_ctx) || (i >= chunk_end + 64 && ggml_cuda_internal_async_cut(*cuda_ctx)))) {
+                    cuda_ctx->q8_1_cache.invalidate_all();
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
-                    chunk_end = i + chunk_size;
+                    // the second chunk grows to 4x the first, to at least 256 nodes
+                    chunk_end = i + (n_chunks == 1 ? std::min(chunk_size, std::max(first_chunk * 4, 256)) : chunk_size);
                 }
 #endif // USE_CUDA_GRAPH
                 if (is_concurrent_event_active) {
@@ -2854,14 +2914,24 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
-                int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                // the q8_1 copies are written and read on the main stream only
+                // the internal_async side streams do not write activations
+                const bool q8_stream_safe = (cuda_ctx->curr_stream_no == 0) && !is_concurrent_event_active;
+                if (!q8_stream_safe) {
+                    cuda_ctx->q8_1_cache.invalidate_all();
+                }
+                cuda_ctx->q8_1_cache.stream_safe = q8_stream_safe;
 
-                // only the first node of a fused group can join
+                int nodes_to_skip = (ggml_cuda_fusion_disabled() || cuda_ctx->mmq_glu_pending == node) ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+
+                // only the first node of a fused group can join, or read the q8_1 GLU output in place of the F32 output
                 for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
                     GGML_ASSERT(!ggml_cuda_internal_async_reads(*cuda_ctx, cgraph->nodes[j]));
+                    GGML_ASSERT(cgraph->nodes[j] != cuda_ctx->mmq_glu_pending);
                 }
 
                 if (nodes_to_skip != 0) {
+                    cuda_ctx->q8_1_cache.on_nodes_written(cgraph->nodes + i, nodes_to_skip + 1);
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
@@ -2888,11 +2958,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_UNUSED(integrated);
 #endif  // NDEBUG
 
-                bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                const bool ok = ggml_cuda_compute_q8_1_producer(cuda_ctx, cgraph, i) || ggml_cuda_compute_forward(*cuda_ctx, node);
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+                cuda_ctx->q8_1_cache.on_nodes_written(&node, 1);
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
@@ -2924,6 +2995,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
     if (use_cuda_graph && !cuda_graph_update_required) {
         // the chunks were launched during capture, otherwise launch them here
+        ggml_cuda_internal_async_arm(*cuda_ctx);
         for (cudaGraphExec_t instance : graph->instances) {
             CUDA_CHECK(cudaGraphLaunch(instance, cuda_ctx->stream()));
         }

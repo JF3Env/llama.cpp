@@ -12,9 +12,9 @@ struct ggml_cuda_gdn_mma_args {
     const T *     v;
     const float * g;
     const float * beta;
-    const float * state;
+    const void *  state;
     float *       dst;
-    float *       state_out;
+    void *        state_out;
 
     int64_t H;
     int64_t H_k;
@@ -33,6 +33,8 @@ struct ggml_cuda_gdn_mma_args {
     int64_t sb3;
     float   scale;
     bool    eligible;
+    ggml_type state_in_type;
+    ggml_type state_out_type;
 };
 
 // true when ggml_cuda_gdn_mma_launch would run the chunked kernel for these args

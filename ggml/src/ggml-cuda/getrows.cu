@@ -132,6 +132,58 @@ static __global__ void k_get_rows_float_vec(
     }
 }
 
+// F16 -> F32 gather, 4 values per thread
+// THREADS_PER_ROW > 0 packs several short rows in one block, THREADS_PER_ROW == 0 gives each row its own block
+template<int THREADS_PER_ROW>
+static __global__ void k_get_rows_f16_to_f32_vec4(
+        const half * src0_ptr, const int32_t * src1_ptr, float * dst_ptr,
+        const int64_t ne00v, const int64_t ne10,
+        const int64_t ne11, const uint3 ne12_fdv,
+        const size_t s1, const size_t s2, const size_t s3,
+        const size_t nb01, const size_t nb02, const size_t nb03,
+        const size_t s10, const size_t s11, const size_t s12) {
+
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+
+    auto cvt_store = [](const uint2 * GGML_CUDA_RESTRICT src4, float4 * GGML_CUDA_RESTRICT dst4, const int64_t idx) {
+        dst4[idx] = ggml_cuda_unpack4<half>(src4[idx]);
+    };
+
+    if constexpr (THREADS_PER_ROW > 0) {
+        constexpr int ROWS_PER_BLOCK = CUDA_GET_ROWS_BLOCK_SIZE / THREADS_PER_ROW;
+        const int64_t i10   = (int64_t) blockIdx.x * ROWS_PER_BLOCK + (threadIdx.x / THREADS_PER_ROW);
+        const int64_t col_v = threadIdx.x % THREADS_PER_ROW;
+        if (i10 >= ne10 || col_v >= ne00v) {
+            return;
+        }
+        for (int64_t z = blockIdx.z; z < ne11*(int64_t)ne12_fdv.z; z += gridDim.z) {
+            const uint2 dm  = fast_div_modulo((uint32_t) z, ne12_fdv);
+            const int   i11 = dm.x;
+            const int   i12 = dm.y;
+            const int   i01 = src1_ptr[i10*s10 + i11*s11 + i12*s12];
+
+            float4      * GGML_CUDA_RESTRICT dst_row  = (float4 *)      (dst_ptr + i10*s1 + i11*s2 + i12*s3);
+            const uint2 * GGML_CUDA_RESTRICT src0_row = (const uint2 *) ((const char *) src0_ptr + i01*nb01 + i11*nb02 + i12*nb03);
+            cvt_store(src0_row, dst_row, col_v);
+        }
+    } else {
+        for (int64_t z = blockIdx.z; z < ne11*(int64_t)ne12_fdv.z; z += gridDim.z) {
+            const int64_t i10 = blockIdx.x;
+            const uint2   dm  = fast_div_modulo((uint32_t) z, ne12_fdv);
+            const int     i11 = dm.x;
+            const int     i12 = dm.y;
+            const int     i01 = src1_ptr[i10*s10 + i11*s11 + i12*s12];
+
+            float4      * GGML_CUDA_RESTRICT dst_row  = (float4 *)      (dst_ptr + i10*s1 + i11*s2 + i12*s3);
+            const uint2 * GGML_CUDA_RESTRICT src0_row = (const uint2 *) ((const char *) src0_ptr + i01*nb01 + i11*nb02 + i12*nb03);
+            for (int64_t i = blockIdx.y*blockDim.x + threadIdx.x; i < ne00v; i += gridDim.y*blockDim.x) {
+                cvt_store(src0_row, dst_row, i);
+            }
+        }
+    }
+}
+
 template<typename grad_t, typename dst_t>
 static __global__ void k_get_rows_back_float(
         const grad_t * __restrict__ grad, const int32_t * __restrict__ rows, dst_t * __restrict__ dst,
@@ -260,24 +312,57 @@ static void get_rows_cuda_float(
     if constexpr (std::is_same<src0_t, dst_t>::value) {
         constexpr int VEC = 16 / sizeof(dst_t);
         const int64_t ne00v = ne00 / VEC;
-        const int64_t vec_block_num_y = (ne00v + CUDA_GET_ROWS_BLOCK_SIZE - 1) / CUDA_GET_ROWS_BLOCK_SIZE;
-        const bool enough_blocks = vec_block_num_y * ne10 * ne11 * ne12 >= 128;
-        const bool can_vec = VEC > 1 && enough_blocks &&
+        const bool can_vec = VEC > 1 && ne00v > 0 &&
             (ne00 % VEC == 0) &&
             (nb01 % 16 == 0) && (nb02 % 16 == 0) && (nb03 % 16 == 0) &&
             (nb1  % 16 == 0) && (nb2  % 16 == 0) && (nb3  % 16 == 0) &&
             (((uintptr_t) src0_d) % 16 == 0) && (((uintptr_t) dst_d) % 16 == 0);
 
         if (can_vec) {
-            const int block_num_y = vec_block_num_y;
+            int vec_bs = CUDA_GET_ROWS_BLOCK_SIZE;
+            if (ne10 * ne11 * ne12 < 16) {
+                if (ne00v <= 1024) {
+                    vec_bs = 64;
+                } else if (ne00v <= 16384) {
+                    vec_bs = 128;
+                }
+            }
+            const int block_num_y = (int) ((ne00v + vec_bs - 1) / vec_bs);
+            const dim3 vec_block_dims(vec_bs, 1, 1);
             const dim3 block_nums(ne10, MIN(block_num_y, UINT16_MAX), MIN(ne11*ne12, UINT16_MAX));
-            const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{block_nums, block_dims, 0, stream};
+            const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{block_nums, vec_block_dims, 0, stream};
             ggml_cuda_kernel_launch(k_get_rows_float_vec<dst_t>, launch_params,
                 (const dst_t *) src0_d, src1_d, dst_d,
                 ne00v, ne11, ne12_fdv,
                 s1, s2, s3,
                 nb01, nb02, nb03,
                 s10, s11, s12);
+            return;
+        }
+    }
+
+    if constexpr (std::is_same<src0_t, half>::value && std::is_same<dst_t, float>::value) {
+        const bool can_vec4 = (ne00 > 0) && (ne00 % 4 == 0) &&
+            (nb01 % 8 == 0) && (nb02 % 8 == 0) && (nb03 % 8 == 0) &&
+            (nb1 % 16 == 0) && (nb2 % 16 == 0) && (nb3 % 16 == 0) &&
+            (((uintptr_t) src0_d) % 8 == 0) && (((uintptr_t) dst_d) % 16 == 0);
+        const int64_t ne00v      = ne00 / 4;
+        const int64_t total_rows = ne10 * ne11 * ne12;
+        auto launch = [&](auto threads_per_row, const dim3 block_nums) {
+            const ggml_cuda_kernel_launch_params launch_params{block_nums, block_dims, 0, stream};
+            ggml_cuda_kernel_launch(k_get_rows_f16_to_f32_vec4<decltype(threads_per_row)::value>, launch_params,
+                src0_d, src1_d, dst_d, ne00v, ne10, ne11, ne12_fdv,
+                s1, s2, s3, nb01, nb02, nb03, s10, s11, s12);
+        };
+        if (can_vec4 && ne00v <= 32 && total_rows >= 256) {
+            const int64_t rows_per_block = CUDA_GET_ROWS_BLOCK_SIZE / (ne00v <= 16 ? 16 : 32);
+            const dim3 block_nums((ne10 + rows_per_block - 1) / rows_per_block, 1, MIN(ne11*ne12, UINT16_MAX));
+            ne00v <= 16 ? launch(std::integral_constant<int, 16>{}, block_nums) : launch(std::integral_constant<int, 32>{}, block_nums);
+            return;
+        }
+        const int64_t vec_block_num_y = (ne00v + CUDA_GET_ROWS_BLOCK_SIZE - 1) / CUDA_GET_ROWS_BLOCK_SIZE;
+        if (can_vec4 && vec_block_num_y * total_rows >= 128) {
+            launch(std::integral_constant<int, 0>{}, dim3(ne10, MIN(vec_block_num_y, UINT16_MAX), MIN(ne11*ne12, UINT16_MAX)));
             return;
         }
     }

@@ -314,9 +314,33 @@ static constexpr __device__ int ggml_cuda_mmq_get_rows_per_warp(ggml_type type, 
     return ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).rows_per_warp();
 }
 
+static constexpr __host__ __device__ int ggml_cuda_mmq_get_iq_lut_words(const ggml_type type, const int J) {
+    // Stage the IQ LUTs in shared memory where the occupancy stays (100 KiB per SM, 1 KiB reserved per block):
+    // - IQ2_XXS: I=64 and 4 blocks per SM at J=16, the 2 KiB LUT also fits at I=128 for J >= 24.
+    // - IQ1_M/IQ2_S: I=64 and 3 blocks per SM at J=16 with their 8 KiB LUTs.
+    // - IQ1_S stays at I=128 and stages LUT from J >= 64.
+    // - IQ2_XS re-quantizes to Q8_0 on load and reads the LUT from global memory.
+    switch (type) {
+        case GGML_TYPE_IQ2_XXS: return J >= 16 ? 256 * 2    : 0;
+        case GGML_TYPE_IQ3_XXS: return J >= 16 ? 256        : 0;
+        case GGML_TYPE_IQ3_S:   return J >= 16 ? 512        : 0;
+        case GGML_TYPE_IQ1_M:   return J >= 16 ? NGRID_IQ1S : 0;
+        case GGML_TYPE_IQ1_S:   return J >= 64 ? NGRID_IQ1S : 0;
+        case GGML_TYPE_IQ2_S:   return (J == 16 || J >= 64) ? 1024 * 2 : 0;
+        default:                return 0;
+    }
+}
+
 static __host__ int ggml_cuda_mmq_get_nbytes_shared_x(const ggml_cuda_mmq_config & config, const int cc) {
     return config.I * ggml_cuda_mmq_calc_sram_stride(config.sram_layout, ggml_cuda_mmq_get_sram_padding(config.sram_layout, cc)) * 4;
 }
+
+struct ggml_cuda_mmq_q_out {
+    void * q         = nullptr;
+    int    ds_layout = 0;
+    int    ncols     = 0;
+    bool   write_dst = true;
+};
 
 struct mmq_args {
     const char * x; ggml_type type_x; const int * y; const int32_t * ids_dst;
@@ -327,13 +351,16 @@ struct mmq_args {
     int64_t ntj;
     int J_best; // Tile width in ne11(dense)/ne12(MoE) direction to use for optimal performance.
     ggml_cuda_mm_fusion_args_device fusion = {}; // gate != nullptr selects the fused gate/up/GLU path
+    ggml_cuda_mmq_q_out q_out = {}; // fused gate/up/GLU inline Q8_1 emission
 };
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {
     const size_t nbs_ids = config.J*sizeof(int);
     const size_t nbs_x = ggml_cuda_mmq_get_nbytes_shared_x(config, cc);
     const size_t nbs_y = config.J * (sizeof(block_q8_1_mmq));
-    return nbs_ids + nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int));
+    const size_t nbs_lut = ampere_mma_available(ggml_cuda_highest_compiled_arch(cc)) ?
+        ggml_cuda_mmq_get_iq_lut_words(config.type, config.J) * sizeof(uint32_t) : 0;
+    return nbs_ids + nbs_x + nbs_y + nbs_lut;
 }
 
 template <ggml_type type, ggml_prec prec_src1>
@@ -363,6 +390,7 @@ extern DECL_MMQ_CASE(GGML_TYPE_Q5_K);
 extern DECL_MMQ_CASE(GGML_TYPE_Q6_K);
 // -----------------------------------------
 extern DECL_MMQ_CASE(GGML_TYPE_IQ1_S);
+extern DECL_MMQ_CASE(GGML_TYPE_IQ1_M);
 extern DECL_MMQ_CASE(GGML_TYPE_IQ2_XXS);
 extern DECL_MMQ_CASE(GGML_TYPE_IQ2_XS);
 extern DECL_MMQ_CASE(GGML_TYPE_IQ2_S);

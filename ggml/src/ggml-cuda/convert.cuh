@@ -106,3 +106,34 @@ template <ggml_type type> struct ggml_cuda_float_type;
 template <> struct ggml_cuda_float_type<GGML_TYPE_F32>  { typedef float       type; };
 template <> struct ggml_cuda_float_type<GGML_TYPE_BF16> { typedef nv_bfloat16 type; };
 template <ggml_type type> using ggml_cuda_float_type_t = typename ggml_cuda_float_type<type>::type;
+
+// 4 half or nv_bfloat16 values packed in a uint2, to and from float4
+template <typename T>
+static __device__ __forceinline__ float4 ggml_cuda_unpack4(const uint2 u) {
+    using T2 = std::conditional_t<std::is_same_v<T, half>, half2, nv_bfloat162>;
+    T2 lo;
+    T2 hi;
+    memcpy(&lo, &u.x, sizeof(lo));
+    memcpy(&hi, &u.y, sizeof(hi));
+    float2 f0;
+    float2 f1;
+    if constexpr (std::is_same_v<T, half>) {
+        f0 = __half22float2(lo);
+        f1 = __half22float2(hi);
+    } else {
+        f0 = ggml_cuda_cast<float2>(lo);
+        f1 = ggml_cuda_cast<float2>(hi);
+    }
+    return make_float4(f0.x, f0.y, f1.x, f1.y);
+}
+
+template <typename T>
+static __device__ __forceinline__ uint2 ggml_cuda_pack4(const float4 v) {
+    using T2 = std::conditional_t<std::is_same_v<T, half>, half2, nv_bfloat162>;
+    const T2 lo = ggml_cuda_cast<T2>(make_float2(v.x, v.y));
+    const T2 hi = ggml_cuda_cast<T2>(make_float2(v.z, v.w));
+    uint2 u;
+    memcpy(&u.x, &lo, sizeof(u.x));
+    memcpy(&u.y, &hi, sizeof(u.y));
+    return u;
+}

@@ -13,7 +13,7 @@
 struct alignas(4) mmq_i8x4 { int8_t x, y, z, w; };
 static_assert(sizeof(mmq_i8x4) == 4);
 
-static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
+mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
     switch (type_x) {
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
@@ -41,6 +41,7 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
         case GGML_TYPE_Q5_K:
             return MMQ_Q8_1_DS_LAYOUT_DS4;
         case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ1_M:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ2_S:
@@ -533,7 +534,7 @@ static __global__ void quantize_mmq_mxfp4(const src_t * __restrict__ x,
         scales[b] = e;
         const float inv_s = (amax == 0.0f) ? 0.0f : __frcp_rn(ggml_cuda_e8m0_to_fp32(e));
 
-#if CUDART_VERSION >= 12080
+#if CUDART_VERSION >= 12080 && defined(BLACKWELL_MMA_AVAILABLE)
         const float scaled_val = xi * inv_s;
 
         const float val0 = ggml_cuda_shfl(scaled_val, base, WARP_SIZE);
@@ -791,7 +792,14 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
         return;
     }
 
-    ggml_cuda_memcpy_1<4>((int *) (yg + (s/2)*WARP_SIZE + 4*g + (k % 16)/4) + 2*(s % 2) + k/16, &q);
+    int32_t q4;
+    memcpy(&q4, &q, sizeof(q4));
+    const int q_y = __shfl_down_sync(0xffffffffu, q4, 4);
+    const int q_z = __shfl_down_sync(0xffffffffu, q4, 8);
+    const int q_w = __shfl_down_sync(0xffffffffu, q4, 12);
+    if ((iu & 48) == 0) {
+        yg[(s/2)*WARP_SIZE + 4*g + (k % 16)/4] = make_int4(q4, q_y, q_z, q_w);
+    }
     if (k == 0) {
         int4 * ds = yg + 4*WARP_SIZE + 4*(g/2) + s/2;
         if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4) {

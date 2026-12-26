@@ -32,6 +32,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 // add alloc deps for the fusions that need their inputs to stay alive (called from graph_optimize)
 void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
 
+// compute node i so that it also writes q8_1 copies of its output for the quantized matmuls that read it next
+// returns false and does nothing if node i cannot, or if no matmul needs the copies
+bool ggml_cuda_compute_q8_1_producer(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i);
+
 // [TAG_CONVERT_SCRATCH] reserve the converted copy of producer outputs read by quantized matmuls (called from graph_optimize)
 void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
 

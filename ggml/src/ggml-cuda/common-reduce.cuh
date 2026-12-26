@@ -354,3 +354,51 @@ static __device__ __forceinline__ uint32_t __hgt2_mask(const half2 a, const half
     return mask_low | mask_high;
 }
 #endif // (defined(CUDART_VERSION) && CUDART_VERSION < CUDART_HMASK) || defined(GGML_USE_HIP) || (defined(MUSART_VERSION) && MUSART_VERSION < MUSART_HMASK)
+
+// the warp writes its 32 values (value i in lane i) as one block_q8_0, as quantize_f32_q8_0_block does
+static __device__ __forceinline__ void ggml_cuda_store_q8_0_warp32(block_q8_0 * __restrict__ y, const int lane32, const float xi) {
+    const float amax = warp_reduce_max<QK8_0>(fabsf(xi));
+    const float d    = amax / ((1 << 7) - 1);
+    const float id   = d ? 1.0f / d : 0.0f;
+    if (lane32 == 0) {
+        y->d = d;
+    }
+    y->qs[lane32] = roundf(xi * id);
+}
+
+// Inline bit-exact Q8_1 block emitters matching quantize_q8_1 (for dual-output producer fusion into q8_1_cache).
+static __device__ __forceinline__ void ggml_cuda_store_q8_1_warp32(
+        block_q8_1 * __restrict__ y, const int64_t ib, const int lane32, const float xi) {
+    float amax = fabsf(xi);
+    amax = warp_reduce_max<QK8_1>(amax);
+    const float  d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
+    const int sum  = warp_reduce_sum<QK8_1, true>((int) q);
+    y[ib].qs[lane32] = q;
+    if (lane32 == 0) {
+        y[ib].ds = make_half2(d, d * sum);
+    }
+}
+
+// 8 consecutive lanes each holding 4 contiguous floats (8 * 4 = 32 = QK8_1) emit one block_q8_1.
+static __device__ __forceinline__ void ggml_cuda_store_q8_1_vec4(
+        block_q8_1 * __restrict__ y, const int64_t ib, const int lane8, const float4 r) {
+    float amax = fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w)));
+    amax = warp_reduce_max<8>(amax);
+    const float d = amax / 127.0f;
+    const int8_t q0 = amax == 0.0f ? 0 : (int8_t) roundf(r.x / d);
+    const int8_t q1 = amax == 0.0f ? 0 : (int8_t) roundf(r.y / d);
+    const int8_t q2 = amax == 0.0f ? 0 : (int8_t) roundf(r.z / d);
+    const int8_t q3 = amax == 0.0f ? 0 : (int8_t) roundf(r.w / d);
+    const int sum = warp_reduce_sum<8, true>((int) q0 + (int) q1 + (int) q2 + (int) q3);
+    int32_t q4;
+    int8_t * qp = (int8_t *) &q4;
+    qp[0] = q0;
+    qp[1] = q1;
+    qp[2] = q2;
+    qp[3] = q3;
+    ((int32_t *) y[ib].qs)[lane8] = q4;
+    if (lane8 == 0) {
+        y[ib].ds = make_half2(d, d * sum);
+    }
+}

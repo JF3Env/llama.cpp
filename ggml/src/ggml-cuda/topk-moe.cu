@@ -258,6 +258,7 @@ __global__ void topk_moe_cuda(const float *         logits,
 
     float wt_sum = 0.f;
 
+    // with n_expert_used <= warp_size each lane keeps one slot, no predicated writes into the array
     float output_weights[experts_per_thread];
 
 #pragma unroll
@@ -296,7 +297,13 @@ __global__ void topk_moe_cuda(const float *         logits,
             }
 
             if ((max_expert & (warp_size - 1)) == threadIdx.x) {
-                selection_wt[max_expert / warp_size] = -INFINITY;
+                const int slot = max_expert / warp_size;
+#pragma unroll
+                for (int i = 0; i < experts_per_thread; i++) {
+                    if (i == slot) {
+                        selection_wt[i] = -INFINITY;
+                    }
+                }
             }
         } else {
 #pragma unroll
@@ -319,12 +326,28 @@ __global__ void topk_moe_cuda(const float *         logits,
             }
 
             if ((max_expert & (warp_size - 1)) == threadIdx.x) {
-                wt[max_expert / warp_size] = -INFINITY;
+                const int slot = max_expert / warp_size;
+#pragma unroll
+                for (int i = 0; i < experts_per_thread; i++) {
+                    if (i == slot) {
+                        wt[i] = -INFINITY;
+                    }
+                }
             }
         }
 
         if ((k & (warp_size - 1)) == threadIdx.x) {
-            output_weights[k / warp_size] = max_val;
+            if (n_expert_used <= warp_size) {
+                output_weights[0] = max_val;
+            } else {
+                const int slot = k / warp_size;
+#pragma unroll
+                for (int i = 0; i < experts_per_thread; i++) {
+                    if (i == slot) {
+                        output_weights[i] = max_val;
+                    }
+                }
+            }
         }
 
         if ((max_expert & (warp_size - 1)) == threadIdx.x) {
@@ -340,8 +363,13 @@ __global__ void topk_moe_cuda(const float *         logits,
         wt_sum              = max(wt_sum, clamp_val) + config.norm_bias;
         const float inv_sum = 1.0f / wt_sum;
 
-        for (int i = 0; i < experts_per_thread; i++) {
-            output_weights[i] *= inv_sum;
+        if (n_expert_used <= warp_size) {
+            output_weights[0] *= inv_sum;
+        } else {
+#pragma unroll
+            for (int i = 0; i < experts_per_thread; i++) {
+                output_weights[i] *= inv_sum;
+            }
         }
     }
 
@@ -349,14 +377,151 @@ __global__ void topk_moe_cuda(const float *         logits,
         softmax_warp_inplace<experts_per_thread, true>(output_weights, n_expert_used, threadIdx.x);
     }
 
+    if (n_expert_used <= warp_size) {
+        if ((int) threadIdx.x < n_expert_used) {
+            weights[threadIdx.x] = output_weights[0] * scale_val;
+        }
+    } else {
 #pragma unroll
-    for (int i = 0; i < experts_per_thread; i++) {
-        const int idx = i * warp_size + threadIdx.x;
-        if (idx < n_expert_used) {
-            weights[idx] = output_weights[i] * scale_val;
+        for (int i = 0; i < experts_per_thread; i++) {
+            const int idx = i * warp_size + threadIdx.x;
+            if (idx < n_expert_used) {
+                weights[idx] = output_weights[i] * scale_val;
+            }
         }
     }
 }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static __device__ __forceinline__ uint32_t topk_float_to_ordered_u32(float f) {
+    const uint32_t b    = __float_as_uint(f);
+    const uint32_t mask = (uint32_t) (-(int32_t) (b >> 31)) | 0x80000000u;
+    return b ^ mask;
+}
+
+static __device__ __forceinline__ float topk_ordered_u32_to_float(uint32_t k) {
+    const uint32_t mask = ((k >> 31) - 1u) | 0x80000000u;
+    return __uint_as_float(k ^ mask);
+}
+
+// One warp per row for 256-expert top-8 softmax+norm routing on Ampere and newer.
+// The float keys map to order-preserving uint32, so the warp max and min use __reduce_max_sync and __reduce_min_sync.
+template <bool multi_warp>
+__launch_bounds__(multi_warp ? TOPK_MOE_ROWS_PER_BLOCK * 32 : 32, 1)
+static __global__ void topk_moe_softmax_norm_256_k8(
+        const float * logits,
+        float *       weights,
+        int32_t *     ids,
+        const int     n_rows,
+        const float   clamp_val,
+        const float   norm_bias,
+        const float   scale_val) {
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    const int lane = threadIdx.x;
+    const int row  = multi_warp ? (blockIdx.x * blockDim.y + threadIdx.y) : blockIdx.x;
+
+    float wt[8];
+    ggml_cuda_pdl_sync();
+    if (!multi_warp || row < n_rows) {
+        const float4 * row4 = (const float4 *) (logits + (int64_t) row * 256);
+        const float4   v0   = row4[lane];
+        const float4   v1   = row4[lane + 32];
+        wt[0] = v0.x; wt[1] = v0.y; wt[2] = v0.z; wt[3] = v0.w;
+        wt[4] = v1.x; wt[5] = v1.y; wt[6] = v1.z; wt[7] = v1.w;
+    }
+
+    // Weights/IDs can alias logits across rows within the block when multi_warp is enabled.
+    if constexpr (multi_warp) {
+        __syncthreads();
+        if (row >= n_rows) {
+            return;
+        }
+    }
+
+    float max_val = fmaxf(fmaxf(fmaxf(wt[0], wt[1]), fmaxf(wt[2], wt[3])),
+                          fmaxf(fmaxf(wt[4], wt[5]), fmaxf(wt[6], wt[7])));
+    max_val = warp_reduce_max<32>(max_val);
+
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float v = expf(wt[i] - max_val);
+        wt[i] = v;
+        sum += v;
+    }
+    sum = warp_reduce_sum<32>(sum);
+    const float inv_sum_sm = 1.0f / sum;
+
+    const int base0 = lane * 4;
+    const int base1 = 128 + lane * 4;
+    uint32_t keys[8];
+    uint32_t lkey  = 0u;
+    int      lidx  = base0;
+    int      lslot = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float v = wt[i] * inv_sum_sm;
+        if (__isnanf(v)) {
+            v = -FLT_MAX;
+        }
+        const uint32_t kv = topk_float_to_ordered_u32(v);
+        keys[i] = kv;
+        const int idx = i < 4 ? (base0 + i) : (base1 + (i - 4));
+        if (i == 0 || kv > lkey) {
+            lkey  = kv;
+            lidx  = idx;
+            lslot = i;
+        }
+    }
+
+    uint32_t my_key = 0u;
+    int      my_id  = 0;
+
+    ggml_cuda_pdl_lc();
+#pragma unroll 1
+    for (int k = 0; k < 8; ++k) {
+        const uint32_t wkey = __reduce_max_sync(0xffffffffu, lkey);
+        const int      widx = (int) __reduce_min_sync(0xffffffffu, (lkey == wkey) ? (uint32_t) lidx : 256u);
+        if (lane == k) {
+            my_key = wkey;
+            my_id  = widx;
+        }
+        if (k < 7 && widx == lidx) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if (i == lslot) {
+                    keys[i] = 0u;
+                }
+            }
+            lkey  = keys[0];
+            lidx  = base0;
+            lslot = 0;
+#pragma unroll
+            for (int i = 1; i < 8; ++i) {
+                const int idx = i < 4 ? (base0 + i) : (base1 + (i - 4));
+                if (keys[i] > lkey) {
+                    lkey  = keys[i];
+                    lidx  = idx;
+                    lslot = i;
+                }
+            }
+        }
+    }
+
+    const float my_w = (lane < 8) ? topk_ordered_u32_to_float(my_key) : 0.0f;
+    float wt_sum = warp_reduce_sum<8>(my_w);
+    wt_sum = fmaxf(wt_sum, clamp_val) + norm_bias;
+    const float inv_norm = 1.0f / wt_sum;
+    if (lane < 8) {
+        ids[(int64_t) row * 256 + lane]   = my_id;
+        weights[(int64_t) row * 8 + lane] = (my_w * inv_norm) * scale_val;
+    }
+#else
+    GGML_UNUSED_VARS(logits, weights, ids, n_rows, clamp_val, norm_bias, scale_val);
+    NO_DEVICE_CODE;
+#endif // __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+}
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 template<bool has_bias>
 static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
@@ -373,10 +538,40 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
     GGML_ASSERT(!(config.with_norm && config.delayed_softmax) &&
                 "delayed softmax is not supported with weight normalization");
     const int    rows_per_block = TOPK_MOE_ROWS_PER_BLOCK;
-    const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+    const auto & dev_info       = ggml_cuda_info().devices[ggml_cuda_get_device()];
+    const int    warp_size      = dev_info.warp_size;
+    cudaStream_t stream         = ctx.stream();
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (!has_bias) {
+        if (dev_info.cc >= GGML_CUDA_CC_AMPERE && warp_size == 32 && n_expert == 256 && n_expert_used == 8 &&
+                !config.use_sigmoid && !config.use_sqrt_softplus && !config.delayed_softmax &&
+                config.n_groups == 0 && config.with_norm && ((uintptr_t) logits & 15) == 0) {
+            const uintptr_t l_beg = (uintptr_t) logits;
+            const uintptr_t l_end = l_beg + (size_t) n_rows * 256 * sizeof(float);
+            const uintptr_t w_beg = (uintptr_t) weights;
+            const uintptr_t w_end = w_beg + (size_t) n_rows * 8 * sizeof(float);
+            const uintptr_t i_beg = (uintptr_t) ids;
+            const uintptr_t i_end = i_beg + (size_t) n_rows * 256 * sizeof(int32_t);
+            const bool aliases = (w_beg < l_end && l_beg < w_end) || (i_beg < l_end && l_beg < i_end);
+
+            if (n_rows == 1 || (!aliases && n_rows <= 64)) {
+                const ggml_cuda_kernel_launch_params lp(dim3(n_rows, 1, 1), dim3(32, 1, 1), 0, stream);
+                ggml_cuda_kernel_launch(topk_moe_softmax_norm_256_k8<false>, lp,
+                    logits, weights, ids, n_rows, clamp_val, config.norm_bias, scale_val);
+            } else {
+                const int rpb = n_rows < rows_per_block ? n_rows : rows_per_block;
+                const ggml_cuda_kernel_launch_params lp(dim3((n_rows + rpb - 1) / rpb, 1, 1), dim3(32, rpb, 1), 0, stream);
+                ggml_cuda_kernel_launch(topk_moe_softmax_norm_256_k8<true>, lp,
+                    logits, weights, ids, n_rows, clamp_val, config.norm_bias, scale_val);
+            }
+            return;
+        }
+    }
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
     dim3         grid_dims((n_rows + rows_per_block - 1) / rows_per_block, 1, 1);
     dim3         block_dims(warp_size, rows_per_block, 1);
-    cudaStream_t stream = ctx.stream();
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, stream);
 
     switch (n_expert) {

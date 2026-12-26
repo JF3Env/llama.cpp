@@ -14,6 +14,9 @@ struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * shared_up = nullptr;
     const ggml_tensor * shared_gate = nullptr;
     ggml_tensor * shared_dst = nullptr;
+    // q8_1 tiles of the GLU output for the MMQ down projection: their ds layout, and that reader if the F32 output is not written
+    int q_out_ds_layout = -1;
+    const ggml_tensor * q_out_skip_for = nullptr;
 };
 
 struct ggml_cuda_mm_fusion_args_device {
@@ -42,10 +45,15 @@ static constexpr __host__ bool ggml_cuda_mmq_needs_fallback(const int64_t nrows_
     return nrows_x % 128 != 0;
 }
 
-// Weight types with a fused gate/up/GLU path (see ggml_cuda_mmq_get_util_funcs).
+// Weight types with a fused gate/up/GLU path (see ggml_cuda_mmq_get_load_tiles).
 static constexpr __host__ __device__ bool ggml_cuda_mmq_fusion_supported(const ggml_type type) {
-    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_XS ||
-        type == GGML_TYPE_NVFP4;
+    return type == GGML_TYPE_Q2_0    || type == GGML_TYPE_Q8_0    ||
+           type == GGML_TYPE_Q2_K    || type == GGML_TYPE_Q3_K    ||
+           type == GGML_TYPE_Q4_K    || type == GGML_TYPE_Q5_K    || type == GGML_TYPE_Q6_K    ||
+           type == GGML_TYPE_IQ1_S   || type == GGML_TYPE_IQ1_M   || type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS  ||
+           type == GGML_TYPE_IQ2_S   || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S   ||
+           type == GGML_TYPE_IQ4_XS  || type == GGML_TYPE_IQ4_NL  ||
+           type == GGML_TYPE_MXFP4   || type == GGML_TYPE_NVFP4;
 }
 
 void ggml_cuda_mul_mat_q(

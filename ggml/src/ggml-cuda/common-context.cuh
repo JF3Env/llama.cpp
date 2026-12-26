@@ -181,6 +181,492 @@ static inline ggml_tensor * ggml_cuda_convert_scratch(const ggml_tensor * produc
     return scratch;
 }
 
+// byte range [lo, hi) of the tensor data, empty when there is no data
+static void ggml_cuda_tensor_span(const ggml_tensor * t, uintptr_t & lo, uintptr_t & hi) {
+    lo = t != nullptr ? (uintptr_t) t->data : 0;
+    hi = lo != 0 ? lo + std::max(ggml_nbytes(t), ggml_type_size(t->type)) : lo;
+}
+
+// a null tensor is disjoint from all tensors, a tensor without data from none
+static bool ggml_cuda_spans_disjoint(const ggml_tensor * a, const ggml_tensor * b) {
+    if (a == nullptr || b == nullptr) {
+        return true;
+    }
+    uintptr_t a_lo, a_hi, b_lo, b_hi;
+    ggml_cuda_tensor_span(a, a_lo, a_hi);
+    ggml_cuda_tensor_span(b, b_lo, b_hi);
+    return a_lo < a_hi && b_lo < b_hi && (a_hi <= b_lo || b_hi <= a_lo);
+}
+
+// an element-wise kernel can write dst over a src with the same layout
+static bool ggml_cuda_same_or_disjoint(const ggml_tensor * dst, const ggml_tensor * src) {
+    return (dst->data == src->data && ggml_are_same_layout(dst, src)) || ggml_cuda_spans_disjoint(dst, src);
+}
+
+// ops that write their dst and no other memory
+static bool ggml_cuda_op_writes_only_dst(enum ggml_op op) {
+    switch (op) {
+        case GGML_OP_MUL_MAT:
+        case GGML_OP_MUL_MAT_ID:
+        case GGML_OP_ADD:
+        case GGML_OP_ADD_ID:
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
+        case GGML_OP_DIV:
+        case GGML_OP_SCALE:
+        case GGML_OP_SQR:
+        case GGML_OP_SQRT:
+        case GGML_OP_SIN:
+        case GGML_OP_COS:
+        case GGML_OP_CLAMP:
+        case GGML_OP_LOG:
+        case GGML_OP_UNARY:
+        case GGML_OP_GLU:
+        case GGML_OP_RMS_NORM:
+        case GGML_OP_NORM:
+        case GGML_OP_L2_NORM:
+        case GGML_OP_GROUP_NORM:
+        case GGML_OP_ROPE:
+        case GGML_OP_SOFT_MAX:
+        case GGML_OP_GET_ROWS:
+        case GGML_OP_DUP:
+        case GGML_OP_CONT:
+        case GGML_OP_REPEAT:
+        case GGML_OP_CONCAT:
+        case GGML_OP_SUM:
+        case GGML_OP_SUM_ROWS:
+        case GGML_OP_MEAN:
+        case GGML_OP_CUMSUM:
+        case GGML_OP_ARGMAX:
+        case GGML_OP_ARGSORT:
+        case GGML_OP_TOP_K:
+        case GGML_OP_PAD:
+        case GGML_OP_PAD_REFLECT_1D:
+        case GGML_OP_ARANGE:
+        case GGML_OP_LEAKY_RELU:
+        case GGML_OP_TRI:
+        case GGML_OP_CONV_2D_DW:
+        case GGML_OP_SSM_SCAN:
+        case GGML_OP_SOLVE_TRI:
+        case GGML_OP_LIGHTNING_INDEXER:
+        case GGML_OP_DSV4_HC_COMB:
+        case GGML_OP_DSV4_HC_PRE:
+        case GGML_OP_DSV4_HC_POST:
+        case GGML_OP_TOP_K_MASK:
+        case GGML_OP_FILL:
+        case GGML_OP_SSM_CONV:
+        case GGML_OP_GATED_DELTA_NET:
+        case GGML_OP_FLASH_ATTN_EXT:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Calls write(t) for each tensor that a non-view node writes; t can be null.
+// Returns false when the node can also write other memory.
+template <typename F>
+static bool ggml_cuda_for_each_written(const ggml_tensor * node, F && write) {
+    switch (node->op) {
+        case GGML_OP_CPY:
+            write(node);
+            write(node->src[1]);
+            if (node->src[1] != nullptr && node->src[1]->view_src != nullptr) {
+                write(node->src[1]->view_src);
+            }
+            return true;
+        case GGML_OP_SET_ROWS:
+            write(node);
+            if (node->view_src != nullptr) {
+                write(node->view_src);
+            }
+            return true;
+        case GGML_OP_CUSTOM: {
+            const char * id = ggml_internal_op_id(node);
+            if (id == nullptr) {
+                return false;
+            }
+            if (strcmp(id, "ggml_internal_saxpy") == 0 || strcmp(id, "ggml_internal_top_k_rows") == 0 ||
+                    strcmp(id, "ggml_internal_host_call") == 0 || strcmp(id, "ggml_internal_host_add") == 0) {
+                write(node);
+                return true;
+            }
+            if (strcmp(id, "ggml_internal_cache_assign") == 0) {
+                write(node);
+                for (int s = 1; s <= 5; ++s) {
+                    write(node->src[s]);
+                }
+                if (node->src[7] != nullptr) {
+                    write(node->src[7]);
+                }
+                return true;
+            }
+            if (strcmp(id, "ggml_internal_cache_fill") == 0) {
+                write(node);
+                write(node->src[1]);
+                return true;
+            }
+            if (strcmp(id, "ggml_internal_cache_book") == 0) {
+                write(node);
+                for (int s = 2; s <= 4; ++s) {
+                    write(node->src[s]);
+                }
+                return true;
+            }
+            return false;
+        }
+        default:
+            if (!ggml_cuda_op_writes_only_dst(node->op)) {
+                return false;
+            }
+            write(node);
+            return true;
+    }
+}
+
+// Q8_1 copies of activations, reused by the matmuls of one graph that read the same src1.
+// The slots are allocated outside of graph capture and live as long as the context, so graphs can keep their pointers.
+struct ggml_cuda_q8_1_cache {
+    enum slot_id : int {
+        SLOT_MMQ_D4,
+        SLOT_MMQ_DS4,
+        SLOT_MMQ_FEW_D4,
+        SLOT_MMQ_FEW_DS4,
+        SLOT_MMQ_GLU_OUT,
+        NUM_SLOTS,
+    };
+
+    static constexpr int    MMVQ_WAYS    = 4;
+    static constexpr size_t MMVQ_WAY_CAP = 1024 * 1024;
+
+    // key flags, the low bits hold a ds layout or a quantization order
+    static constexpr uint32_t KEY_IDS  = 0x10000000u; // rows gathered by ids
+    static constexpr uint32_t KEY_ROWS = 0x40000000u; // contiguous rows with padding
+    static constexpr uint32_t KEY_FLAT = 0x80000000u; // contiguous rows without padding
+
+    struct key_t {
+        const void * src_data    = nullptr;
+        const void * ids_data    = nullptr;
+        ggml_type    src_type    = GGML_TYPE_COUNT;
+        int64_t      ne10        = 0;
+        int64_t      ne11        = 0;
+        int64_t      ne12        = 0;
+        int64_t      ne13        = 0;
+        int64_t      s11         = 0;
+        int64_t      s12         = 0;
+        int64_t      s13         = 0;
+        int64_t      ne10_padded = 0;
+        uint32_t     flags       = 0;
+
+        bool operator==(const key_t & o) const {
+            return src_data    == o.src_data    &&
+                   ids_data    == o.ids_data    &&
+                   src_type    == o.src_type    &&
+                   ne10        == o.ne10        &&
+                   ne11        == o.ne11        &&
+                   ne12        == o.ne12        &&
+                   ne13        == o.ne13        &&
+                   s11         == o.s11         &&
+                   s12         == o.s12         &&
+                   s13         == o.s13         &&
+                   ne10_padded == o.ne10_padded &&
+                   flags       == o.flags;
+        }
+    };
+
+    struct slot_t {
+        void *    ptr           = nullptr;
+        bool      alloc_failed  = false;
+        bool      valid         = false;
+        bool      just_produced = false;
+        uintptr_t src_lo        = 0;
+        uintptr_t src_hi        = 0;
+        uintptr_t aux_lo        = 0;
+        uintptr_t aux_hi        = 0;
+        uint64_t  last_use      = 0;
+        key_t     key           = {};
+    };
+
+    slot_t   slots[NUM_SLOTS]     = {};
+    slot_t   mmvq_ways[MMVQ_WAYS] = {};
+    void *   mmvq_base            = nullptr;
+    bool     mmvq_alloc_failed    = false;
+    uint64_t lru_clock            = 0;
+    bool     graph_active         = false;
+    bool     capturing            = false;
+    bool     stream_safe          = false;
+
+    static bool is_disabled() {
+        static const bool disabled = [] {
+            const char * env = std::getenv("GGML_CUDA_DISABLE_Q8_1_CACHE");
+            return env != nullptr && std::atoi(env) != 0;
+        }();
+        return disabled;
+    }
+
+    static size_t slot_cap(int slot_idx) {
+        return slot_idx == SLOT_MMQ_FEW_D4 || slot_idx == SLOT_MMQ_FEW_DS4 ? 2 * 1024 * 1024 : 20 * 1024 * 1024;
+    }
+
+    // key of the src1 rows as the quantizers read them: shape and strides in elements
+    static key_t make_key(const ggml_tensor * t, uint32_t flags = 0) {
+        key_t k = {};
+        k.src_data    = t->data;
+        k.src_type    = t->type;
+        k.ne10        = t->ne[0];
+        k.ne11        = t->ne[1];
+        k.ne12        = t->ne[2];
+        k.ne13        = t->ne[3];
+        k.s11         = t->nb[1] / t->nb[0];
+        k.s12         = t->nb[2] / t->nb[0];
+        k.s13         = t->nb[3] / t->nb[0];
+        k.ne10_padded = t->ne[0];
+        k.flags       = flags;
+        return k;
+    }
+
+    // key of the q8_1 output of a fused gate/up/GLU MMQ, ncols rows that ids can gather
+    static key_t make_glu_key(const ggml_tensor * t, const ggml_tensor * ids, int64_t ncols, int ds_layout) {
+        key_t k = make_key(t, (ids != nullptr ? KEY_IDS : 0u) | (uint32_t) ds_layout);
+        k.ne11 = ncols;
+        k.ne12 = 1;
+        k.ne13 = 1;
+        if (ids != nullptr) {
+            k.ids_data = ids->data;
+            k.s11      = 0;
+            k.s12      = 0;
+            k.s13      = 0;
+        }
+        return k;
+    }
+
+    // MMVQ key: contiguous rows without padding form one flat row, so all contiguous views of the same data share one entry
+    static key_t make_mmvq_key(const ggml_tensor * t, size_t & nbytes_out) {
+        const int64_t ne0        = t->ne[0];
+        const int64_t nrows      = ggml_nrows(t);
+        const int64_t ne0_padded = GGML_PAD(ne0, MATRIX_ROW_PADDING);
+        nbytes_out = (size_t) (nrows * ne0_padded) * sizeof(block_q8_1) / QK8_1;
+
+        key_t k = make_key(t);
+        k.ne10_padded = ne0_padded;
+        if (t->nb[0] == ggml_type_size(t->type) && ggml_is_contiguous(t)) {
+            const bool flat = ne0 % MATRIX_ROW_PADDING == 0;
+            k.ne10        = flat ? ne0 * nrows : ne0;
+            k.ne11        = flat ? 1 : nrows;
+            k.ne12        = 1;
+            k.ne13        = 1;
+            k.s11         = flat ? 0 : ne0;
+            k.s12         = 0;
+            k.s13         = 0;
+            k.ne10_padded = flat ? k.ne10 : ne0_padded;
+            k.flags       = flat ? KEY_FLAT : KEY_ROWS;
+        } else {
+            k.s11 = t->ne[1] > 1 ? k.s11 : 0;
+            k.s12 = t->ne[2] > 1 ? k.s12 : 0;
+            k.s13 = t->ne[3] > 1 ? k.s13 : 0;
+        }
+        return k;
+    }
+
+    bool usable(int device) const {
+        return graph_active && stream_safe && !is_disabled() && ggml_cuda_get_device() == device;
+    }
+
+    void invalidate_all() {
+        for (slot_t & s : slots) {
+            s.valid         = false;
+            s.just_produced = false;
+        }
+        for (slot_t & s : mmvq_ways) {
+            s.valid         = false;
+            s.just_produced = false;
+        }
+    }
+
+    void invalidate_range(uintptr_t lo, uintptr_t hi) {
+        for (slot_t & s : slots) {
+            if (s.valid && !s.just_produced &&
+                    ((lo < s.src_hi && s.src_lo < hi) || (s.aux_lo < s.aux_hi && lo < s.aux_hi && s.aux_lo < hi))) {
+                s.valid = false;
+            }
+        }
+        for (slot_t & s : mmvq_ways) {
+            if (s.valid && !s.just_produced && lo < s.src_hi && s.src_lo < hi) {
+                s.valid = false;
+            }
+        }
+    }
+
+    // null or empty tensors may alias anything
+    void invalidate_tensor(const ggml_tensor * t) {
+        uintptr_t lo, hi;
+        ggml_cuda_tensor_span(t, lo, hi);
+        if (lo < hi) {
+            invalidate_range(lo, hi);
+        } else {
+            invalidate_all();
+        }
+    }
+
+    void on_nodes_written(ggml_tensor * const * nodes, int count) {
+        for (int i = 0; i < count; ++i) {
+            if (!ggml_cuda_is_view_or_noop(nodes[i]) &&
+                    !ggml_cuda_for_each_written(nodes[i], [&](const ggml_tensor * t) { invalidate_tensor(t); })) {
+                invalidate_all();
+            }
+        }
+        for (slot_t & s : slots) {
+            s.just_produced = false;
+        }
+        for (slot_t & s : mmvq_ways) {
+            s.just_produced = false;
+        }
+    }
+
+    bool ensure_mmvq_alloc() {
+        if (mmvq_base != nullptr) {
+            return true;
+        }
+        if (mmvq_alloc_failed || capturing) {
+            return false;
+        }
+        if (cudaMalloc(&mmvq_base, MMVQ_WAYS * MMVQ_WAY_CAP) != cudaSuccess) {
+            (void) cudaGetLastError();
+            mmvq_base = nullptr;
+            mmvq_alloc_failed = true;
+            return false;
+        }
+        for (int w = 0; w < MMVQ_WAYS; ++w) {
+            mmvq_ways[w].ptr = (char *) mmvq_base + w * MMVQ_WAY_CAP;
+        }
+        return true;
+    }
+
+    bool ensure_slot(int slot_idx) {
+        slot_t & s = slots[slot_idx];
+        if (s.ptr != nullptr) {
+            return true;
+        }
+        if (s.alloc_failed || capturing) {
+            return false;
+        }
+        if (cudaMalloc(&s.ptr, slot_cap(slot_idx)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            s.ptr = nullptr;
+            s.alloc_failed = true;
+            return false;
+        }
+        return true;
+    }
+
+    slot_t & mmvq_victim() {
+        slot_t * victim = &mmvq_ways[0];
+        for (slot_t & s : mmvq_ways) {
+            if (!s.valid) {
+                return s;
+            }
+            if (s.last_use < victim->last_use) {
+                victim = &s;
+            }
+        }
+        return *victim;
+    }
+
+    // src is the tensor whose writes make the entry stale, aux an optional second one
+    static void * publish(slot_t & s, const key_t & key, const ggml_tensor * src, const ggml_tensor * aux, bool just_produced) {
+        ggml_cuda_tensor_span(src, s.src_lo, s.src_hi);
+        ggml_cuda_tensor_span(aux, s.aux_lo, s.aux_hi);
+        s.valid         = true;
+        s.just_produced = just_produced;
+        s.key           = key;
+        return s.ptr;
+    }
+
+    // a producer writes the entry together with dst; older entries that alias dst become stale
+    void * acquire_mmvq_producer(int device, const ggml_tensor * dst, const key_t & key, size_t nbytes) {
+        uintptr_t lo, hi;
+        ggml_cuda_tensor_span(dst, lo, hi);
+        if (!usable(device) || nbytes == 0 || nbytes > MMVQ_WAY_CAP || lo >= hi || !ensure_mmvq_alloc()) {
+            return nullptr;
+        }
+        invalidate_range(lo, hi);
+        slot_t & s = mmvq_victim();
+        s.last_use = ++lru_clock;
+        return publish(s, key, dst, nullptr, true);
+    }
+
+    void * acquire_slot_producer(int slot_idx, int device, const ggml_tensor * dst, const key_t & key, size_t nbytes,
+            const ggml_tensor * aux = nullptr) {
+        uintptr_t lo, hi, aux_lo, aux_hi;
+        ggml_cuda_tensor_span(dst, lo, hi);
+        ggml_cuda_tensor_span(aux, aux_lo, aux_hi);
+        if (!usable(device) || nbytes == 0 || nbytes > slot_cap(slot_idx) || lo >= hi ||
+                (aux != nullptr && aux_lo >= aux_hi) || !ensure_slot(slot_idx)) {
+            return nullptr;
+        }
+        invalidate_range(lo, hi);
+        return publish(slots[slot_idx], key, dst, aux, true);
+    }
+
+    void * lookup_slot(int slot_idx, int device, const key_t & key, size_t nbytes) const {
+        const slot_t & s = slots[slot_idx];
+        return usable(device) && nbytes > 0 && nbytes <= slot_cap(slot_idx) && s.valid && s.key == key ? s.ptr : nullptr;
+    }
+
+    // a consumer reuses the entry for key, or gets a buffer to quantize src1 into
+    void * lookup_or_acquire_mmvq(int device, const ggml_tensor * src1, const key_t & key, size_t nbytes, bool & hit) {
+        hit = false;
+        if (!usable(device) || nbytes == 0 || nbytes > MMVQ_WAY_CAP) {
+            return nullptr;
+        }
+        for (slot_t & s : mmvq_ways) {
+            if (s.valid && s.key == key) {
+                s.last_use = ++lru_clock;
+                hit = true;
+                return s.ptr;
+            }
+        }
+        uintptr_t lo, hi;
+        ggml_cuda_tensor_span(src1, lo, hi);
+        if (lo >= hi || !ensure_mmvq_alloc()) {
+            return nullptr;
+        }
+        slot_t & s = mmvq_victim();
+        s.last_use = ++lru_clock;
+        return publish(s, key, src1, nullptr, false);
+    }
+
+    void * lookup_or_acquire(int slot_idx, int device, const ggml_tensor * src1, const key_t & key, size_t nbytes, bool & hit) {
+        hit = false;
+        if (!usable(device) || nbytes == 0 || nbytes > slot_cap(slot_idx)) {
+            return nullptr;
+        }
+        slot_t & s = slots[slot_idx];
+        if (s.valid && s.key == key) {
+            hit = true;
+            return s.ptr;
+        }
+        uintptr_t lo, hi;
+        ggml_cuda_tensor_span(src1, lo, hi);
+        if (lo >= hi || !ensure_slot(slot_idx)) {
+            return nullptr;
+        }
+        return publish(s, key, src1, nullptr, false);
+    }
+
+    void release(int device) {
+        ggml_cuda_set_device(device);
+        for (slot_t & s : slots) {
+            if (s.ptr != nullptr) {
+                CUDA_CHECK(cudaFree(s.ptr));
+            }
+        }
+        if (mmvq_base != nullptr) {
+            CUDA_CHECK(cudaFree(mmvq_base));
+        }
+    }
+};
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -238,6 +724,9 @@ struct ggml_backend_cuda_context {
 
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
     std::unique_ptr<ggml_cuda_internal_async> internal_async;
+    ggml_cuda_q8_1_cache q8_1_cache;
+    // the down projection that reads the q8_1 output of a fused gate/up/GLU MMQ in place of its unwritten F32 output
+    const ggml_tensor * mmq_glu_pending = nullptr;
 
     ~ggml_backend_cuda_context();
 

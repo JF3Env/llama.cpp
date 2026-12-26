@@ -166,3 +166,79 @@ static __device__ __forceinline__ int unpack_scales_q45_K(const int * scales, co
     return ((scales[(ksc%2) + (ksc!=0)] >> (4 * (ksc & (ksc/2)))) & 0x0F0F0F0F) | // lower 4 bits
            ((scales[ksc/2]              >> (2 * (ksc % 2)))       & 0x30303030);  // upper 2 bits
 }
+
+// Sign mask expansion with prmt.b32 for the IQ2/IQ3 grids.
+// All grid bytes are in [1, 62], so (g ^ m) + (m & 0x01010101u) equals __vsub4(g ^ m, m): no byte carries into the next.
+static __device__ __forceinline__ uint32_t iq_unpack_ksigns_byte(const uint32_t v) {
+    const uint32_t x = v & 0x7Fu;
+    return x ^ ((__popc(x) & 1u) << 7);
+}
+
+static __device__ __forceinline__ uint32_t iq_expand_signs4(const uint32_t nib4) {
+#if defined(__CUDA_ARCH__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    uint32_t out;
+    const uint32_t t = nib4 * 0x10204080u;
+    asm("prmt.b32 %0, %1, 0, 0xBA98;" : "=r"(out) : "r"(t));
+    return out;
+#else
+    return (uint32_t) __vcmpne4((nib4 * 0x01010101u) & 0x08040201u, 0);
+#endif
+}
+
+static __device__ __forceinline__ int iq_apply_signs4(const uint32_t grid, const uint32_t mask) {
+#if defined(__CUDA_ARCH__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    return (int) ((grid ^ mask) + (mask & 0x01010101u));
+#else
+    return __vsub4((int) grid ^ (int) mask, (int) mask);
+#endif
+}
+
+// Number of 32-bit words in the grid of an IQ type, 0 if the type has no grid.
+static constexpr __host__ __device__ int iq_grid_words(const ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:   return NGRID_IQ1S;
+        case GGML_TYPE_IQ2_XXS: return 256 * 2;
+        case GGML_TYPE_IQ2_XS:  return 512 * 2;
+        case GGML_TYPE_IQ2_S:   return 1024 * 2;
+        case GGML_TYPE_IQ3_XXS: return 256;
+        case GGML_TYPE_IQ3_S:   return 512;
+        default:                return 0;
+    }
+}
+
+template <ggml_type type>
+static __device__ __forceinline__ const uint32_t * iq_grid() {
+    if constexpr (type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M) {
+        return iq1s_grid_gpu;
+    } else if constexpr (type == GGML_TYPE_IQ2_XXS) {
+        return (const uint32_t *) iq2xxs_grid;
+    } else if constexpr (type == GGML_TYPE_IQ2_XS) {
+        return (const uint32_t *) iq2xs_grid;
+    } else if constexpr (type == GGML_TYPE_IQ2_S) {
+        return (const uint32_t *) iq2s_grid;
+    } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
+        return iq3xxs_grid;
+    } else if constexpr (type == GGML_TYPE_IQ3_S) {
+        return iq3s_grid;
+    } else {
+        return nullptr;
+    }
+}
+
+// Copy the first nwords words of the grid to dst with nthreads threads, thread tid. The caller syncs.
+template <ggml_type type, int nwords>
+static __device__ __forceinline__ void iq_grid_copy(uint32_t * __restrict__ dst, const int tid, const int nthreads) {
+    const uint32_t * src = iq_grid<type>();
+    if ((((uintptr_t) src) & 15) == 0 && nwords % 4 == 0) {
+#pragma unroll 4
+        for (int i = tid; i < nwords/4; i += nthreads) {
+            ((uint4 *) dst)[i] = ((const uint4 *) src)[i];
+        }
+    } else {
+#pragma unroll 4
+        for (int i = tid; i < nwords; i += nthreads) {
+            dst[i] = src[i];
+        }
+    }
+}
