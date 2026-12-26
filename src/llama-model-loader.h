@@ -252,7 +252,7 @@ struct llama_model_loader {
 
     void done_getting_tensors(bool partial = false) const;
 
-    void init_mappings(bool prefetch = true, llama_mlocks * mlock_mmaps = nullptr);
+    void init_mappings(bool prefetch = true);
 
     // byte range within a mapped file
     struct mapping_range {
@@ -276,7 +276,6 @@ struct llama_model_loader {
     bool load_all_data(
             struct ggml_context * ctx,
             std::vector<ggml_backend_buffer_t> & bufs,
-            llama_mlocks * lmlocks,
             llama_progress_callback progress_callback,
             void * progress_callback_user_data);
 

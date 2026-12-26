@@ -218,6 +218,41 @@ static void check_mmap(testing & t, const std::filesystem::path & path) {
     }
 }
 
+// the memory of this process that is locked, or -1 where the system does not tell
+static long locked_kib() {
+    std::ifstream status("/proc/self/status");
+    std::string word;
+    while (status >> word) {
+        if (word == "VmLck:") {
+            long res = -1;
+            status >> res;
+            return res;
+        }
+    }
+    return -1;
+}
+
+// a range that starts and ends inside of a page locks the pages that hold it and no other one
+static void check_mlock(testing & t, const std::filesystem::path & path) {
+    const long before = locked_kib();
+    if (!llama_mmap::SUPPORTED || !llama_mlock::SUPPORTED || before < 0) {
+        return;
+    }
+
+    llama_file file(path.string().c_str(), "rb");
+    llama_mmap mapping(&file, 0, false);
+
+    constexpr size_t page = 64*1024; // of the largest page size
+    constexpr size_t first = 2*page + 100, middle = 3*page - 200, last = 3*page - 50;
+
+    llama_mlock lock;
+    lock.init(static_cast<uint8_t *>(mapping.addr()) + first);
+    lock.grow_to(middle - first);
+    t.assert_equal("the pages of the range", before + long(page/1024), locked_kib());
+    lock.grow_to(last - first);
+    t.assert_equal("the same pages for some bytes more", before + long(page/1024), locked_kib());
+}
+
 int main() {
     testing t;
     temporary_file test_file;
@@ -228,5 +263,6 @@ int main() {
     t.test("llama_file.direct", [&] (testing & t) { check_file(t, test_file.path, true); });
     t.test("llama_file.direct_fallback", [&] (testing & t) { check_direct_io_fallback(t, test_file.path); });
     t.test("llama_mmap", [&] (testing & t) { check_mmap(t, test_file.path); });
+    t.test("llama_mlock", [&] (testing & t) { check_mlock(t, test_file.path); });
     return t.summary();
 }

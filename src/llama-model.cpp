@@ -1491,8 +1491,7 @@ struct llama_model::impl {
     std::vector<std::string> mapping_paths;
 
     // objects representing data potentially being locked in memory
-    llama_mlocks mlock_bufs;
-    llama_mlocks mlock_mmaps;
+    llama_mlocks mlocks;
 
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
@@ -2067,7 +2066,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ggml_backend_dev_memory(cpu_dev, &free, &total);
         prefetch = !has_host_exps && (total == 0 || ml.n_bytes - ml.lazy.n_bytes() <= total);
     }
-    ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    ml.init_mappings(prefetch);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
@@ -2078,6 +2077,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // reserve hint: each context creates one buffer per file, or more when its tensors are spread
     //     across disjoint ranges of a file (see get_mapping_ranges)
     pimpl->ctxs_bufs.reserve(ml.ctx_map.size() * ml.files.size());
+
+    auto lock_memory = [&](void * addr, size_t size) {
+        pimpl->mlocks.emplace_back(new llama_mlock);
+        pimpl->mlocks.back()->init   (addr);
+        pimpl->mlocks.back()->grow_to(size);
+    };
 
     for (auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
         ggml_backend_buffer_type_t buft = ctx_key.buft;
@@ -2130,6 +2135,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                         throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
                     }
                     bufs.emplace_back(buf);
+
+                    // locking a lazy tensor would fault all of it in, which is what lazy avoids
+                    if (use_mlock && !ctx_key.lazy) {
+                        lock_memory((char *) addr + range.first, range.last - range.first);
+                    }
                 }
             }
         } else {
@@ -2154,10 +2164,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     }
                 }
                 for (ggml_backend_buffer_t lock_buf : lock_bufs) {
-                    pimpl->mlock_bufs.emplace_back(new llama_mlock);
-                    auto & mlock_buf = pimpl->mlock_bufs.back();
-                    mlock_buf->init   (ggml_backend_buffer_get_base(lock_buf));
-                    mlock_buf->grow_to(ggml_backend_buffer_get_size(lock_buf));
+                    lock_memory(ggml_backend_buffer_get_base(lock_buf), ggml_backend_buffer_get_size(lock_buf));
                 }
             }
             bufs.emplace_back(buf);
@@ -2217,7 +2224,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // load tensor data
     for (auto & [ctx, bufs] : ctx_bufs) {
-        if (!ml.load_all_data(ctx, bufs, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
+        if (!ml.load_all_data(ctx, bufs, params.progress_callback, params.progress_callback_user_data)) {
             return false;
         }
     }
