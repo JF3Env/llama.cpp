@@ -80,6 +80,41 @@ struct test_soft_max : public test_case {
     }
 };
 
+// values masked with -inf must get exactly 0, the log makes any other small value visible
+struct test_soft_max_masked : public test_case {
+    const std::array<int64_t, 4> ne;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SOFT_MAX";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR1(ne) + ",masked=1";
+    }
+
+    explicit test_soft_max_masked(std::array<int64_t, 4> ne) : ne(ne) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_set_name(a, "a");
+
+        ggml_tensor * out = ggml_log(ctx, ggml_soft_max(ctx, a));
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_get_tensor(ctx, "a");
+        std::vector<float> data(ggml_nelements(a));
+        for (size_t i = 0; i < data.size(); i++) {
+            data[i] = i % 3 == 0 ? 0.1f * (i % 7) : -INFINITY;
+        }
+        ggml_backend_tensor_set(a, data.data(), 0, ggml_nbytes(a));
+    }
+};
+
 // GGML_OP_SOFT_MAX_BACK
 struct test_soft_max_back : public test_case {
     const ggml_type type;
@@ -1395,6 +1430,8 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {4,   1023, 1, 1}, false,  false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {643251, 3, 1, 1}, false,  false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {16, 65537, 1, 1}));
+    test_cases.emplace_back(new test_soft_max_masked({16, 4, 2, 1}));
+    test_cases.emplace_back(new test_soft_max_masked({1024, 2, 1, 1}));
 
 
     for (float max_bias : {0.0f, 8.0f}) {
