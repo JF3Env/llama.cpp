@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare llama-server variants with speculative decoding on the Arc card.
+"""Compare llama-server variants with speculative decoding on the Arc card, or on an NVIDIA card with --nvidia.
 
 The variants take turns (A B B A ...), each time with a new server, so a slow drift of the machine hits all of them.
 
@@ -30,6 +30,7 @@ work on the compute engine, and "faults" the page faults of the server that need
 
 import argparse
 import contextlib
+import ctypes
 import hashlib
 import itertools
 import json
@@ -80,7 +81,7 @@ class Variant:
         self.args = words[split + 1:]
 
     def fingerprint(self):
-        libs = ["libggml-sycl.so", "libllama.so", "libllama-common.so", "libllama-server-impl.so"]
+        libs = ["libggml-sycl.so", "libggml-cuda.so", "libllama.so", "libllama-common.so", "libllama-server-impl.so"]
         digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()[:16]
         return {lib: digest(self.bin / lib) for lib in libs if (self.bin / lib).exists()}
 
@@ -107,8 +108,51 @@ class Card:
     def energy_j(self):
         return int((self.hwmon / "energy1_input").read_text()) / 1e6
 
+    def mhz(self):
+        return int(self.freq.read_text())
+
+    def engine_cycles(self, pid):
+        """Cycles that the server used the compute engine of the card, and all the cycles of that clock."""
+        fdinfo = next(f for f in pathlib.Path(f"/proc/{pid}/fdinfo").iterdir() if "drm-driver:\txe" in f.read_text())
+        fields = dict(line.split(":", 1) for line in fdinfo.read_text().splitlines())
+        return int(fields["drm-cycles-ccs"]), int(fields["drm-total-cycles-ccs"])
+
     def vram_temp_c(self):
         return max(int((self.hwmon / f"temp{i}_input").read_text()) for i in range(6, 22)) / 1000
+
+
+class NvidiaCard:
+    """The same values from the management library of the first NVIDIA card. The temperature is the one of the GPU."""
+
+    def __init__(self):
+        self.nvml, self.device, self.used, self.total = ctypes.CDLL("libnvidia-ml.so.1"), ctypes.c_void_p(), 0, 0
+        if self.nvml.nvmlInit_v2() or self.nvml.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(self.device)):
+            sys.exit("no NVIDIA card")
+
+    def read(self, function, *args, kind=ctypes.c_uint):
+        value = kind()
+        if error := getattr(self.nvml, function)(self.device, *args, ctypes.byref(value)):
+            sys.exit(f"{function}: error {error}")
+        return value
+
+    def users(self):
+        command = ["nvidia-smi", "-i", "0", "--query-compute-apps=pid", "--format=csv,noheader"]
+        return subprocess.run(command, capture_output=True, text=True, check=True).stdout.split()
+
+    def energy_j(self):
+        return self.read("nvmlDeviceGetTotalEnergyConsumption", kind=ctypes.c_ulonglong).value / 1e3
+
+    def mhz(self):
+        self.used += self.read("nvmlDeviceGetUtilizationRates", kind=ctypes.c_uint * 2)[0]
+        self.total += 100
+        return self.read("nvmlDeviceGetClockInfo", 1).value
+
+    def engine_cycles(self, _):
+        """The driver gives only a percentage, so this is the sum of the samples that mhz() takes."""
+        return self.used, self.total
+
+    def vram_temp_c(self):
+        return self.read("nvmlDeviceGetTemperature", 0).value
 
 
 class Probe:
@@ -116,12 +160,6 @@ class Probe:
 
     def __init__(self, card, pid):
         self.card, self.pid = card, pid
-        self.fdinfo = next(f for f in pathlib.Path(f"/proc/{pid}/fdinfo").iterdir() if "drm-driver:\txe" in f.read_text())
-
-    def engine_cycles(self):
-        """Cycles that the server used the compute engine of the card, and all the cycles of that clock."""
-        fields = dict(line.split(":", 1) for line in self.fdinfo.read_text().splitlines())
-        return int(fields["drm-cycles-ccs"]), int(fields["drm-total-cycles-ccs"])
 
     def cpu_ticks(self):
         total = [int(x) for x in pathlib.Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:9]]
@@ -135,14 +173,14 @@ class Probe:
 
     def sample(self):
         while not self.done.wait(0.05):
-            self.clocks.append(int(self.card.freq.read_text()))
+            self.clocks.append(self.card.mhz())
 
     def __enter__(self):
         self.clocks, self.done = [], threading.Event()
         self.thread = threading.Thread(target=self.sample)
         self.busy, self.server = self.cpu_ticks()
         self.faults = self.major_faults()
-        self.cycles = self.engine_cycles()
+        self.cycles = self.card.engine_cycles(self.pid)
         self.energy, self.start = self.card.energy_j(), time.monotonic()
         self.thread.start()
         return self
@@ -153,9 +191,9 @@ class Probe:
         seconds = time.monotonic() - self.start
         busy, server = self.cpu_ticks()
         ticks = os.sysconf("SC_CLK_TCK") * seconds
-        used, cycles = (now - then for now, then in zip(self.engine_cycles(), self.cycles))
+        used, cycles = (now - then for now, then in zip(self.card.engine_cycles(self.pid), self.cycles))
         self.result = {
-            "gpu_busy": used / cycles,
+            "gpu_busy": used / max(1, cycles),
             "mhz": statistics.fmean(self.clocks) if self.clocks else 0.0,
             "watts": (self.card.energy_j() - self.energy) / seconds,
             "server_cores": (server - self.server) / ticks,
@@ -426,6 +464,7 @@ def main():
     parser.add_argument("--tokens", type=int, default=None, help="tokens per generation (synth 1024, real 512)")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--pause", default=os.environ.get("BENCH_PAUSE"), help="stop the processes that match this pattern")
+    parser.add_argument("--nvidia", action="store_true", help="read clock, power and load of the first NVIDIA card")
     parser.add_argument("--port", type=int, default=18920)
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--label", default="run")
@@ -440,7 +479,7 @@ def main():
         parser.error("this mode needs --model and --variant")
     opts.tokens = opts.tokens or (1024 if opts.mode == "synth" else 512)
 
-    card, sessions = Card(), []
+    card, sessions = NvidiaCard() if opts.nvidia else Card(), []
     output = RESULTS / f"{time.strftime('%Y%m%d-%H%M%S')}-{re.sub(r'[^A-Za-z0-9_.-]', '_', opts.label)}.json"
     output.parent.mkdir(parents=True, exist_ok=True)
     if opts.blocks > 1:
