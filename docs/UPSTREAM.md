@@ -38,7 +38,7 @@ With the drafter (`dflash-v9`, Q8_0, up to 7 tokens), K/V in Q8_0, greedy, promp
 | Upstream, graphs on | 154.1 | 30.2 | 3.49 |
 | This fork, graphs on, `--spec-draft-vocab 0 --spec-draft-p-path 0.25` | 411.9 | 10.3 | 3.46 |
 
-One block with 18 requests for each build. The tokens per round are about equal, so the gain is the time of a round. The upstream build ran with `SYCL_CACHE_PERSISTENT=0`: with 1 it stops with a segmentation fault in `libsycl` (`PersistentDeviceCodeCache::getItemFromDisc`). The cause is not known.
+One block with 18 requests for each build. The tokens per round are about equal, so the gain is the time of a round. This build of upstream compiled its kernels at run time, ours before it for `bmg_g31`. Upstream built like ours gives the same: 159.4 tok/s against 412.2 in 2 blocks, prompt 1,146 to 1,176 tok/s, answer 86 to 87 tok/s (one run of 78). The upstream build ran with `SYCL_CACHE_PERSISTENT=0`: with 1 it stops with a segmentation fault in `libsycl` (`PersistentDeviceCodeCache::getItemFromDisc`). The cause is not known.
 
 Not measured yet: 400,000 tokens of context.
 
@@ -70,8 +70,8 @@ The numbers of open upstream work were seen on 2026-12-26.
 | 1.2 | F16 input of the pooling ops | `0045476d4` | upstream's own `POOL_2D` cases stop the program (`pool.cpp:117`), all pass after it | - | open: [35919](https://github.com/ggml-org/llama.cpp/pull/35919), branch `up/1.2-sycl-pool-f16` |
 | 1.3 | oneDNN and 16-bit matrices at odd addresses | `59d81259c` | 7 of 3533 `MUL_MAT` cases fail before, one of them is upstream's own; 0 after it | #34417 | ready: `up/1.3-sycl-onednn-16bit-alignment` |
 | 1.4 | masked values in `soft_max` get exactly zero | `b7a3b3781` | 2 new `SOFT_MAX` cases with `-inf` fail before, 243 of 243 pass after it | - | ready: `up/1.4-sycl-soft-max-masked` |
-| 1.5 | fusions whose inputs are gone (`7f07e4d7e`). The race of `7f8a44658` is not in upstream: its matcher refuses a state that is the cache itself, only our own kernel for one slot had it | `7f07e4d7e` | a failure on upstream is not shown yet. The normal allocator gives the GLU the memory of the gate, never that of the input, so only the convolution window with `--split-mode tensor` is left | - | needs a case that fails on upstream |
-| 1.6 | order of the rows of an expert, sizes of the grouped gemm calls | `9d1ccba0e` `77d5342a9` `2a6135f94` | same bits in repeated runs | #34643 | todo |
+| 1.5 | fusions whose inputs are gone | `7f07e4d7e` | no failure on upstream: `test-llama-archs` passes 4 of 4 runs. The normal allocator gives the GLU the memory of the gate, never that of the input. The race of `7f8a44658` was only in our own kernel, the matcher of upstream refuses a state that is the cache itself | - | not needed alone, goes with the fusions of 2.6 |
+| 1.6 | greedy answers that change from run to run | `9d1ccba0e` `77d5342a9` `2a6135f94` | upstream gives 6 different answers in 6 runs of a prompt of 2,665 tokens. The cause there is oneDNN, not the order of the rows: 24 of 24 repeated `MUL_MAT_ID` cases have the same bits. `set_deterministic(true)` gives 1 answer in 8 runs and costs 5 % of the prompt speed | #33941, #35259 | done by others: #35259 has the same repair. The order of the rows goes with 2.2 |
 | 1.7 | recorded graphs: found by all nodes, row buffers, changed layouts | `040eb8359` `8e09d4470` `bd70d5f36` `d00531512` | `test-graph-replay`; speed with changing batch sizes | #34643 | todo |
 | 1.8 | layout of a weight for its other readers | `64006950a` `77d3a2d49` | 59 of 232 cases of `test-graph-replay` fail on upstream, also without recorded graphs. No effect on normal use found: the expert cache gives right text | #34070, #35569 | todo |
 
