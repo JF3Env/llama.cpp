@@ -74,6 +74,10 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
     kpool_keys_bufs(no_alloc) {
     mem_idx_stale.fill(POS_CLEAN);
 
+    if (mem_idx) {
+        mem_idx->set_n_pad_from(*get_mem_attn());
+    }
+
     if (mem_idx && get_kpool() > 0) {
         kpool_keys_init();
     }

@@ -210,6 +210,9 @@ public:
     // all graphs see the whole cache, so they keep their shape while it fills
     void set_n_kv_full(bool full);
 
+    // for two caches that must always show the same number of cells
+    void set_n_pad_from(const llama_kv_cache & other);
+
     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
     // the ubatch splits into n_slices groups of tokens with one sequence each
     // if it cannot (f.ex. interleaved or coupled sequences), it is a single slice over the cells of all its sequences

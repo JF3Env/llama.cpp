@@ -1458,6 +1458,10 @@ void llama_kv_cache::set_n_kv_full(bool full) {
     n_kv_full = full;
 }
 
+void llama_kv_cache::set_n_pad_from(const llama_kv_cache & other) {
+    n_pad = other.n_pad;
+}
+
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     if (n_kv_full) {
         return get_size();
