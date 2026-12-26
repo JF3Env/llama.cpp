@@ -143,7 +143,9 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     const ggml_tensor * sinks = dst->src[4];
     const bool bias_indexed = ggml_flash_attn_ext_bias_is_indexed(dst);
 
-    if (ggml_sycl_flash_attn_ext_few_supported(device, dst)) {
+    // no kernel computes row lists of an F16 cache for large batches, and the context asks only once, with one token
+    const bool only_few = dst->src[5] != nullptr && K->type == GGML_TYPE_F16;
+    if (!only_few && ggml_sycl_flash_attn_ext_few_supported(device, dst)) {
         return BEST_FATTN_KERNEL_FEW;
     }
 
