@@ -208,8 +208,8 @@ bool ggml_sycl_internal_top_k_rows_supported(const ggml_tensor * op) {
         return false;
     }
     const int n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
-    const int n_blk   = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 2);
-    return n_group >= 1 && n_group <= 32 && n_blk >= 1 && (op->src[2] == nullptr || op->src[2]->ne[0] == n_blk);
+    const int n_blk   = op->src[2] ? op->src[2]->ne[0] : ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 2);
+    return n_group >= 1 && n_group <= 32 && n_blk >= 1;
 }
 
 template <typename T, bool DUAL, bool USE_SLM>
@@ -538,7 +538,7 @@ static void top_k_rows_grouped_sycl(ggml_backend_sycl_context & ctx, ggml_tensor
     int32_t       * dst_i_d  = DUAL ? static_cast<int32_t *>(dst_i32->data) : nullptr;
 
     const int64_t n_top   = top_k->ne[0];
-    const int64_t n_blk   = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 2);
+    const int64_t n_blk   = blocks ? blocks->ne[0] : ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 2);
     const int64_t n_extra = extra  ? extra->ne[0]  : 0;
 
     const size_t si = sizeof(int32_t);
@@ -623,7 +623,7 @@ static void top_k_rows_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * dst, 
     const int64_t ne2     = top_k->ne[2];
     const int64_t n_top   = top_k->ne[0];
     const int64_t n_pick  = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
-    const int64_t n_blk   = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 2);
+    const int64_t n_blk   = blocks ? blocks->ne[0] : ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 2);
     const int64_t n_extra = extra  ? extra->ne[0]  : 0;
 
     GGML_ASSERT(dst->nb[0] == sizeof(T));

@@ -82,6 +82,10 @@ extern int g_ggml_sycl_moe_tiles;
 extern std::atomic<uint64_t> g_ggml_sycl_layout_changes; // of weights, in place: launches recorded before read the old layout
 extern int g_ggml_sycl_dense_fp32;
 extern int g_ggml_sycl_output_search;
+extern int g_ggml_sycl_dense_esimd_max_cols;
+extern int64_t g_ggml_sycl_dense_esimd_min_weights;
+extern int g_ggml_sycl_dense_esimd_gm;
+extern int g_ggml_sycl_dense_esimd_kranges;
 extern int g_ggml_sycl_mmvq_wide;
 extern int g_ggml_sycl_enable_xmx_esimd;
 extern int g_ggml_sycl_xmx_max_cols;
@@ -307,10 +311,11 @@ static inline bool ggml_sycl_xmx_supports_type(ggml_type type) {
     }
 }
 
-// the DPAS shapes and 2D block loads used by the XMX kernel are those of Xe2
+// the DPAS shapes and 2D block loads used by the XMX kernel are those of Xe2/Xe3
 static inline bool ggml_sycl_xmx_supports_arch(gpu_arch arch) {
     return arch == gpu_arch::intel_gpu_bmg_g21 || arch == gpu_arch::intel_gpu_bmg_g31 ||
-           arch == gpu_arch::intel_gpu_lnl_m;
+           arch == gpu_arch::intel_gpu_lnl_m   || arch == gpu_arch::intel_gpu_ptl_h   ||
+           arch == gpu_arch::intel_gpu_ptl_u   || arch == gpu_arch::intel_gpu_wcl;
 }
 
 // fewest columns for which the XMX kernel is faster than the other kernels
