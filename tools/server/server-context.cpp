@@ -496,6 +496,25 @@ struct server_slot {
 
     common_sampler_ptr smpl;
 
+    // selects the best tokens of each output on the device, so that smpl does not need all logits
+    // it stays over the requests that need as many tokens, for another sampler the context builds its graphs again
+    llama_sampler_ptr smpl_best;
+    int32_t           n_best = 0;
+
+    void set_n_best(int32_t n) {
+        if (n == n_best) {
+            return;
+        }
+        llama_set_sampler(ctx_tgt, id, nullptr);
+        smpl_best.reset();
+        if (n > 0) {
+            smpl_best.reset(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+            llama_sampler_chain_add(smpl_best.get(), n == 1 ? llama_sampler_init_greedy() : llama_sampler_init_top_k(n));
+            llama_set_sampler(ctx_tgt, id, smpl_best.get());
+        }
+        n_best = n;
+    }
+
     llama_token sampled; // in speculative mode, this is the last accepted token
 
     // for TTS models, this is the embd generated from prev step, decode this to generate next hidden state
@@ -563,7 +582,9 @@ struct server_slot {
 
         n_predict_max = -1;
 
-        llama_set_sampler(ctx_tgt, id, nullptr);
+        if (!smpl_best) {
+            llama_set_sampler(ctx_tgt, id, nullptr);
+        }
 
         // clear alora start
         alora_invocation_start = -1;
@@ -591,7 +612,20 @@ struct server_slot {
 
         int n_text = 0;
 
-        for (int i = 0; i < (int) prompt.tokens.size(); i++) {
+        int i_start = 0;
+        const auto & sp = task->params.sampling;
+        if (sp.grammar.empty() && sp.dry_multiplier == 0.0f && sp.adaptive_target < 0.0f) {
+            const int32_t keep = std::max({64, sp.n_prev, sp.penalty_last_n});
+            int32_t seen = 0;
+            for (int i = (int) prompt.tokens.size() - 1; i >= 0; --i) {
+                if (prompt.tokens[i] != LLAMA_TOKEN_NULL && ++seen >= keep) {
+                    i_start = i;
+                    break;
+                }
+            }
+        }
+
+        for (int i = i_start; i < (int) prompt.tokens.size(); i++) {
             const llama_token id = prompt.tokens[i];
 
             if (id != LLAMA_TOKEN_NULL) {
@@ -706,6 +740,15 @@ struct server_slot {
         }
 
         generated_token_probs.push_back(token);
+    }
+
+    const llama_tokens & get_spec_prompt() {
+        if (!prompt.tokens.has_mtmd) {
+            return prompt.tokens.get_tokens();
+        }
+
+        spec_prompt = prompt.tokens.get_text_tokens();
+        return spec_prompt;
     }
 
     int get_n_draft_max() const {
@@ -1180,6 +1223,8 @@ private:
 
     llama_context * ctx_tgt = nullptr;
 
+    bool logits_on_demand = false; // see llama_set_logits_on_demand()
+
     server_batch batch;
 
     llama_model   * model_dft = nullptr;
@@ -1190,6 +1235,14 @@ private:
     common_context_seq_rm_type ctx_tgt_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+
+    // true if one of the contexts cannot take back n_draft tokens, then both go back to the checkpoint
+    bool needs_spec_ckpt(size_t n_draft) const {
+        const auto needs_ckpt = [&](const llama_context * ctx, common_context_seq_rm_type type) {
+            return type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL || (type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx));
+        };
+        return needs_ckpt(ctx_tgt, ctx_tgt_seq_rm_type) || (ctx_dft != nullptr && needs_ckpt(ctx_dft, ctx_dft_seq_rm_type));
+    }
 
     // a new task can wait for a busy slot with the same prompt prefix and copy it, see find_donor()
     bool can_share_prompt = false;
@@ -1448,6 +1501,8 @@ private:
             SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
             return false;
         }
+
+        logits_on_demand = llama_set_logits_on_demand(ctx_tgt, true);
 
         vocab = llama_model_get_vocab(model_tgt);
 
@@ -2342,9 +2397,10 @@ private:
 
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
+                slot.set_n_best(0);
                 llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
             } else {
-                llama_set_sampler(ctx_tgt, slot.id, nullptr);
+                slot.set_n_best(task.type != SERVER_TASK_TYPE_TTS ? common_sampler_n_best(slot.smpl.get(), logits_on_demand) : 0);
             }
 
             SLT_TRC(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());
@@ -2358,6 +2414,7 @@ private:
             }
         } else {
             slot.smpl.reset();
+            slot.set_n_best(0);
         }
 
         // the per-request limit takes priority over the global one
@@ -4110,7 +4167,7 @@ private:
                 slot.prompt.checkpoints = std::move(slot.preempt_checkpoints);
 
                 if (slot.state == SLOT_STATE_GENERATING && slot.can_speculate()) {
-                    common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+                    common_speculative_begin(spec.get(), slot.id, slot.get_spec_prompt());
                 }
 
                 // to prevent starvation, requests that waited while a request was paused can start again
@@ -4245,16 +4302,14 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
-
                         const bool spec_reject = slot.use_spec_rejection();
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting = */ true,
-                            /* .n_max    = */ n_draft_max,
+                            /* .n_max    = */ ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ? std::min(n_draft_max, (int) llama_n_rs_seq(ctx_tgt)) : n_draft_max,
                             /* .pos0     = */ slot.prompt.tokens.pos_next(),
                             /* .id_last  = */ slot.sampled,
-                            /* .prompt   = */ &slot.spec_prompt,
+                            /* .prompt   = */ &slot.get_spec_prompt(),
                             /* .result   = */ &slot.spec_draft,
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
@@ -4295,9 +4350,7 @@ private:
             }
 
             if (!draft.empty()) {
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                   (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt));
+                const bool use_ckpt_tgt = needs_spec_ckpt(draft.size());
 
                 const bool use_ckpt_dft =
                    (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft));
@@ -5316,7 +5369,7 @@ private:
                 slot.state = SLOT_STATE_GENERATING;
 
                 if (slot.can_speculate()) {
-                    common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+                    common_speculative_begin(spec.get(), slot.id, slot.get_spec_prompt());
                 }
             } else if (slot.state != SLOT_STATE_GENERATING) {
                 return;
@@ -5390,7 +5443,8 @@ private:
 
             // verify and try to accept the draft
             {
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                const bool use_ckpt_tgt = needs_spec_ckpt(n_draft);
+                common_sampler_ptr smpl_save(use_ckpt_tgt ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
@@ -5416,11 +5470,6 @@ private:
                 GGML_ASSERT(accepted.size() >= 1);
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
-
-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
 
                 // check for partial draft acceptance
                 if (n_rollback > 0) {

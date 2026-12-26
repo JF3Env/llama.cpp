@@ -86,6 +86,9 @@ struct llama_context {
     float * get_logits();
     float * get_logits_ith(int32_t i);
 
+    // also the logits that only a backend sampler has read, see llama_set_logits_on_demand()
+    const float * get_all_logits_ith(int32_t i);
+
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
     float * get_embeddings_seq(llama_seq_id seq_id);
@@ -128,6 +131,7 @@ struct llama_context {
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_dev(bool value);
     bool set_embeddings_layer_inp_attn(bool value);
+    bool set_logits_on_demand(bool value);
 
     // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
     bool supports_embd_row() const;
@@ -301,6 +305,7 @@ public:
 
 private:
     llm_graph_result * get_gf_res_prev();
+    ggml_backend_sched_t get_active_sched() const { return sched_active ? sched_active : sched.get(); }
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
@@ -373,6 +378,12 @@ private:
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
+
+    // the input of the output layer (2-dimensional array: [n_outputs][n_embd]), see llama_set_logits_on_demand()
+    buffer_view<float> logits_inp = {nullptr, 0};
+
+    // whether an output has all its logits in the buffer above
+    std::vector<uint8_t> logits_done;
 
     // embeddings output (2-dimensional array: [n_outputs][n_embd])
     // populated only when pooling_type == LLAMA_POOLING_TYPE_NONE
@@ -469,6 +480,9 @@ private:
     int32_t n_reallocs_diff = 0;
 
     ggml_backend_t backend_cpu = nullptr;
+    ggml_backend_t cached_tp_backend_cpu = nullptr;
+    decltype(ggml_backend_cpu_set_threadpool) * set_threadpool_fn = nullptr;
+    decltype(ggml_threadpool_pause) *           pause_fn          = nullptr;
     std::vector<ggml_backend_ptr> backends;
 
     // training
@@ -492,6 +506,25 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // The graphs of small batches. Each one has its own scheduler, so it can run again without a new build after other graphs were built.
+    struct decode_graph {
+        llm_graph_result_ptr   res;
+        ggml_backend_sched_ptr sched;
+        bool                   active    = false;
+        int64_t                last_used = 0;
+    };
+    static constexpr uint32_t MAX_DECODE_GRAPH_TOKENS = 8;
+    static constexpr size_t   MAX_DECODE_GRAPHS       = 32;
+    std::vector<decode_graph> decode_graphs;
+    int64_t                   n_decode_graph_uses = 0;
+
+    // the graph that fits, or else a place for a new one
+    decode_graph & get_decode_graph(const llm_graph_params & gparams);
+
+    void reset_decode_graphs();
+
+    ggml_backend_sched * sched_active = nullptr;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
@@ -523,6 +556,19 @@ private:
     bool ev_h_nextn_written_recorded = false;
     bool ev_h_nextn_read_recorded    = false;
 
+    // the output layer alone, for the logits of one output, see llama_set_logits_on_demand()
+    struct output_layer_info {
+        ggml_context_ptr        ctx;
+        ggml_backend_buffer_ptr buf;
+        ggml_backend_t          backend = nullptr;
+        ggml_cgraph *           gf      = nullptr;
+        ggml_tensor *           inp     = nullptr; // [n_embd]
+        ggml_tensor *           logits  = nullptr; // [n_vocab]
+    };
+    output_layer_info output_layer;
+
+    bool output_layer_init();
+
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
 
@@ -533,6 +579,10 @@ private:
 
     // true after the prism.hadamard coverage check passes on a reserved graph
     bool hadamard_verified = false;
+
+    std::vector<float> draft_logits_buf;
+    std::vector<std::pair<int64_t, int64_t>> draft_raw_logits_ranges;
+    std::vector<std::pair<int64_t, int64_t>> draft_remap_ranges;
 
     // perf
     mutable int64_t t_start_us  = 0;

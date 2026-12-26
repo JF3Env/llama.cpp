@@ -479,7 +479,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_qkv_bias        ("blk\\.\\d*\\.attn_qkv.bias");
     static const std::regex pattern_qk_norm         ("blk\\.\\d*\\.attn_(q|k)_norm\\.weight");
     static const std::regex pattern_kv_cache        ("cache_(k|v)_l\\d*");
-    static const std::regex pattern_idx_cache       ("cache_idx_(k|v)_l\\d*");
+    static const std::regex pattern_idx_cache       ("cache_idx_(k|v|pool)_l\\d*");
     static const std::regex pattern_dsv4_state      ("dsv4_(csa|hca|lid)_state_(kv|score)_l\\d*");
     static const std::regex pattern_attn_sinks      ("blk\\.\\d*\\.attn_sinks.weight");
     static const std::regex pattern_attn_gate_bias  ("blk\\.\\d*\\.attn_gate\\.bias");
@@ -1491,8 +1491,7 @@ struct llama_model::impl {
     std::vector<std::string> mapping_paths;
 
     // objects representing data potentially being locked in memory
-    llama_mlocks mlock_bufs;
-    llama_mlocks mlock_mmaps;
+    llama_mlocks mlocks;
 
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
@@ -1984,10 +1983,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         return {dev, &pimpl->gpu_buft_list.at(dev)};
     };
 
-    // assign the input layer
-    // there is very little benefit to offloading the input layer, so always keep it on the CPU
-    pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
-
     // assign the repeating layers to the devices according to the splits
     pimpl->dev_layer.resize(hparams.n_layer_all);
     for (int il = 0; il < n_layer_all; ++il) {
@@ -1996,6 +1991,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // assign the output layer
     pimpl->dev_output = get_layer_buft_list(n_layer_all);
+
+    // assign the input layer
+    // the CPU is fast enough for it, but with all the other layers offloaded this would be the only part of the graph on the CPU
+    pimpl->dev_input = act_gpu_layers > n_layer_all ? pimpl->dev_layer[0] : llama_model::impl::layer_dev { cpu_dev, &pimpl->cpu_buft_list };
 
     const auto TENSOR_NOT_REQUIRED = llama_model_loader::TENSOR_NOT_REQUIRED;
 
@@ -2067,7 +2066,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ggml_backend_dev_memory(cpu_dev, &free, &total);
         prefetch = !has_host_exps && (total == 0 || ml.n_bytes - ml.lazy.n_bytes() <= total);
     }
-    ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    ml.init_mappings(prefetch);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
@@ -2078,6 +2077,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // reserve hint: each context creates one buffer per file, or more when its tensors are spread
     //     across disjoint ranges of a file (see get_mapping_ranges)
     pimpl->ctxs_bufs.reserve(ml.ctx_map.size() * ml.files.size());
+
+    auto lock_memory = [&](void * addr, size_t size) {
+        pimpl->mlocks.emplace_back(new llama_mlock);
+        pimpl->mlocks.back()->init   (addr);
+        pimpl->mlocks.back()->grow_to(size);
+    };
 
     for (auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
         ggml_backend_buffer_type_t buft = ctx_key.buft;
@@ -2130,6 +2135,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                         throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
                     }
                     bufs.emplace_back(buf);
+
+                    // locking a lazy tensor would fault all of it in, which is what lazy avoids
+                    if (use_mlock && !ctx_key.lazy) {
+                        lock_memory((char *) addr + range.first, range.last - range.first);
+                    }
                 }
             }
         } else {
@@ -2154,10 +2164,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     }
                 }
                 for (ggml_backend_buffer_t lock_buf : lock_bufs) {
-                    pimpl->mlock_bufs.emplace_back(new llama_mlock);
-                    auto & mlock_buf = pimpl->mlock_bufs.back();
-                    mlock_buf->init   (ggml_backend_buffer_get_base(lock_buf));
-                    mlock_buf->grow_to(ggml_backend_buffer_get_size(lock_buf));
+                    lock_memory(ggml_backend_buffer_get_base(lock_buf), ggml_backend_buffer_get_size(lock_buf));
                 }
             }
             bufs.emplace_back(buf);
@@ -2217,7 +2224,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // load tensor data
     for (auto & [ctx, bufs] : ctx_bufs) {
-        if (!ml.load_all_data(ctx, bufs, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
+        if (!ml.load_all_data(ctx, bufs, params.progress_callback, params.progress_callback_user_data)) {
             return false;
         }
     }
@@ -2231,6 +2238,106 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     if (per_layer_tok_embd_s) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
+    }
+
+    int32_t spec_draft_vocab = 0;
+    if (params.kv_overrides != nullptr) {
+        for (const auto * p = params.kv_overrides; p->key[0] != 0; ++p) {
+            if (std::strcmp(p->key, "__spec_draft_vocab") == 0 && p->tag == LLAMA_KV_OVERRIDE_TYPE_INT) {
+                spec_draft_vocab = (int32_t) p->val_i64;
+                break;
+            }
+        }
+    }
+
+    if (spec_draft_vocab > 0 && arch != LLM_ARCH_DFLASH &&
+        output != nullptr && output->buffer != nullptr && ggml_is_contiguous(output) &&
+        output->ne[1] > spec_draft_vocab && output_b == nullptr) {
+        const int64_t n_vocab = output->ne[1];
+        const int64_t n_embd_out = output->ne[0];
+        const int32_t v_draft = spec_draft_vocab;
+
+        output_draft_map.clear();
+        output_draft_map.reserve(v_draft);
+        auto add_range = [&](int64_t beg, int64_t count) {
+            const int64_t end = std::min(n_vocab, beg + count);
+            for (int64_t r = std::max<int64_t>(0, beg); r < end && (int32_t) output_draft_map.size() < v_draft; ++r) {
+                output_draft_map.push_back((int32_t) r);
+            }
+        };
+
+        if (v_draft == 32768 && n_vocab >= 248077) {
+            add_range(0, 24576);
+            add_range(95726, 6144);
+            add_range(151643, 2015);
+            add_range(248044, 33);
+        } else if (v_draft == 65536 && n_vocab >= 248077) {
+            add_range(0, 45056);
+            add_range(95726, 16384);
+            add_range(151643, 4063);
+            add_range(248044, 33);
+        } else {
+            add_range(0, v_draft);
+        }
+
+        if ((int32_t) output_draft_map.size() == v_draft) {
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(output->buffer);
+            if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
+                if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    buft = ggml_backend_dev_buffer_type(dev);
+                }
+            }
+            ggml_init_params init_p = {
+                /*.mem_size   =*/ 2 * ggml_tensor_overhead(),
+                /*.mem_buffer =*/ NULL,
+                /*.no_alloc   =*/ true,
+            };
+            ggml_context_ptr ctx_draft { ggml_init(init_p) };
+            if (!ctx_draft) {
+                throw std::runtime_error("failed to create output_draft context");
+            }
+            output_draft = ggml_new_tensor_2d(ctx_draft.get(), output->type, n_embd_out, v_draft);
+            ggml_set_name(output_draft, "output_draft.weight");
+            output_draft_map_dev = ggml_new_tensor_2d(ctx_draft.get(), GGML_TYPE_I32, 1, v_draft);
+            ggml_set_name(output_draft_map_dev, "output_draft.map");
+            ggml_backend_buffer_ptr buf_draft { ggml_backend_alloc_ctx_tensors_from_buft(ctx_draft.get(), buft) };
+            if (!buf_draft) {
+                throw std::runtime_error("unable to allocate output_draft buffer");
+            }
+            ggml_backend_buffer_set_usage(buf_draft.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+            const size_t row_bytes = ggml_row_size(output->type, n_embd_out);
+            std::vector<uint8_t> staged((size_t) v_draft * row_bytes);
+            size_t dst_off = 0;
+            int32_t i = 0;
+            while (i < v_draft) {
+                int32_t run_end = i + 1;
+                while (run_end < v_draft && output_draft_map[run_end] == output_draft_map[run_end - 1] + 1) {
+                    ++run_end;
+                }
+                const size_t run_rows = (size_t) (run_end - i);
+                ggml_backend_tensor_get(output, staged.data() + dst_off, (size_t) output_draft_map[i] * row_bytes, run_rows * row_bytes);
+                dst_off += run_rows * row_bytes;
+                i = run_end;
+            }
+            ggml_backend_tensor_set(output_draft, staged.data(), 0, staged.size());
+            ggml_backend_tensor_set(output_draft_map_dev, output_draft_map.data(), 0, (size_t) v_draft * sizeof(int32_t));
+
+            std::vector<ggml_backend_buffer_ptr> buffers;
+            buffers.emplace_back(std::move(buf_draft));
+            pimpl->ctxs_bufs.emplace_back(std::move(ctx_draft), std::move(buffers));
+
+            LLAMA_LOG_INFO("%s: built FR-Spec output_draft [%lld, %d] (%s, %.2f MiB)\n",
+                __func__, (long long) n_embd_out, v_draft, ggml_type_name(output->type),
+                (double) staged.size() / (1024.0 * 1024.0));
+        } else {
+            output_draft_map.clear();
+        }
+    } else if (spec_draft_vocab > 0) {
+        LLAMA_LOG_WARN("%s: skipped FR-Spec output_draft (spec_draft_vocab=%d load_mtp=%d ml_mtp=%d nextn=%u out=%p out_b=%p ne1=%lld)\n",
+            __func__, spec_draft_vocab, (int) params.load_mtp, (int) ml.load_mtp,
+            hparams.n_layer_nextn, (const void *) output, (const void *) output_b,
+            output ? (long long) output->ne[1] : -1LL);
     }
 
     load_tensors_hadamard();
@@ -2986,6 +3093,29 @@ static bool buft_supported(ggml_backend_buffer_type_t buft, ggml_backend_dev_t d
     return op_supported;
 }
 
+static bool gdn_f16_state_supported(ggml_backend_dev_t dev, int64_t S_v) {
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead()*8,
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+
+    ggml_context_ptr ctx { ggml_init(params) };
+    if (!ctx) {
+        throw std::runtime_error(format("failed to create ggml context"));
+    }
+
+    ggml_tensor * q     = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, S_v, 1, 1, 1);
+    ggml_tensor * k     = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, S_v, 1, 1, 1);
+    ggml_tensor * v     = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, S_v, 1, 1, 1);
+    ggml_tensor * g     = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, 1, 1, 1, 1);
+    ggml_tensor * beta  = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, 1, 1, 1, 1);
+    ggml_tensor * state = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, S_v, S_v, 1, 1);
+    ggml_tensor * op    = ggml_gated_delta_net_ext(ctx.get(), q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
+
+    return ggml_backend_dev_supports_op(dev, op);
+}
+
 template<typename F>
 static ggml_backend_buffer_type_t select_buft(const buft_list_t & buft_list, const F & fn) {
     for (const auto & cur : buft_list) {
@@ -3129,6 +3259,21 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
         return create_memory_attn(params, cparams, layers);
     }
 
+    // Gated DeltaNet defaults to F32 recurrent state for 400k lossless accuracy;
+    // LLAMA_GDN_STATE_TYPE=f16 opts into F16 state when VRAM is tight.
+    ggml_type gdn_state_type = GGML_TYPE_F32;
+    if (cparams.offload_kqv &&
+        (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 ||
+         arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP)) {
+        const char * env_st = std::getenv("LLAMA_GDN_STATE_TYPE");
+        gdn_state_type = env_st && std::strcmp(env_st, "f16") == 0 ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        for (uint32_t il = 0; il < hparams.n_layer() && gdn_state_type == GGML_TYPE_F16; ++il) {
+            if (hparams.is_recr(il) && !gdn_f16_state_supported(dev_layer(il), hparams.ssm_d_state)) {
+                gdn_state_type = GGML_TYPE_F32;
+            }
+        }
+    }
+
     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
         // Use hybrid-iswa for hybrid models with SWA
         return new llama_memory_hybrid_iswa(
@@ -3141,7 +3286,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             /* attn_kv_size      */ cparams.n_ctx_seq,
             /* attn_n_ubatch     */ cparams.n_ubatch,
             /* recurrent_type_r  */ GGML_TYPE_F32,
-            /* recurrent_type_s  */ GGML_TYPE_F32,
+            /* recurrent_type_s  */ gdn_state_type,
             /* recurrent_rs_size */ std::max((uint32_t) 1, cparams.n_seq_max),
             /* n_seq_max         */ cparams.n_seq_max,
             /* n_rs_seq          */ cparams.n_rs_seq,
@@ -3170,7 +3315,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             /* attn_n_swa        */ hparams.n_swa,
             /* attn_swa_type     */ hparams.swa_type,
             /* recurrent_type_k  */ GGML_TYPE_F32,
-            /* recurrent_type_v  */ GGML_TYPE_F32,
+            /* recurrent_type_v  */ gdn_state_type,
             /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),
             /* n_seq_max         */ cparams.n_seq_max,
             /* n_rs_seq          */ cparams.n_rs_seq,
@@ -3194,7 +3339,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
         /* attn_n_swa        */ hparams.n_swa,
         /* attn_swa_type     */ hparams.swa_type,
         /* recurrent_type_k  */ GGML_TYPE_F32,
-        /* recurrent_type_v  */ GGML_TYPE_F32,
+        /* recurrent_type_v  */ gdn_state_type,
         /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),
         /* n_seq_max         */ cparams.n_seq_max,
         /* n_rs_seq          */ cparams.n_rs_seq,

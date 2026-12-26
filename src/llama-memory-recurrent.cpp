@@ -130,9 +130,9 @@ llama_memory_recurrent::llama_memory_recurrent(
                 n_v = (int64_t) hparams.ssm_d_state*hparams.ssm_n_group;
             }
             const int64_t n_gb = kda ? n_k : (int64_t) hparams.ssm_dt_rank;
-            ggml_tensor * spk  = ggml_new_tensor_2d(ctx, type_s, n_k*n_pend_gdn, mem_size);
-            ggml_tensor * spv  = ggml_new_tensor_2d(ctx, type_s, n_v*n_pend_gdn, mem_size);
-            ggml_tensor * spgb = ggml_new_tensor_2d(ctx, type_s, n_gb*2*n_pend_gdn, mem_size);
+            ggml_tensor * spk  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_k*n_pend_gdn, mem_size);
+            ggml_tensor * spv  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_v*n_pend_gdn, mem_size);
+            ggml_tensor * spgb = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_gb*2*n_pend_gdn, mem_size);
             ggml_format_name(spk,  "cache_spk_l%d",  i);
             ggml_format_name(spv,  "cache_spv_l%d",  i);
             ggml_format_name(spgb, "cache_spgb_l%d", i);

@@ -1771,6 +1771,11 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
     if (spec_mtp) {
         cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
     }
+    if (has_draft && std::find(params.speculative.types.begin(), params.speculative.types.end(),
+            COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) != params.speculative.types.end()) {
+        const uint32_t max_dft_out = std::max<uint32_t>(16u, (uint32_t) (std::max(1, params.speculative.draft.n_max) + 1) * std::max<uint32_t>(1u, cparams_dft.n_seq_max));
+        cparams_dft.n_outputs_max = std::min(cparams_dft.n_batch, std::max<uint32_t>(max_dft_out, 32u));
+    }
     cparams_dft.n_rs_seq = 0;
 
     const common_fit_extra_model extra = {
@@ -2208,6 +2213,61 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
     llama_set_adapters_lora(ctx, loras.data(), loras.size(), scales.data());
 }
 
+#if defined(__linux__)
+// cudaHostRegister fails on read-only mmap memory on Linux, and the MoE cache needs pinned experts.
+// With the MoE cache and enough RAM, the --cpu-moe experts go to the pinned host buffer of a GPU; other CPU tensors stay mmap'd.
+static void common_pin_cpu_moe_experts(common_params & params) {
+    if (params.moe_cache_size <= 0 || params.load_mode != LLAMA_LOAD_MODE_AUTO || params.no_host) {
+        return;
+    }
+
+    ggml_backend_buffer_type_t host_buft = nullptr;
+    auto try_dev = [&](ggml_backend_dev_t dev) {
+        if (host_buft == nullptr && dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            host_buft = ggml_backend_dev_host_buffer_type(dev);
+        }
+    };
+    if (params.devices.empty()) {
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            try_dev(ggml_backend_dev_get(i));
+        }
+    } else {
+        for (auto * dev : params.devices) {
+            try_dev(dev);
+        }
+    }
+    if (host_buft == nullptr) {
+        return;
+    }
+
+    // the model takes at most half of the RAM and leaves a margin of the available RAM free
+    size_t ram_free  = 0;
+    size_t ram_total = 0;
+    ggml_backend_dev_memory(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), &ram_free, &ram_total);
+    const size_t margin    = 4ull << 30;
+    const size_t ram_avail = llama_get_memory_available();
+    if (ram_total / 2 <= margin || ram_avail <= margin) {
+        return;
+    }
+    std::error_code ec;
+    const uintmax_t model_size = params.model.path.empty() ? 0 : std::filesystem::file_size(params.model.path, ec);
+    if (ec || model_size == 0 || model_size > std::min(ram_total / 2, ram_avail - margin)) {
+        return;
+    }
+
+    bool pinned = false;
+    for (auto & ov : params.tensor_buft_overrides) {
+        if (ov.pattern != nullptr && ov.buft == ggml_backend_cpu_buffer_type() && std::strcmp(ov.pattern, LLM_FFN_EXPS_REGEX) == 0) {
+            ov.buft = host_buft;
+            pinned  = true;
+        }
+    }
+    if (pinned) {
+        LOG_INF("%s: MoE cache: the experts use %s, the other CPU tensors stay mapped\n", __func__, ggml_backend_buft_name(host_buft));
+    }
+}
+#endif
+
 struct llama_model_params common_model_params_to_llama(common_params & params) {
     auto mparams = llama_model_default_params();
 
@@ -2225,7 +2285,21 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.use_extra_bufts = !params.no_extra_bufts;
     mparams.no_host         = params.no_host;
 
-    if (params.kv_overrides.empty()) {
+    thread_local std::vector<llama_model_kv_override> kv_overrides_with_draft;
+    if (params.speculative.draft.draft_vocab > 0) {
+        kv_overrides_with_draft.clear();
+        if (!params.kv_overrides.empty()) {
+            GGML_ASSERT(params.kv_overrides.back().key[0] == 0 && "KV overrides not terminated with empty key");
+            kv_overrides_with_draft.assign(params.kv_overrides.begin(), params.kv_overrides.end() - 1);
+        }
+        llama_model_kv_override ov = {};
+        std::snprintf(ov.key, sizeof(ov.key), "__spec_draft_vocab");
+        ov.tag     = LLAMA_KV_OVERRIDE_TYPE_INT;
+        ov.val_i64 = params.speculative.draft.draft_vocab;
+        kv_overrides_with_draft.push_back(ov);
+        kv_overrides_with_draft.push_back({});
+        mparams.kv_overrides = kv_overrides_with_draft.data();
+    } else if (params.kv_overrides.empty()) {
         mparams.kv_overrides = NULL;
     } else {
         GGML_ASSERT(params.kv_overrides.back().key[0] == 0 && "KV overrides not terminated with empty key");
@@ -2235,6 +2309,9 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     if (params.tensor_buft_overrides.empty()) {
         mparams.tensor_buft_overrides = NULL;
     } else {
+#if defined(__linux__)
+        common_pin_cpu_moe_experts(params);
+#endif
         GGML_ASSERT(params.tensor_buft_overrides.back().pattern == nullptr && "Tensor buffer overrides not terminated with empty pattern");
         mparams.tensor_buft_overrides = params.tensor_buft_overrides.data();
     }

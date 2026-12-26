@@ -48,10 +48,16 @@ struct llama_cparams {
     bool auto_fhc;
     bool fused_top_k_mask;   // use fused top-k sparse attention mask
     bool auto_ftkm;
+    bool fused_kpool_direct; // score the pooled keys of the only sequence in place, with the visible pools as a range
+    bool auto_fkpd;
     bool fused_conv_2d_dw;   // use the direct depthwise conv instead of im2col + mul_mat
     bool auto_fcdw;
     bool fused_out_prod;     // weighted sums as an outer product instead of a transposed copy and mul_mat
     bool auto_fop;
+    bool fused_dflash2_conv; // the local conv of the DFlash2 drafts as one op
+    bool auto_fdc;
+    bool fused_dflash2_selector; // the scores of their candidate pairs as one op
+    bool auto_fds;
     bool fused_kv_rows;      // flash attention over K/V row lists (ggml_flash_attn_ext_rows): per-sequence cells of a unified cache, k-pool selections
     bool auto_fkvr;
     bool no_perf;
@@ -71,6 +77,7 @@ struct llama_cparams {
     bool embeddings_layer_inp_dev;  // write enabled layer inputs to a device buffer instead of host
     bool embeddings_layer_inp_attn; // extract the input of the layer's attention instead of the layer input
     bool embeddings_nextn_dev;      // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
+    bool logits_on_demand;          // keep the input of the output layer if only backend samplers read the logits, see llama_set_logits_on_demand()
 
     enum llama_context_type ctx_type;
     enum llama_rope_scaling_type rope_scaling_type;

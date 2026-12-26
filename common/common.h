@@ -192,6 +192,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
+    COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX,   // self-speculative decoding with online suffix automaton (SAM)
     COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
 };
 
@@ -353,10 +354,13 @@ struct common_params_speculative_draft {
 
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
+    float p_path  = 0.0f; // minimum probability of the whole draft (DFlash-2)
 
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
+
+    int32_t draft_vocab = 0; // FR-Spec draft vocabulary size for standalone MTP head (0 = full vocab)
 
     common_params_model mparams;
 
@@ -400,6 +404,12 @@ struct common_params_speculative_ngram_cache {
     std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
 };
 
+struct common_params_speculative_ngram_suffix {
+    int32_t n_min   = 3;
+    int32_t n_max   = 15;
+    int32_t n_match = 64;
+};
+
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
 
@@ -415,6 +425,7 @@ struct common_params_speculative {
     common_params_speculative_ngram_map ngram_map_k4v;
 
     common_params_speculative_ngram_cache ngram_cache;
+    common_params_speculative_ngram_suffix ngram_suffix;
 
     bool has_dft() const {
         return !draft.mparams.empty();
@@ -424,17 +435,46 @@ struct common_params_speculative {
         return synth_len != -1.0 || !synth_rates.empty();
     }
 
-    uint32_t need_n_rs_seq() const {
-        bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
-            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
-        });
+    // LLAMA_SPEC_SUFFIX_EXT in [0, 16]: the max tokens of the suffix extension of model drafts, off by default.
+    // It helps repetitive text such as code edits; elsewhere it only makes the recurrent replay buffers larger.
+    static int32_t suffix_ext_max() {
+        static const int32_t val = [] {
+            const char * env = std::getenv("LLAMA_SPEC_SUFFIX_EXT");
+            if (env == nullptr) {
+                return 0;
+            }
+            const int v = std::atoi(env);
+            return v < 0 ? 0 : (v > 16 ? 16 : v);
+        }();
+        return val;
+    }
 
-        return needs_rs_seq ? draft.n_max : 0u;
+    uint32_t need_n_rs_seq() const {
+        uint32_t n_rs = 0;
+        const int32_t ext = !has_synth() ? suffix_ext_max() : 0;
+
+        for (const auto t : types) {
+            if (t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
+                t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
+                t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
+                t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
+                t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+                t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR) {
+                n_rs = std::max<uint32_t>(n_rs, (uint32_t) (std::max(0, draft.n_max) + ext));
+            } else if (t == COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX) {
+                n_rs = std::max<uint32_t>(n_rs, (uint32_t) std::max(0, ngram_suffix.n_max));
+            } else if (t == COMMON_SPECULATIVE_TYPE_NGRAM_MOD) {
+                n_rs = std::max<uint32_t>(n_rs, (uint32_t) std::max(0, ngram_mod.n_max));
+            } else if (t == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE) {
+                n_rs = std::max<uint32_t>(n_rs, std::min<uint32_t>(ngram_simple.size_m, 16));
+            } else if (t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K) {
+                n_rs = std::max<uint32_t>(n_rs, std::min<uint32_t>(ngram_map_k.size_m, 16));
+            } else if (t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V) {
+                n_rs = std::max<uint32_t>(n_rs, std::min<uint32_t>(ngram_map_k4v.size_m, 16));
+            }
+        }
+
+        return n_rs;
     }
 };
 
@@ -714,7 +754,7 @@ struct common_params {
     common_reasoning_format reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
     int enable_reasoning = -1; // -1 = auto, 0 = disable, 1 = enable
     bool prefill_assistant = true; // if true, any trailing assistant message will be prefilled into the response
-    bool chat_input_special = true; // if false, special tokens in user input are tokenized as plain text
+    bool chat_input_special = false; // if false, special tokens in user input are tokenized as plain text
     int sleep_idle_seconds = -1;   // if >0, server will sleep after this many seconds of idle time
 
     std::vector<std::string> api_keys;

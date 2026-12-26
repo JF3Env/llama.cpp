@@ -129,6 +129,9 @@ struct llama_memory_i {
     // status == LLAMA_MEMORY_STATUS_NO_UPDATE if there is nothing to update
     virtual llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) = 0;
 
+    // kv_rows: every attention of the graphs reads K and V through row lists, so a graph can see the whole cache at no cost
+    virtual void set_kv_rows(bool /*kv_rows*/) {}
+
     // getters
     virtual bool get_can_shift() const = 0;
 

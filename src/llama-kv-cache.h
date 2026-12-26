@@ -207,6 +207,12 @@ public:
 
     uint32_t get_n_kv(const slot_info & sinfo) const;
 
+    // all graphs see the whole cache, so they keep their shape while it fills
+    void set_n_kv_full(bool full);
+
+    // for two caches that must always show the same number of cells
+    void set_n_pad_from(const llama_kv_cache & other);
+
     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
     // the ubatch splits into n_slices groups of tokens with one sequence each
     // if it cannot (f.ex. interleaved or coupled sequences), it is a single slice over the cells of all its sequences
@@ -318,6 +324,10 @@ private:
     const uint32_t n_swa = 0;
 
     const bool is_indexer = false;
+
+    // a graph sees the used cells in steps of this many cells, or the whole cache
+    uint32_t n_pad     = 256;
+    bool     n_kv_full = false;
 
     // env: LLAMA_ATTN_ROT_DISABLE
     uint32_t n_rot_k = 0;

@@ -1770,7 +1770,7 @@ struct llama_model_dflash : public llama_model_base {
     static ggml_tensor * get_lm_head(const llm_graph_context & g, const llama_model & model);
 
     // DFlash2 local conv, run by the base layers of DFlash2 and LiliCorr drafts
-    static ggml_tensor * build_dflash2_conv(llm_graph_context & g, ggml_tensor * hidden, ggml_tensor * dynamic, ggml_tensor * base, int side);
+    static ggml_tensor * build_dflash2_conv(llm_graph_context & g, ggml_tensor * hidden, ggml_tensor * dynamic, ggml_tensor * base, int side, int il);
 
     // DSpark block input from mask_embd, run by the base layers and the Mistral Large 4 graph
     static ggml_tensor * build_dspark_inp_block(const llm_graph_context & g, const llama_model & model, ggml_tensor * inp_tokens);
@@ -3359,6 +3359,11 @@ struct llama_model_qwen4exp : public llama_model_base {
 
         // build_rs writes the state tensor in place, so one gather per cache tensor is reused
         std::map<ggml_tensor *, ggml_tensor *> rs_rows;
+        ggml_tensor *                          qsa_idx_weights = nullptr;
+
+        // the selection of all visible blocks and its row lists, the same ones for every QSA layer
+        ggml_tensor * qsa_all_sel  = nullptr;
+        ggml_tensor * qsa_all_rows = nullptr;
 
         // one conv history per cache tensor: delta-net and PLE each have their own
         ggml_tensor * build_conv_state_at(

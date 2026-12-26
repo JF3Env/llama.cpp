@@ -1640,6 +1640,9 @@ void llm_graph_result::reset() {
     t_sampled_probs.clear();
     t_sampled_logits.clear();
     t_candidates.clear();
+    t_sampled_2d   = nullptr;
+    t_top_k_ids    = nullptr;
+    t_top_k_logits = nullptr;
     t_sampling_all.clear();
     t_moe_ids.clear();
 
@@ -1667,6 +1670,23 @@ void llm_graph_result::reset() {
     gf = ggml_new_graph_custom(ctx_compute.get(), max_nodes, false);
 }
 
+bool llm_graph_needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_seq_id, llama_sampler *> & samplers) {
+    for (uint32_t i = 0; i < ubatch.n_tokens; i++) {
+        if (!ubatch.output[i]) {
+            continue;
+        }
+
+        // Check if the output token has at least one sequence without a backend sampler.
+        for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
+            llama_seq_id seq_id = ubatch.seq_id[i][j];
+            if (samplers.find(seq_id) == samplers.end()) {
+                return true;
+            }
+        }
+    }
+    return false; // all sequences use backend sampling
+}
+
 void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
     for (auto & input : inputs) {
         input->set_input(ubatch);
@@ -1674,7 +1694,9 @@ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
 }
 
 void llm_graph_result::set_outputs(const llm_graph_params & params) {
-    if (t_logits != nullptr) {
+    // if only the samplers of the graph read the logits, a backend can compute their result without all logits
+    raw_logits = t_logits != nullptr && params.needs_raw_logits();
+    if (raw_logits) {
         ggml_set_output(t_logits);
     }
     if (t_embd != nullptr) {
@@ -2409,7 +2431,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * gate_up_exps,
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
-               float   post_exp_norm_eps) const {
+               float   post_exp_norm_eps,
+         ggml_tensor * overlap) const {
     return build_moe_ffn(
         cur,
         gate_inp,  /* gate_inp_b  */ nullptr,
@@ -2429,7 +2452,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         /* gate_up_exps_b */ nullptr,
         selected_experts_in,
         post_exp_norm,
-        post_exp_norm_eps
+        post_exp_norm_eps,
+        overlap
     );
 }
 
@@ -2456,7 +2480,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * gate_up_exps_b,
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
-               float   post_exp_norm_eps) const {
+               float   post_exp_norm_eps,
+         ggml_tensor * overlap) const {
     const llm_arch arch = model.arch;
     const int64_t n_embd   = cur->ne[0];
     const int64_t n_tokens = cur->ne[1];
@@ -2790,7 +2815,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         moe_cache->build_experts(*this, cache, cur, selected_experts,
                 [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
                     return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
-                }, &build_experts);
+                }, &build_experts, overlap);
 
     if (down_exps_b) {
         experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);
@@ -4534,7 +4559,7 @@ ggml_tensor * llm_graph_context::build_rs(
 
     // the snapshot mode is fixed per context, so the graph shape is stable
     const bool from_cache = !gathered && !kv_state->get_rs_snapshots();
-    GGML_ASSERT(get_state_rows || !from_cache || s->type == GGML_TYPE_F32); // the states are read from the cache, the gather is F32
+    GGML_ASSERT(get_state_rows || !from_cache || s->type == GGML_TYPE_F32 || s->type == GGML_TYPE_F16 || s->type == GGML_TYPE_BF16); // the states are read from the cache
 
     // a custom getter reads the states of the ubatch straight from the cache, so the gather skips the first
     // state: it still holds the n_rs - n_seqs extra states and copies no state of a single sequence ubatch
@@ -4973,6 +4998,30 @@ void llm_graph_context::build_h_nextn_dev() const {
     res->add_input(std::move(inp));
 }
 
+// The k when the sequences of all rows use the same single sampler: 0 for greedy, k for top-k.
+// Returns -1 when the rows need a node each.
+static int32_t shared_top_k(
+        const std::map<llama_seq_id, llama_sampler *> & samplers,
+        const std::map<llama_seq_id, std::vector<uint32_t>> & sampling_rows) {
+    int32_t res = -1;
+
+    for (const auto & [seq_id, rows] : sampling_rows) {
+        const auto it = samplers.find(seq_id);
+        if (it == samplers.end() || llama_sampler_chain_n(it->second) != 1) {
+            return -1;
+        }
+        const llama_sampler * sampler = llama_sampler_chain_get(it->second, 0);
+
+        const int32_t k = llama_sampler_is_greedy(sampler) ? 0 : llama_sampler_get_top_k(sampler);
+        if (k < 0 || (res >= 0 && k != res)) {
+            return -1;
+        }
+        res = k;
+    }
+
+    return res;
+}
+
 void llm_graph_context::build_sampling() const {
     if (samplers.empty() || !res->t_logits) {
         return;
@@ -4999,6 +5048,30 @@ void llm_graph_context::build_sampling() const {
 
     // res->t_logits will contain logits for all tokens that want the logits calculated (logits=1 or output=1)
     GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
+
+    // one node for all rows when every row uses the same argmax or top-k
+    // the reserve marks fewer outputs than the logits have rows, so take the rows from the tensor
+    const int64_t n_logits = res->t_logits->ne[1];
+    const int32_t top_k    = shared_top_k(samplers, sampling_rows);
+    if (top_k == 0) {
+        res->t_sampled_2d = ggml_argmax(ctx0, res->t_logits);
+        ggml_set_name(res->t_sampled_2d, "greedy_argmax_2d");
+        ggml_build_forward_expand(gf, res->t_sampled_2d);
+        res->t_sampling_all.push_back(res->t_sampled_2d);
+        return;
+    }
+    if (top_k > 0 && top_k < res->t_logits->ne[0]) {
+        res->t_top_k_ids = ggml_top_k(ctx0, res->t_logits, top_k);
+        ggml_set_name(res->t_top_k_ids, "top_k_2d");
+        ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_logits);
+        res->t_top_k_logits = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, logits_rows, res->t_top_k_ids), top_k, n_logits);
+        ggml_set_name(res->t_top_k_logits, "top_k_rows_2d");
+        ggml_build_forward_expand(gf, res->t_top_k_ids);
+        ggml_build_forward_expand(gf, res->t_top_k_logits);
+        res->t_sampling_all.push_back(res->t_top_k_ids);
+        res->t_sampling_all.push_back(res->t_top_k_logits);
+        return;
+    }
 
     // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all
     ggml_tensor * logits_t = ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);

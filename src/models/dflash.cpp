@@ -348,6 +348,11 @@ ggml_tensor * llama_model_dflash::get_lm_head(const llm_graph_context & g, const
     GGML_ASSERT(g.cparams.ctx_other != nullptr);
     const auto * model_other = llama_get_model(g.cparams.ctx_other);
 
+    if (model.dflash_selector_hidden != nullptr && model_other->output_draft != nullptr &&
+        model_other->output_draft_map_dev != nullptr && model_other->vocab.n_tokens() == model.vocab.n_tokens()) {
+        return model_other->output_draft;
+    }
+
     GGML_ASSERT(model_other->output != nullptr && "DFlash draft requires the target model's output projection");
     return model_other->output;
 }
@@ -460,7 +465,10 @@ ggml_tensor * llama_model_dflash::graph_base::build_inject() {
         store_inject_kv(Kcur, Vcur, il);
     }
 
-    res->t_embd = inp_g;
+    // an output that nobody reads keeps a backend from fusing the projections
+    if (cparams.embeddings) {
+        res->t_embd = inp_g;
+    }
 
     ggml_build_forward_expand(gf, inp_g);
 
@@ -546,7 +554,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
         ggml_tensor * attn_dynamic = nullptr;
         if (layer.dflash_attn_conv_proj) {
             attn_dynamic = build_lora_mm(layer.dflash_attn_conv_proj, noise_norm);
-            noise_norm = build_dflash2_conv(*this, noise_norm, attn_dynamic, layer.dflash_attn_conv_base, 0);
+            noise_norm = build_dflash2_conv(*this, noise_norm, attn_dynamic, layer.dflash_attn_conv_base, 0, il);
             cb(noise_norm, "attn_conv_in", il);
         }
 
@@ -608,7 +616,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
         }
 
         if (attn_dynamic) {
-            cur = build_dflash2_conv(*this, cur, attn_dynamic, layer.dflash_attn_conv_base, 1);
+            cur = build_dflash2_conv(*this, cur, attn_dynamic, layer.dflash_attn_conv_base, 1, il);
             cb(cur, "attn_conv_out", il);
         }
 
@@ -626,7 +634,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
         ggml_tensor * ffn_dynamic = nullptr;
         if (layer.dflash_ffn_conv_proj) {
             ffn_dynamic = build_lora_mm(layer.dflash_ffn_conv_proj, cur);
-            cur = build_dflash2_conv(*this, cur, ffn_dynamic, layer.dflash_ffn_conv_base, 0);
+            cur = build_dflash2_conv(*this, cur, ffn_dynamic, layer.dflash_ffn_conv_base, 0, il);
             cb(cur, "ffn_conv_in", il);
         }
 
@@ -639,7 +647,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
         cb(cur, "ffn_out", il);
 
         if (ffn_dynamic) {
-            cur = build_dflash2_conv(*this, cur, ffn_dynamic, layer.dflash_ffn_conv_base, 1);
+            cur = build_dflash2_conv(*this, cur, ffn_dynamic, layer.dflash_ffn_conv_base, 1, il);
             cb(cur, "ffn_conv_out", il);
         }
 
@@ -677,7 +685,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     // DFlash2 feeds these logits to the selector, so they need the target's output
     // transforms; DFlash1 and DSpark read them through the sampler instead
     if (model.dflash_selector_hidden) {
-        if (hparams.f_logit_scale != 0.0f) {
+        if (hparams.f_logit_scale != 0.0f && hparams.f_logit_scale != 1.0f) {
             cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);
         }
         if (hparams.f_final_logit_softcapping > 0.0f && !hparams.dflash_softcap_post) {

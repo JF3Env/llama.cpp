@@ -55,8 +55,11 @@ enum llm_fused_op {
     LLM_FUSED_OP_DSV4_HC_COMB,
     LLM_FUSED_OP_DSV4_HC_POST,
     LLM_FUSED_OP_TOP_K_MASK,
+    LLM_FUSED_OP_KPOOL_DIRECT,
     LLM_FUSED_OP_CONV_2D_DW,
     LLM_FUSED_OP_OUT_PROD,
+    LLM_FUSED_OP_DFLASH2_CONV,
+    LLM_FUSED_OP_DFLASH2_SELECTOR,
 };
 
 enum llm_ffn_op_type : int {
@@ -886,6 +889,9 @@ using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor
 
 class llm_graph_result;
 
+// true if an output row belongs to a sequence without a sampler, so the host needs its logits
+bool llm_graph_needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_seq_id, llama_sampler *> & samplers);
+
 struct llm_graph_params {
     const llama_model * model = nullptr;
 
@@ -932,6 +938,13 @@ struct llm_graph_params {
     llm_graph_cb cb;
 
     llm_graph_result * res;
+
+    // an encoder graph always returns its logits
+    // an adapter can change the output layer, then the logits cannot be computed on demand
+    bool needs_raw_logits() const {
+        return gtype == LLM_GRAPH_TYPE_ENCODER || llm_graph_needs_raw_logits(ubatch, samplers) ||
+            (cparams.logits_on_demand && loras && !loras->empty());
+    }
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
@@ -989,6 +1002,10 @@ struct llm_graph_params {
                     ubatch.seq_id[i][0] != other.ubatch.seq_id[i][0]) {
                     return false;
                 }
+            }
+
+            if (needs_raw_logits() != other.needs_raw_logits()) {
+                return false;
             }
         }
 
@@ -1075,12 +1092,18 @@ public:
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
 
+    bool raw_logits = false; // t_logits is an output of the graph
+
     std::vector<ggml_tensor *> t_layer_inp;
 
     std::vector<ggml_tensor *> t_sampled;
     std::vector<ggml_tensor *> t_sampled_probs;
     std::vector<ggml_tensor *> t_sampled_logits;
     std::vector<ggml_tensor *> t_candidates;
+
+    ggml_tensor * t_sampled_2d   = nullptr;
+    ggml_tensor * t_top_k_ids    = nullptr;
+    ggml_tensor * t_top_k_logits = nullptr;
 
     std::vector<ggml_tensor *> t_sampling_all;
 
@@ -1316,7 +1339,8 @@ struct llm_graph_context {
              ggml_tensor * gate_up_exps = nullptr,
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
-                   float   post_exp_norm_eps = 1e-5f) const;
+                   float   post_exp_norm_eps = 1e-5f,
+             ggml_tensor * overlap = nullptr) const;
 
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,
@@ -1341,7 +1365,8 @@ struct llm_graph_context {
              ggml_tensor * gate_up_exps_b = nullptr,
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
-                   float   post_exp_norm_eps = 1e-5f) const;
+                   float   post_exp_norm_eps = 1e-5f,
+             ggml_tensor * overlap = nullptr) const;
 
     //
     // inputs
