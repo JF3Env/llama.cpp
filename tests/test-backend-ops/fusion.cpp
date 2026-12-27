@@ -2110,6 +2110,82 @@ struct test_delta_net_layer : public test_case {
     }
 };
 
+// The hyper-connection between two blocks of qwen4exp, in the order of the SYCL graph_optimize: the new residual is the sum of the last one and the block output, scaled for each stream, then a gated mean of its streams is the input of the next block.
+struct test_hyper_connection : public test_case {
+    static constexpr int64_t N_EMBD = 2048;
+    static constexpr int64_t N_HC   = 4;
+    static constexpr int64_t N_LOW  = 256;
+    static constexpr float   SCALE  = 1.0f / N_HC;
+
+    const int64_t n_tokens;
+    const bool    update;  // false: the residual is an input
+    const bool    inject;  // false: no scales for the next update
+    const bool    tap;     // another node reads the new residual
+
+    std::vector<ggml_tensor *> verify;
+
+    test_hyper_connection(int64_t n_tokens, bool update = true, bool inject = true, bool tap = false) : n_tokens(n_tokens), update(update), inject(inject), tap(tap) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HYPER_CONNECTION";
+    }
+
+    std::string vars() override { return VARS_TO_STR4(n_tokens, update, inject, tap); }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    // the CPU rounds the activations to 8 bits, and one token has only 4 scales, which can all be small
+    double max_nmse_err() override { return inject && n_tokens == 1 ? 1e-2 : 5e-4; }
+
+    // the last rows of a tensor, like the scales behind the low rows
+    static ggml_tensor * rows_behind(ggml_context * ctx, ggml_tensor * t) { return ggml_view_2d(ctx, t, N_HC, t->ne[1], t->nb[1], ggml_row_size(t->type, N_LOW)); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, N_EMBD, N_HC, n_tokens);
+        if (update) {
+            ggml_tensor * out   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N_EMBD, n_tokens);
+            ggml_tensor * scale = rows_behind(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N_LOW + N_HC, n_tokens));
+            x = ggml_dsv4_hc_post(ctx, out, x, ggml_scale(ctx, ggml_sigmoid(ctx, scale), 2.0f), nullptr);
+            verify.push_back(x);
+        }
+
+        ggml_tensor * gamma = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N_EMBD, N_HC);
+        ggml_tensor * down  = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, N_EMBD * N_HC, inject ? N_LOW + N_HC : N_LOW);
+        ggml_tensor * up    = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, N_LOW, N_EMBD * N_HC);
+        ggml_tensor * xn    = ggml_reshape_2d(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), gamma), N_EMBD * N_HC, n_tokens);
+        ggml_tensor * low   = ggml_scale(ctx, ggml_mul_mat(ctx, down, xn), SCALE);
+        ggml_tensor * gate  = ggml_mul_mat(ctx, up, ggml_silu(ctx, inject ? ggml_view_2d(ctx, low, N_LOW, n_tokens, low->nb[1], 0) : low));
+        ggml_tensor * mixed = ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn, N_EMBD, N_HC, n_tokens), ggml_reshape_3d(ctx, gate, N_EMBD, N_HC, n_tokens), SCALE);
+        verify.push_back(mixed);
+        ggml_build_forward_expand(gf, mixed);
+
+        ggml_tensor * out = mixed;
+        if (inject) {
+            out = ggml_cont(ctx, rows_behind(ctx, low));
+            verify.push_back(out);
+            ggml_build_forward_expand(gf, out);
+        }
+        if (tap) {
+            out = ggml_add(ctx, ggml_view_2d(ctx, x, N_EMBD, n_tokens, x->nb[2], 0), ggml_view_2d(ctx, x, N_EMBD, n_tokens, x->nb[2], x->nb[1]));
+            verify.push_back(out);
+        }
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_NONE) {
+                const float peak = t->type == GGML_TYPE_Q8_0 ? 0.2f : 1.0f;  // the gates are between -5 and 5
+                init_tensor_uniform(t, -peak, peak);
+            }
+        }
+    }
+};
+
 // GGML_OP_SSM_CONV + GGML_OP_ADD (channel-wise bias, optional) + GGML_OP_UNARY(SILU) (fused operation)
 struct test_ssm_conv_bias_silu : public test_case {
     const ggml_type type;
@@ -5678,6 +5754,15 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_delta_net_layer(16, 8, 6, 5));
     test_cases.emplace_back(new test_delta_net_layer(2,  3, 4, 4, true, true));
     test_cases.emplace_back(new test_delta_net_layer(1,  1, 1, 1));
+
+    for (int64_t n_tokens : { 1, 2, 3, 4, 5, 6, 7, 8, 9, 40, 512 }) {
+        for (bool update : { false, true }) {
+            for (bool inject : { false, true }) {
+                test_cases.emplace_back(new test_hyper_connection(n_tokens, update, inject));
+            }
+        }
+        test_cases.emplace_back(new test_hyper_connection(n_tokens, true, true, true));
+    }
 
     // gdn + cache cpy fusion
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   2, 1));
