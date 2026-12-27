@@ -1312,7 +1312,12 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
                 test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
             }
         }
-        test_cases.emplace_back(new test_mul_mat_src1_padded(type_a, GGML_TYPE_F32, 1024, 3, 1024, {1, 1}, {1, 1}));
+    }
+
+    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
+        for (int64_t n : {1, 3, 16}) {
+            test_cases.emplace_back(new test_mul_mat_src1_padded(type_a, GGML_TYPE_F32, 1024, n, 1024, {1, 1}, {1, 1}));
+        }
     }
 
     // few src1 rows (speculative verify): odd m, a single K block, long K, every tile width, broadcast batches
