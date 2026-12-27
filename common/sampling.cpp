@@ -191,11 +191,16 @@ struct common_sampler {
         cur_p = { cur.data(), cur.size(), -1, false };
     }
 
-    // the n best of all tokens, in descending order
+    // the n best of all tokens, and the tokens that tie with the last of them
     void set_best_logits(struct llama_context * ctx, int idx, size_t n) {
         const int     n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
         const float * logits  = llama_get_all_logits_ith(ctx, idx);
         GGML_ASSERT(logits != nullptr);
+
+        if (common_sampler_top_k_logits(logits, n_vocab, n, cur)) {
+            cur_p = { cur.data(), cur.size(), -1, false };
+            return;
+        }
 
         // a heap with the worst of the best tokens in front
         const auto is_better = [](const llama_token_data & a, const llama_token_data & b) { return a.logit > b.logit; };
@@ -626,6 +631,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur_p      = src->cur_p;
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
     dst->rng        = src->rng;
+    dst->n_best     = src->n_best;
     dst->t_total_us = src->t_total_us;
 }
 
@@ -997,6 +1003,68 @@ llama_token_data_array * common_sampler_get_candidates(struct common_sampler * g
 
 llama_token common_sampler_last(const struct common_sampler * gsmpl) {
     return gsmpl->prev.rat(0);
+}
+
+bool common_sampler_top_k_logits(const float * logits, int32_t n_vocab, int32_t k, std::vector<llama_token_data> & out) {
+    constexpr int32_t k_max = 128;
+
+    // an insertion moves up to k values, so a large k is left to llama_sampler_top_k
+    if (k < 1 || k > k_max || k >= n_vocab) {
+        return false;
+    }
+
+    // the k largest logits so far, in descending order
+    float top[k_max];
+
+    out.clear();
+
+    // insert into the sorted top[0, n), top[n] is overwritten
+    const auto insert = [&](int32_t n, int32_t id, float v) {
+        int32_t j = n;
+        for (; j > 0 && top[j - 1] < v; --j) {
+            top[j] = top[j - 1];
+        }
+        top[j] = v;
+        out.push_back({ id, v, 0.0f });
+    };
+
+    for (int32_t i = 0; i < k; ++i) {
+        if (std::isnan(logits[i])) {
+            return false;
+        }
+        insert(i, i, logits[i]);
+    }
+
+    // std::partial_sort in llama_sampler_top_k skips each logit that is not above the k-th largest before it, so leave those out
+    float thr = top[k - 1];
+
+    // most blocks have no logit above thr: check a whole block before the per-element loop
+    constexpr int32_t nb = 64;
+
+    for (int32_t i = k; i < n_vocab; i += nb) {
+        const int32_t ie = std::min(i + nb, n_vocab);
+
+        int hit = 0;
+        for (int32_t j = i; j < ie; ++j) {
+            hit |= !(logits[j] <= thr);
+        }
+        if (!hit) {
+            continue;
+        }
+
+        for (int32_t j = i; j < ie; ++j) {
+            const float v = logits[j];
+            if (std::isnan(v)) {
+                return false;
+            }
+            if (v > thr) {
+                insert(k - 1, j, v);
+                thr = top[k - 1];
+            }
+        }
+    }
+
+    return true;
 }
 
 std::string common_sampler_print(const struct common_sampler * gsmpl) {

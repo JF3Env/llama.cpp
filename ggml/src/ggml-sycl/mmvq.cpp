@@ -3649,7 +3649,7 @@ __dpct_inline__ static void mul_mat_vec_q_moe_reorder_iq4_xs_dedup_m(
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 int v1, v2;
-                iq4nl_codes_to_int8_pair(q_ar[j], v1, v2);
+                iq4nl_codes_to_int8(q_ar[j], v1, v2);
 #pragma unroll
                 for (int m = 0; m < M; ++m) {
                     const int u_lo = u0_m[m][j];
@@ -3968,7 +3968,7 @@ static void mul_mat_vec_q_id_glu_reorder(
 #pragma unroll
                         for (int j = 0; j < 4; ++j) {
                             int vg1, vg2;
-                            iq4nl_codes_to_int8_pair(qg_arr[j], vg1, vg2);
+                            iq4nl_codes_to_int8(qg_arr[j], vg1, vg2);
                             sg_acc = dpct::dp4a(vg2, u1[j], dpct::dp4a(vg1, u0[j], sg_acc));
                         }
                         partial_sum_g[r] += dg * d8 * sg_acc;
@@ -3989,7 +3989,7 @@ static void mul_mat_vec_q_id_glu_reorder(
 #pragma unroll
                         for (int j = 0; j < 4; ++j) {
                             int vu1, vu2;
-                            iq4nl_codes_to_int8_pair(qu_arr[j], vu1, vu2);
+                            iq4nl_codes_to_int8(qu_arr[j], vu1, vu2);
                             su_acc = dpct::dp4a(vu2, u1[j], dpct::dp4a(vu1, u0[j], su_acc));
                         }
                         partial_sum_u[r] += du * d8 * su_acc;
@@ -4131,7 +4131,7 @@ __dpct_inline__ static void mul_mat_vec_q_id_glu_reorder_iq4xs_dedup_m(
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     int vg1, vg2;
-                    iq4nl_codes_to_int8_pair(qg[j], vg1, vg2);
+                    iq4nl_codes_to_int8(qg[j], vg1, vg2);
 #pragma unroll
                     for (int m = 0; m < M; ++m) {
                         sg_acc[m] = dpct::dp4a(vg2, u1_m[m][j], dpct::dp4a(vg1, u0_m[m][j], sg_acc[m]));
@@ -4153,7 +4153,7 @@ __dpct_inline__ static void mul_mat_vec_q_id_glu_reorder_iq4xs_dedup_m(
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     int vu1, vu2;
-                    iq4nl_codes_to_int8_pair(qu[j], vu1, vu2);
+                    iq4nl_codes_to_int8(qu[j], vu1, vu2);
 #pragma unroll
                     for (int m = 0; m < M; ++m) {
                         su_acc[m] = dpct::dp4a(vu2, u1_m[m][j], dpct::dp4a(vu1, u0_m[m][j], su_acc[m]));

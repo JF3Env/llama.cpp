@@ -2,6 +2,7 @@
 #include "fused-gemm-esimd.hpp"
 
 #include "expert-schedule-kernels.hpp"
+#include "vecdotq.hpp"
 #include "xmx.hpp"
 
 namespace mx = ggml_sycl_xmx::matrix;
@@ -190,34 +191,6 @@ static __dpct_inline__ void fg_pack_quarter(const float * __restrict__ t, typena
     }
 }
 
-static __dpct_inline__ void fg_iq4nl_codes_to_int8_pair(const uint32_t q4, int & val1, int & val2) {
-    constexpr uint32_t M = 0x11111111u;
-    const uint32_t c0 = q4 & M;
-    const uint32_t c1 = (q4 >> 1) & M;
-    const uint32_t c2 = (q4 >> 2) & M;
-    const uint32_t c3 = (q4 >> 3) & M;
-
-    const uint32_t t7E   = (c0 ^ c1) | (c0 ^ c2);
-    const uint32_t c9_14 = c3 & t7E;
-    const uint32_t hi    = (q4 - c9_14) ^ 0x88888888u;
-
-    const uint32_t t08   = c0 & c1 & ~c2;
-    const uint32_t b0_f0 = (~c2 & (~c0 | c1)) | (c2 & ~c1);
-    const uint32_t b0    = ((c3 & ~t08) | (~c3 & b0_f0)) & M;
-    const uint32_t b1_f0 = (~c2 & c1 & c0) | (c2 & (~c0 | c1));
-    const uint32_t b1    = ((c3 & t08) | (~c3 & b1_f0)) & M;
-    const uint32_t b2_f0 = (c1 ^ c2) | (c2 & c0);
-    const uint32_t b2_f1 = (~c2 & c0) | (c2 & ~c1);
-    const uint32_t b2    = ((c3 & b2_f1) | (~c3 & b2_f0)) & M;
-    const uint32_t b3_f1 = (~c2 & (c0 ^ c1)) | (c2 & c1 & ~c0);
-    const uint32_t b3    = ((c3 & b3_f1) | (~c3 & t7E)) & M;
-
-    const uint32_t lo = b0 | (b1 << 1) | (b2 << 2) | (b3 << 3);
-
-    val1 = (int) ((lo & 0x0f0f0f0fu) | ((hi & 0x0f0f0f0fu) << 4));
-    val2 = (int) (((lo >> 4) & 0x0f0f0f0fu) | (hi & 0xf0f0f0f0u));
-}
-
 template <> struct fg_a<block_iq4_nl> {
     template <typename E, typename P> static __dpct_inline__ void stage(const P & p, const int, typename E::pair * a) {
         using L            = ggml_sycl_layout<block_iq4_nl>;
@@ -227,7 +200,7 @@ template <> struct fg_a<block_iq4_nl> {
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             int v1, v2;
-            fg_iq4nl_codes_to_int8_pair(qw[k], v1, v2);
+            iq4nl_codes_to_int8(qw[k], v1, v2);
             a[2 * k + 0]     = E::make(d * (int8_t) (v1 >>  0), d * (int8_t) (v1 >>  8));
             a[2 * k + 1]     = E::make(d * (int8_t) (v1 >> 16), d * (int8_t) (v1 >> 24));
             a[2 * k + 8]     = E::make(d * (int8_t) (v2 >>  0), d * (int8_t) (v2 >>  8));
@@ -282,7 +255,7 @@ template <> struct fg_a<block_iq4_xs> {
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             int v1, v2;
-            fg_iq4nl_codes_to_int8_pair(qw[k], v1, v2);
+            iq4nl_codes_to_int8(qw[k], v1, v2);
             a[2 * k + 0]     = E::make(d * (int8_t) (v1 >>  0), d * (int8_t) (v1 >>  8));
             a[2 * k + 1]     = E::make(d * (int8_t) (v1 >> 16), d * (int8_t) (v1 >> 24));
             a[2 * k + 8]     = E::make(d * (int8_t) (v2 >>  0), d * (int8_t) (v2 >>  8));
@@ -1130,6 +1103,73 @@ bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, bool src0_reordered, cons
     bool launched = false;
     fg_visit_combo(combo, [&](auto s) {
         launched = fg_fused_run<decltype(s)>(src0_type, src0_reordered, src0, src1, src1_type, dst, M, N, K, ldd, pool, stream);
+    });
+    return launched;
+}
+
+// Dense MUL_MAT on the ESIMD dequant GEMM: src1 packed once as the dpas B operand, the weight decoded
+// straight into the A operand per 64 columns (ggml_sycl_dense_gemm_esimd).
+template <typename S>
+static bool fg_dense_esimd_run(ggml_type src0_type, bool reordered, const void * src0, const float * src1, float * dst,
+                               int64_t M, int64_t N, int64_t K, ggml_sycl_pool & pool, dpct::queue_ptr stream) {
+    if constexpr (!fg_esimd_combo<S>() || S::SG != 16) {
+        return false;
+    } else {
+        // decline unsupported shapes before packing B
+        bool supported = false;
+        fg_visit_type(src0_type, reordered, [&](auto tag) {
+            using block_q_t = typename decltype(tag)::type;
+            if constexpr (ggml_sycl_grouped_gemm_esimd_has<block_q_t> && !std::is_same_v<block_q_t, sycl::half> &&
+                          !std::is_same_v<block_q_t, sycl::ext::oneapi::bfloat16>) {
+                supported = ggml_sycl_dense_gemm_esimd_supported<block_q_t>((const char *) src0, (int) M, (int) K, reordered);
+            }
+        });
+        if (!supported) {
+            return false;
+        }
+        const int Npad = (int) (((N + S::BN - 1) / S::BN) * S::BN);
+        ggml_sycl_pool_alloc<typename S::tsb> packed_b(pool, (size_t) K * Npad);
+        fused_gemm_pack_b<typename S::EB>(src1, packed_b.get(), (int) N, Npad, (int) K, stream);
+        const typename S::tsb * packed   = packed_b.get();
+        bool                    launched = false;
+        fg_visit_type(src0_type, reordered, [&](auto tag) {
+            using block_q_t = typename decltype(tag)::type;
+            if constexpr (ggml_sycl_grouped_gemm_esimd_has<block_q_t> && !std::is_same_v<block_q_t, sycl::half> &&
+                          !std::is_same_v<block_q_t, sycl::ext::oneapi::bfloat16>) {
+                launched = ggml_sycl_dense_gemm_esimd<block_q_t, typename S::tsb>(
+                    (const char *) src0, packed, dst, (int) M, (int) N, Npad, (int) K, reordered, stream);
+            }
+        });
+        return launched;
+    }
+}
+
+bool ggml_sycl_dense_dequant_gemm_esimd(ggml_type src0_type, const void * src0, const float * src1, int32_t src1_prec,
+                                        float * dst, int64_t M, int64_t N, int64_t K, bool reordered,
+                                        ggml_sycl_pool & pool, dpct::queue_ptr stream) {
+    if (g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 || !ggml_sycl_grouped_gemm_esimd_enabled() ||
+        !ggml_sycl_xmx_gather_type_enabled(src0_type) ||
+        !ggml_sycl_fused_dequant_gemm_shape_ok(src0_type, M, 1, K, M) || N <= 0 ||
+        N > INT32_MAX / 4 - GGML_SYCL_FG_BN || M > INT32_MAX / K ||
+        ((N + GGML_SYCL_FG_BN - 1) / GGML_SYCL_FG_BN) * GGML_SYCL_FG_BN > INT32_MAX / K) {
+        return false;
+    }
+    bool covered = false;
+    fg_visit_type(src0_type, reordered, [&](auto tag) {
+        using block_q_t = typename decltype(tag)::type;
+        covered         = ggml_sycl_grouped_gemm_esimd_has<block_q_t> && !std::is_same_v<block_q_t, sycl::half> &&
+                  !std::is_same_v<block_q_t, sycl::ext::oneapi::bfloat16>;
+    });
+    if (!covered) {
+        return false;
+    }
+    const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, src0_type, GGML_TYPE_F32, src1_prec), src0_type, reordered);
+    if (combo < 0) {
+        return false;
+    }
+    bool launched = false;
+    fg_visit_combo(combo, [&](auto s) {
+        launched = fg_dense_esimd_run<decltype(s)>(src0_type, reordered, src0, src1, dst, M, N, K, pool, stream);
     });
     return launched;
 }

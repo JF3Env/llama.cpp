@@ -111,49 +111,38 @@ static __dpct_inline__ float vec_dot_q6_K_q8_1_impl_mmvq_scalar(
     return d * sumf;
 }
 
-// Decode 8 nibbles in q4 (4 bits each) to signed kvalues_iq4nl int8 values via branchless SWAR bit-logic.
-// Uses shared 3-input Boolean sub-expressions (t7E, t08) so Xe2 EnableBfn collapses to 11 bfn ops.
-static __dpct_inline__ void iq4nl_codes_to_int8_pair(const uint32_t q4, int & val1, int & val2) {
-    constexpr uint32_t M = 0x11111111u;
-    const uint32_t c0 = q4 & M;
-    const uint32_t c1 = (q4 >> 1) & M;
-    const uint32_t c2 = (q4 >> 2) & M;
-    const uint32_t c3 = (q4 >> 3) & M;
+// Decode 8 nibbles of q4 to kvalues_iq4nl int8 values (low nibbles -> val1, high nibbles -> val2) without table loads.
+// With u = value + 128: u >> 4 is code - [9 <= code <= 14], and each bit of u & 15 is computed in-place for all 8 nibbles.
+static __dpct_inline__ void iq4nl_codes_to_int8(const uint32_t q4, int & val1, int & val2) {
+    const uint32_t l1 = q4 << 1;
+    const uint32_t l2 = q4 << 2;
+    const uint32_t l3 = q4 << 3;
+    const uint32_t r1 = q4 >> 1;
+    const uint32_t r2 = q4 >> 2;
+    const uint32_t r3 = q4 >> 3;
 
-    const uint32_t t7E   = (c0 ^ c1) | (c0 ^ c2);
-    const uint32_t c9_14 = c3 & t7E;
-    const uint32_t hi    = (q4 - c9_14) ^ 0x88888888u;
+    // bits 0..3 of u, args: the code bits 0..3 moved to that position
+    const auto bit0 = [](uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3) {
+        return ~(q2 ^ ((q0 | q2) & ~(q1 ^ (q3 & (q1 | ~q2)))));
+    };
+    const auto bit1 = [](uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3) {
+        return q0 ^ ((q0 & ~q1) | (q2 & ~(q0 ^ q3)));
+    };
+    const auto bit2 = [](uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3) {
+        return (q0 & (q2 ^ q3)) | (q1 ^ (q2 | (q1 & q3)));
+    };
+    const auto bit3 = [](uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3) {
+        return ~((q3 | ~(q1 ^ q2)) & ~(q0 ^ (q1 | (q0 & q2))));
+    };
+    const uint32_t b01 = (bit0(q4, r1, r2, r3) & 0x55555555u) | (bit1(l1, q4, r1, r2) & 0xaaaaaaaau);
+    const uint32_t b23 = (bit2(l2, l1, q4, r1) & 0x55555555u) | (bit3(l3, l2, l1, q4) & 0xaaaaaaaau);
+    const uint32_t lo  = (b01 & 0x33333333u) | (b23 & 0xccccccccu);
 
-    const uint32_t t08   = c0 & c1 & ~c2;
-    const uint32_t b0_f0 = (~c2 & (~c0 | c1)) | (c2 & ~c1);
-    const uint32_t b0    = ((c3 & ~t08) | (~c3 & b0_f0)) & M;
-    const uint32_t b1_f0 = (~c2 & c1 & c0) | (c2 & (~c0 | c1));
-    const uint32_t b1    = ((c3 & t08) | (~c3 & b1_f0)) & M;
-    const uint32_t b2_f0 = (c1 ^ c2) | (c2 & c0);
-    const uint32_t b2_f1 = (~c2 & c0) | (c2 & ~c1);
-    const uint32_t b2    = ((c3 & b2_f1) | (~c3 & b2_f0)) & M;
-    const uint32_t b3_f1 = (~c2 & (c0 ^ c1)) | (c2 & c1 & ~c0);
-    const uint32_t b3    = ((c3 & b3_f1) | (~c3 & t7E)) & M;
+    const uint32_t c9_14 = r3 & ((q4 ^ r1) | (q4 ^ r2)) & 0x11111111u;
+    const uint32_t hi    = (q4 - c9_14) ^ 0x88888888u; // remove +128 offset
 
-    const uint32_t lo = b0 | (b1 << 1) | (b2 << 2) | (b3 << 3);
-
-    val1 = (int) ((lo & 0x0f0f0f0fu) | ((hi & 0x0f0f0f0fu) << 4));
+    val1 = (int) ((lo & 0x0f0f0f0fu) | ((hi << 4) & 0xf0f0f0f0u));
     val2 = (int) (((lo >> 4) & 0x0f0f0f0fu) | (hi & 0xf0f0f0f0u));
-}
-
-static __dpct_inline__ void get_int_from_table_16(const uint32_t &q4,
-                                                  const uint8_t *values,
-                                                  int &val1, int &val2) {
-
-    uint32_t aux32; const uint8_t * q8 = (const uint8_t *)&aux32;
-    aux32 = q4 & 0x0f0f0f0f;
-    uint16_t v1 = values[q8[0]] | (values[q8[1]] << 8);
-    uint16_t v2 = values[q8[2]] | (values[q8[3]] << 8);
-    val1 = v1 | (v2 << 16);
-    aux32 = (q4 >> 4) & 0x0f0f0f0f;
-    v1 = values[q8[0]] | (values[q8[1]] << 8);
-    v2 = values[q8[2]] | (values[q8[3]] << 8);
-    val2 = v1 | (v2 << 16);
 }
 
 // Four E2M1 codes (one per byte, bits 0..3) to their kvalues_mxfp4 int8 values. SWAR arithmetic
@@ -2155,7 +2144,7 @@ vec_dot_iq4_nl_q8_1(const void *__restrict__ vbq,
     int sumi1 = 0, sumi2 = 0;
     for (int l = 0; l < VDR_Q4_0_Q8_1_MMVQ; ++l) {
         const uint32_t aux = q4[2*l] | (q4[2*l+1] << 16);
-        iq4nl_codes_to_int8_pair(aux, v1, v2);
+        iq4nl_codes_to_int8(aux, v1, v2);
         sumi1 = dpct::dp4a(v1, q8[l + 0], sumi1);
         sumi2 = dpct::dp4a(v2, q8[l + 4], sumi2);
     }
@@ -2183,7 +2172,7 @@ vec_dot_iq4_xs_q8_1(const void *__restrict__ vbq,
     int v1, v2;
     int sumi1 = 0, sumi2 = 0;
     for (int j = 0; j < 4; ++j) {
-        iq4nl_codes_to_int8_pair(q4[j], v1, v2);
+        iq4nl_codes_to_int8(q4[j], v1, v2);
         sumi1 = dpct::dp4a(v1, q8[j + 0], sumi1);
         sumi2 = dpct::dp4a(v2, q8[j + 4], sumi2);
     }
@@ -2197,36 +2186,32 @@ vec_dot_iq4_xs_q8_1(const void *__restrict__ vbq,
 // q8_1 ints 0..3 and the high nibbles with ints 4..7. A lane decodes them once for all columns.
 struct reorder_vec_dot_iq4_32 {
     struct weights {
-        sycl::int4 v1;
-        sycl::int4 v2;
-        float      d;
+        int   v[8];
+        float d;
     };
 
     static __dpct_inline__ weights decode(const uint8_t * qs, const float d) {
-        const sycl::uint4 q4       = *reinterpret_cast<const sycl::uint4 *>(qs);
-        const uint32_t    q_arr[4] = { q4.x(), q4.y(), q4.z(), q4.w() };
-        int               v1_arr[4];
-        int               v2_arr[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            iq4nl_codes_to_int8_pair(q_arr[j], v1_arr[j], v2_arr[j]);
-        }
+        const sycl::int4 q4 = *reinterpret_cast<const sycl::int4 *>(qs);
+
         weights w;
-        w.v1 = sycl::int4(v1_arr[0], v1_arr[1], v1_arr[2], v1_arr[3]);
-        w.v2 = sycl::int4(v2_arr[0], v2_arr[1], v2_arr[2], v2_arr[3]);
-        w.d  = d;
+        iq4nl_codes_to_int8((uint32_t) q4.x(), w.v[0], w.v[4]);
+        iq4nl_codes_to_int8((uint32_t) q4.y(), w.v[1], w.v[5]);
+        iq4nl_codes_to_int8((uint32_t) q4.z(), w.v[2], w.v[6]);
+        iq4nl_codes_to_int8((uint32_t) q4.w(), w.v[3], w.v[7]);
+        w.d = d;
         return w;
     }
 
     static __dpct_inline__ float dot32(const weights & w, const int8_t * q8, const sycl::half2 ds8) {
-        const sycl::int4 u0 = reinterpret_cast<const sycl::int4 *>(q8)[0];
-        const sycl::int4 u1 = reinterpret_cast<const sycl::int4 *>(q8)[1];
-        int              sumi = 0;
-        sumi = dpct::dp4a(w.v2.x(), u1.x(), dpct::dp4a(w.v1.x(), u0.x(), sumi));
-        sumi = dpct::dp4a(w.v2.y(), u1.y(), dpct::dp4a(w.v1.y(), u0.y(), sumi));
-        sumi = dpct::dp4a(w.v2.z(), u1.z(), dpct::dp4a(w.v1.z(), u0.z(), sumi));
-        sumi = dpct::dp4a(w.v2.w(), u1.w(), dpct::dp4a(w.v1.w(), u0.w(), sumi));
-        return w.d * (float) ds8[0] * sumi;
+        const int * u     = (const int *) q8;
+        int         sumi1 = 0;
+        int         sumi2 = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            sumi1 = dpct::dp4a(w.v[j + 0], u[j + 0], sumi1);
+            sumi2 = dpct::dp4a(w.v[j + 4], u[j + 4], sumi2);
+        }
+        return w.d * (float) ds8[0] * (sumi1 + sumi2);
     }
 };
 
