@@ -2214,6 +2214,36 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
 }
 
 #if defined(__linux__)
+// size of the MoE experts in all splits of a model, 0 if a file cannot be read
+static uint64_t common_model_experts_size(const std::string & path) {
+    static const std::regex re_split("^(.+)-[0-9]{5}-of-([0-9]{5})\\.gguf$");
+    static const std::regex re_experts(LLM_FFN_EXPS_REGEX);
+
+    std::smatch m;
+    const bool        is_split = std::regex_match(path, m, re_split);
+    const int         n_split  = is_split ? std::stoi(m[2].str()) : 1;
+    const std::string prefix   = is_split ? m[1].str() : path;
+
+    uint64_t size = 0;
+    for (int i = 0; i < n_split; ++i) {
+        std::string file = path;
+        if (is_split) {
+            file.resize(path.size() + 1);
+            file.resize(llama_split_path(&file[0], file.size(), prefix.c_str(), i, n_split));
+        }
+        gguf_context_ptr ctx { gguf_init_from_file(file.c_str(), { /*.no_alloc =*/ true, /*.ctx =*/ nullptr }) };
+        if (!ctx) {
+            return 0;
+        }
+        for (int64_t t = 0; t < gguf_get_n_tensors(ctx.get()); ++t) {
+            if (std::regex_search(gguf_get_tensor_name(ctx.get(), t), re_experts)) {
+                size += gguf_get_tensor_size(ctx.get(), t);
+            }
+        }
+    }
+    return size;
+}
+
 // cudaHostRegister fails on read-only mmap memory on Linux, and the MoE cache needs pinned experts.
 // With the MoE cache and enough RAM, the --cpu-moe experts go to the pinned host buffer of a GPU; other CPU tensors stay mmap'd.
 static void common_pin_cpu_moe_experts(common_params & params) {
@@ -2240,7 +2270,7 @@ static void common_pin_cpu_moe_experts(common_params & params) {
         return;
     }
 
-    // the model takes at most half of the RAM and leaves a margin of the available RAM free
+    // the experts take at most half of the RAM and leave a margin of the available RAM free
     size_t ram_free  = 0;
     size_t ram_total = 0;
     ggml_backend_dev_memory(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), &ram_free, &ram_total);
@@ -2249,9 +2279,8 @@ static void common_pin_cpu_moe_experts(common_params & params) {
     if (ram_total / 2 <= margin || ram_avail <= margin) {
         return;
     }
-    std::error_code ec;
-    const uintmax_t model_size = params.model.path.empty() ? 0 : std::filesystem::file_size(params.model.path, ec);
-    if (ec || model_size == 0 || model_size > std::min(ram_total / 2, ram_avail - margin)) {
+    const uint64_t experts_size = common_model_experts_size(params.model.path);
+    if (experts_size == 0 || experts_size > std::min(ram_total / 2, ram_avail - margin)) {
         return;
     }
 

@@ -142,7 +142,7 @@ A checkpoint commit (`0ec375ecc`, `ba64b8664`, `3703f5830`) holds several topics
 | 3.7 | server: saved prompts, wake-ups, copies of the prompt | `0d358f86a` `e1319816b` `60b5aed78` | - | ready: `up/3.7-server-saved-prompts` |
 | 3.8 | control tokens inside of chat messages | `7def6ea50` `5d6d8c9e8` | - | ready: `up/3.8-chat-control-tokens` |
 | 3.9 | `mlock` only for host ranges | `73a34836f` | - | ready: `up/3.9-mlock-host-ranges` |
-| 3.10 | host buffer for the MoE cache with mmap | `fb87a36f7` `b68c85237` | - | todo |
+| 3.10 | host buffer for the MoE cache with mmap | `fb87a36f7` `b68c85237` | #28223, #35485 | not sent: #28223 makes the same change, and `-lm dio` or `--moe-cache-fit` already pin the experts on upstream |
 | 3.11 | right defaults in the documentation, goes with 1.7 | `ead6ac8fd` | - | todo |
 
 ## Part 4: F16 state of the gated delta net
