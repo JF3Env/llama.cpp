@@ -317,11 +317,17 @@ template <typename batch_t> static void run_glu(sycl::queue & q, const expert_no
 // the schedule drops the skipped slots, so nothing else writes their rows
 static void zero_skipped_rows(sycl::queue & q, const expert_ids & ids, const ggml_tensor * dst) {
     const size_t n = dst->ne[0], stride = dst->nb[1], token_stride = dst->nb[2];
-    char *       data = static_cast<char *>(dst->data);
-    q.parallel_for(sycl::range<3>(ids.n_tokens, ids.n_used, n), [=](sycl::id<3> id) {
-        const auto * slots = reinterpret_cast<const int32_t *>(reinterpret_cast<const char *>(ids.data) + id[0] * ids.stride);
-        if (slots[id[1]] == -1) {
-            reinterpret_cast<float *>(data + id[0] * token_stride + id[1] * stride)[id[2]] = 0.0f;
+    const size_t n_items = std::min<size_t>(n, 256);
+    char *       data    = static_cast<char *>(dst->data);
+    q.parallel_for(sycl::nd_range<2>({ (size_t) ids.n_tokens, ids.n_used * n_items }, { 1, n_items }), [=](sycl::nd_item<2> item) {
+        const size_t token = item.get_group(0), slot = item.get_group(1);
+        const auto * slots = reinterpret_cast<const int32_t *>(reinterpret_cast<const char *>(ids.data) + token * ids.stride);
+        if (slots[slot] != -1) {
+            return;
+        }
+        float * row = reinterpret_cast<float *>(data + token * token_stride + slot * stride);
+        for (size_t i = item.get_local_id(1); i < n; i += n_items) {
+            row[i] = 0.0f;
         }
     });
 }
