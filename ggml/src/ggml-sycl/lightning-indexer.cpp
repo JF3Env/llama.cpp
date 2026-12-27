@@ -183,6 +183,28 @@ static inline void li_load8(const k_t * src, float * out) {
     }
 }
 
+// 8 of the values of a Q8_0 row
+static inline void li_load8_q8_0(const char * row, int i8, float * out) {
+    const char *     block = row + i8 / 4 * sizeof(block_q8_0);
+    const float      scale = *reinterpret_cast<const sycl::half *>(block);
+    const uint16_t * pairs = reinterpret_cast<const uint16_t *>(block + sizeof(ggml_half)) + i8 % 4 * 4;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const uint16_t v = pairs[p];
+        out[2*p + 0] = scale * static_cast<int8_t>(v & 0xFF);
+        out[2*p + 1] = scale * static_cast<int8_t>(v >> 8);
+    }
+}
+
+template <typename k_t>
+static inline void li_load8_key(const char * row, int i8, float * out) {
+    if constexpr (std::is_same_v<k_t, block_q8_0>) {
+        li_load8_q8_0(row, i8, out);
+    } else {
+        li_load8((const k_t *) row + 8*i8, out);
+    }
+}
+
 template <typename k_t>
 static void lightning_indexer_vec_sycl(
         const char * q, const char * k, const char * w, const char * m, char * dst,
@@ -209,8 +231,7 @@ static void lightning_indexer_vec_sycl(
 #pragma unroll
             for (int j = 0; j < LI_VEC_KEYS; ++j) {
                 if (kv0 + j < n_kv) {
-                    const k_t * k_row = (const k_t *) (k + (size_t) (kv0 + j)*nbk2 + (size_t) i_stream*nbk3);
-                    li_load8(k_row + lane*LI_VEC_LANE_E, k_reg[j]);
+                    li_load8_key<k_t>(k + (size_t) (kv0 + j)*nbk2 + (size_t) i_stream*nbk3, lane, k_reg[j]);
                 } else {
 #pragma unroll
                     for (int e = 0; e < LI_VEC_LANE_E; ++e) {
@@ -338,8 +359,7 @@ static void lightning_indexer_xmx_sycl(
                         for (int e = 0; e < LI_EMBD; e += 8) {
                             float kf[8] = {};
                             if (i_kv < n_kv) {
-                                const k_t * k_row = (const k_t *) (k + (size_t) i_kv*nbk2 + (size_t) i_stream*nbk3);
-                                li_load8(k_row + e, kf);
+                                li_load8_key<k_t>(k + (size_t) i_kv*nbk2 + (size_t) i_stream*nbk3, e / 8, kf);
                             }
 #pragma unroll
                             for (int j = 0; j < 8; j += S::VNNI) {
@@ -557,28 +577,32 @@ void ggml_sycl_op_lightning_indexer(ggml_backend_sycl_context & ctx, ggml_tensor
 
     GGML_ASSERT(n_embd == WARP_SIZE * 8);
 
-    const bool aligned = reinterpret_cast<uintptr_t>(q->data) % 16 == 0 &&
-                         reinterpret_cast<uintptr_t>(k->data) % 16 == 0 &&
-                         nbq1 % 16 == 0 && nbq2 % 16 == 0 && nbq3 % 16 == 0 &&
-                         nbk2 % 16 == 0 && nbk3 % 16 == 0;
+    const size_t k_align = k->type == GGML_TYPE_Q8_0 ? sizeof(ggml_half) : 16;
+    const bool   aligned = reinterpret_cast<uintptr_t>(q->data) % 16 == 0 &&
+                           reinterpret_cast<uintptr_t>(k->data) % k_align == 0 &&
+                           nbq1 % 16 == 0 && nbq2 % 16 == 0 && nbq3 % 16 == 0 &&
+                           nbk2 % k_align == 0 && nbk3 % k_align == 0;
     const int64_t max_index = INT32_MAX - 128;
     const bool small_shape = n_head > 0 && n_batch > 0 && n_stream > 0 && n_kv > 0 && nem3 > 0 &&
                              n_head <= max_index && n_batch <= max_index && n_stream <= max_index &&
                              n_kv <= max_index && nem3 <= max_index;
     if (g_ggml_sycl_lightning_indexer && aligned && small_shape) {
-        const int type_bit = k->type == GGML_TYPE_F32  ? GGML_SYCL_LIGHTNING_INDEXER_XMX_F32 :
-                             k->type == GGML_TYPE_F16  ? GGML_SYCL_LIGHTNING_INDEXER_XMX_F16 :
-                             k->type == GGML_TYPE_BF16 ? GGML_SYCL_LIGHTNING_INDEXER_XMX_BF16 : 0;
+        // Q8_0 keys become F16 tiles
+        const ggml_type xmx_k_type = k->type == GGML_TYPE_Q8_0 ? GGML_TYPE_F16 : k->type;
+        const int type_bit = xmx_k_type == GGML_TYPE_F32  ? GGML_SYCL_LIGHTNING_INDEXER_XMX_F32 :
+                             xmx_k_type == GGML_TYPE_F16  ? GGML_SYCL_LIGHTNING_INDEXER_XMX_F16 :
+                             xmx_k_type == GGML_TYPE_BF16 ? GGML_SYCL_LIGHTNING_INDEXER_XMX_BF16 : 0;
         const int xmx_combo = n_batch >= 8 && (g_ggml_sycl_lightning_indexer_xmx_types & type_bit) &&
                               g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 ?
             // the A operand is the f32 q
-            xmx_pick_combo(ctx.stream(), GGML_TYPE_F32, k->type, GGML_PREC_UNDEFINED, g_ggml_sycl_lightning_indexer_xmx_shapes,
+            xmx_pick_combo(ctx.stream(), GGML_TYPE_F32, xmx_k_type, GGML_PREC_UNDEFINED, g_ggml_sycl_lightning_indexer_xmx_shapes,
                            LI_XMX_PREFER) : -1;
         bool launched = false;
         switch (k->type) {
             case GGML_TYPE_F32:  launched = lightning_indexer_fast_sycl<float>(ctx, dst, xmx_combo); break;
             case GGML_TYPE_F16:  launched = lightning_indexer_fast_sycl<sycl::half>(ctx, dst, xmx_combo); break;
             case GGML_TYPE_BF16: launched = lightning_indexer_fast_sycl<sycl::ext::oneapi::bfloat16>(ctx, dst, xmx_combo); break;
+            case GGML_TYPE_Q8_0: launched = lightning_indexer_fast_sycl<block_q8_0>(ctx, dst, xmx_combo); break;
             default: break;
         }
         if (launched) {

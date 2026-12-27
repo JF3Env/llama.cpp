@@ -929,7 +929,7 @@ struct test_lightning_indexer : public test_case {
         ggml_set_param(k);
         if (pad) {
             ggml_set_name(k, "k_base");
-            k = ggml_view_4d(ctx, k, hsk, 1, kv, ns, k->nb[1], k->nb[2], k->nb[3], pad * ggml_type_size(type_K));
+            k = ggml_view_4d(ctx, k, hsk, 1, kv, ns, k->nb[1], k->nb[2], k->nb[3], ggml_row_size(type_K, pad));
         }
         ggml_set_name(k, "k");
 
@@ -2177,7 +2177,7 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             }
         }
     }
-    for (ggml_type type_K : { GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+    for (ggml_type type_K : { GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0 }) {
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 1000, 33, 2, 1, type_K));
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 4097, 33, 1, 1, type_K));
     }
@@ -2187,6 +2187,7 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     for (ggml_type type_K : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, type_K, 16));
     }
+    test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, GGML_TYPE_Q8_0, 32));
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, GGML_TYPE_F32, 1));
 }
 #ifdef _MSC_VER
