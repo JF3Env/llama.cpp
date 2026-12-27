@@ -25,34 +25,76 @@ static int sparse_fa_margin(void) {
     return g_ggml_sycl_sparse_fa_margin;
 }
 
-// Unordered output is fine: softmax over the selected set is permutation invariant.
+// Keeps the order of the rows: a sum in FP32 depends on it, so another order in each run gives other results.
 static void sparse_fa_compact_mask(sycl::queue * stream,
                                    const sycl::half * __restrict__ mask,
                                    int32_t * __restrict__ indices,
                                    int32_t * __restrict__ count,
+                                   int32_t * __restrict__ blk_off,
                                    const int64_t n_kv,
-                                   const int64_t n_kv_g) {
+                                   const int64_t n_kv_g,
+                                   const int64_t n_blocks) {
     constexpr size_t WG = 256;
-    const size_t global = (size_t) GGML_PAD(n_kv, (int64_t) WG);
+    const size_t global = (size_t) n_blocks * WG;
 
     stream->parallel_for(
         sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(WG)),
         [=](sycl::nd_item<1> item) {
-            const int64_t i = (int64_t) item.get_global_id(0);
-            if (i >= n_kv || !sycl::isfinite((float) mask[i])) {
-                return;
-            }
-
-            sycl::atomic_ref<int32_t,
-                             sycl::memory_order::relaxed,
-                             sycl::memory_scope::device,
-                             sycl::access::address_space::global_space> ctr(*count);
-
-            const int32_t pos = ctr.fetch_add(1);
-            if (pos < (int32_t) n_kv_g) {
-                indices[pos] = (int32_t) i;
+            const int64_t i     = (int64_t) item.get_global_id(0);
+            const int32_t valid = (i < n_kv && sycl::isfinite((float) mask[i])) ? 1 : 0;
+            const int32_t sum   = sycl::reduce_over_group(item.get_group(), valid, sycl::plus<int32_t>());
+            if (item.get_local_id(0) == 0) {
+                blk_off[item.get_group(0)] = sum;
             }
         });
+
+    stream->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(WG), sycl::range<1>(WG)),
+        [=](sycl::nd_item<1> item) {
+            const size_t tid = item.get_local_id(0);
+            int32_t running = 0;
+            for (int64_t base = 0; base < n_blocks; base += (int64_t) WG) {
+                const int64_t idx = base + (int64_t) tid;
+                const int32_t v   = idx < n_blocks ? blk_off[idx] : 0;
+                const int32_t exc = sycl::exclusive_scan_over_group(item.get_group(), v, sycl::plus<int32_t>());
+                const int32_t tot = sycl::reduce_over_group(item.get_group(), v, sycl::plus<int32_t>());
+                if (idx < n_blocks) {
+                    blk_off[idx] = running + exc;
+                }
+                running += tot;
+            }
+            if (tid == 0) {
+                *count = running;
+            }
+        });
+
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<int32_t, 1> warp_sums(sycl::range<1>(WG), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(WG)),
+            [=](sycl::nd_item<1> item) {
+                const int64_t i     = (int64_t) item.get_global_id(0);
+                const int32_t valid = (i < n_kv && sycl::isfinite((float) mask[i])) ? 1 : 0;
+                const auto    sg    = item.get_sub_group();
+                const int32_t sg_exc = sycl::exclusive_scan_over_group(sg, valid, sycl::plus<int32_t>());
+                const int32_t sg_sum = sycl::reduce_over_group(sg, valid, sycl::plus<int32_t>());
+                const uint32_t sg_id = sg.get_group_linear_id();
+                if (sg.get_local_linear_id() == 0) {
+                    warp_sums[sg_id] = sg_sum;
+                }
+                sycl::group_barrier(item.get_group());
+                int32_t wg_exc = 0;
+                for (uint32_t s = 0; s < sg_id; ++s) {
+                    wg_exc += warp_sums[s];
+                }
+                if (valid) {
+                    const int32_t pos = blk_off[item.get_group(0)] + wg_exc + sg_exc;
+                    if (pos < (int32_t) n_kv_g) {
+                        indices[pos] = (int32_t) i;
+                    }
+                }
+            });
+    });
 }
 
 bool ggml_sycl_fattn_can_gather_kv(const ggml_tensor * K, const ggml_tensor * V) {
@@ -197,6 +239,7 @@ bool ggml_sycl_flash_attn_ext_sparse(ggml_backend_sycl_context & ctx, ggml_tenso
     const int64_t n_kv     = K->ne[1];
     const int64_t n_head_k = K->ne[2];
     const int64_t n_rows_m = mask->ne[1];
+    const int64_t n_blocks = (n_kv + 255) / 256;
 
     const size_t k_row = ggml_row_size(K->type, K->ne[0]);
     const size_t v_row = ggml_row_size(V->type, V->ne[0]);
@@ -205,6 +248,7 @@ bool ggml_sycl_flash_attn_ext_sparse(ggml_backend_sycl_context & ctx, ggml_tenso
 
     ggml_sycl_pool_alloc<int32_t>    idx_alloc(ctx.pool(), (size_t) n_kv_g);
     ggml_sycl_pool_alloc<int32_t>    cnt_alloc(ctx.pool(), 1);
+    ggml_sycl_pool_alloc<int32_t>    blk_alloc(ctx.pool(), (size_t) n_blocks);
     ggml_sycl_pool_alloc<uint8_t>    k_alloc(ctx.pool(), (size_t) n_head_k * n_kv_g * k_row);
     ggml_sycl_pool_alloc<uint8_t>    v_alloc(ctx.pool(), (size_t) n_head_k * n_kv_g * v_row);
     ggml_sycl_pool_alloc<sycl::half> m_alloc(ctx.pool(), (size_t) n_rows_m * n_kv_g);
@@ -215,11 +259,8 @@ bool ggml_sycl_flash_attn_ext_sparse(ggml_backend_sycl_context & ctx, ggml_tenso
     uint8_t *    d_V    = v_alloc.get();
     sycl::half * d_mask = m_alloc.get();
 
-    // reset with a kernel: on Level Zero a queue memset is not always ordered before the next kernel
-    stream->single_task([=]() { *d_cnt = 0; });
-
     sparse_fa_compact_mask(stream, (const sycl::half *) mask->data,
-                           d_idx, d_cnt, n_kv, n_kv_g);
+                           d_idx, d_cnt, blk_alloc.get(), n_kv, n_kv_g, n_blocks);
 
     ggml_sycl_fattn_gather_rows(stream, K, d_K, d_idx, d_cnt, n_kv_g, 1);
     ggml_sycl_fattn_gather_rows(stream, V, d_V, d_idx, d_cnt, n_kv_g, 1);
