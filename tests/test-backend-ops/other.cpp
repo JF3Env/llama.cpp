@@ -706,20 +706,20 @@ struct test_argmax : public test_case {
 
     const ggml_type type;
     const std::array<int64_t, 4> ne;
-    const bool neg_inf;
+    const float fill; // the value of all elements, 0: unique values
     const bool non_cont;
 
     std::string vars() override {
-        return VARS_TO_STR4(type, ne, neg_inf, non_cont);
+        return VARS_TO_STR4(type, ne, fill, non_cont);
     }
 
     test_argmax(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {10, 100, 1, 1},
-            bool neg_inf = false,
+            float fill = 0.0f,
             bool non_cont = false)
-        : type(type), ne(ne), neg_inf(neg_inf), non_cont(non_cont) {}
+        : type(type), ne(ne), fill(fill), non_cont(non_cont) {}
 
-    bool run_whole_graph() override { return neg_inf; }
+    bool run_whole_graph() override { return fill != 0.0f; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = non_cont
@@ -745,8 +745,8 @@ struct test_argmax : public test_case {
             if (t->view_src != NULL || t->op != GGML_OP_NONE) {
                 continue;
             }
-            if (neg_inf && strcmp(t->name, "a") == 0) {
-                std::vector<float> data(ggml_nelements(t), -INFINITY);
+            if (fill != 0.0f && strcmp(t->name, "a") == 0) {
+                std::vector<float> data(ggml_nelements(t), fill);
                 ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
             } else if (t->type == GGML_TYPE_F32) {
                 // initialize with unique values to avoid ties
@@ -765,7 +765,7 @@ struct test_argmax : public test_case {
     }
 
     double err(const float * a, const float * b, size_t n) override {
-        if (neg_inf) {
+        if (fill != 0.0f) {
             for (size_t i = 0; i < n; i++) {
                 if (a[i] < 0.0f || a[i] >= (float) ne[0] || b[i] < 0.0f || b[i] >= (float) ne[0]) {
                     return INFINITY;
@@ -2050,6 +2050,33 @@ struct test_cos : public test_case {
     bool grad_precise() override {
         return true;
     }
+};
+
+// the elementwise ops on rows that are padded in memory
+struct test_math_view : public test_case {
+    using op_func = ggml_tensor * (*)(ggml_context *, ggml_tensor *);
+
+    const op_func                func;
+    const ggml_type              type;
+    const std::array<int64_t, 4> ne;
+
+    std::string vars() override { return VARS_TO_STR2(type, ne) + ",view=1"; }
+
+    test_math_view(op_func func, ggml_type type, std::array<int64_t, 4> ne) : func(func), type(type), ne(ne) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_4d(ctx, type, ne[0]*2, ne[1], ne[2], ne[3]);
+        ggml_set_name(a, "a");
+        a = ggml_view_4d(ctx, a, ne[0], ne[1], ne[2], ne[3], a->nb[1], a->nb[2], a->nb[3], 0);
+        ggml_set_name(a, "view_of_a");
+
+        ggml_tensor * out = func(ctx, a);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override { init_tensor_uniform(ggml_get_tensor(ctx, "a"), 0.1f, 10.0f); }
 };
 
 // GGML_OP_CLAMP
@@ -4349,11 +4376,14 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1024, 12, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {2000, 10, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}));
-    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1,     1, 1, 1}, true));
-    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {512,   4, 1, 1}, true));
-    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}, true));
-    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {100,  10, 1, 1}, false, true));
-    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}, false, true));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1,     1, 1, 1}, -INFINITY));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {512,   4, 1, 1}, -INFINITY));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}, -INFINITY));
+    for (int64_t n : { 1, 512, 5438, 32768 }) {
+        test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {n, 3, 1, 1}, NAN));
+    }
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {100,  10, 1, 1}, 0.0f, true));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}, 0.0f, true));
 
     for (int ne3 : {1, 3}) { // CUDA backward pass only supports ne3 == 1
         test_cases.emplace_back(new test_repeat(GGML_TYPE_F32, {10, 5, 4, ne3}, {1, 1, 1, 1}));
@@ -4752,6 +4782,10 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         test_cases.emplace_back(new test_ceil      (type));
         test_cases.emplace_back(new test_round     (type));
         test_cases.emplace_back(new test_trunc     (type));
+        for (auto func : { ggml_sqr, ggml_sqrt, ggml_log, ggml_sin, ggml_cos }) {
+            test_cases.emplace_back(new test_math_view(func, type, {7, 1, 5, 3}));
+            test_cases.emplace_back(new test_math_view(func, type, {130, 5, 2, 2}));
+        }
         test_cases.emplace_back(new test_sqr       (type, {7, 1, 5, 3}));
         test_cases.emplace_back(new test_sqr       (type, {1024, 1024, 1, 1}));
         test_cases.emplace_back(new test_sqrt      (type, {7, 1, 5, 3}));

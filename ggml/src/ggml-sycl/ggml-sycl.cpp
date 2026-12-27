@@ -3388,11 +3388,11 @@ static void argmax_f32_i32_sycl(ggml_backend_sycl_context & ctx, const float * x
                 const int row = item_ct1.get_global_id(1);
 
                 float max_val = -INFINITY;
-                int max_idx = -1;
+                int max_idx = tid;  // stays if no value is above -INFINITY
 
                 for (int col = tid; col < ncols; col += 256) {
                     float val = x[row * ncols + col];
-                    if (val > max_val || (max_idx < 0 && val == max_val)) {
+                    if (val > max_val) {
                         max_val = val;
                         max_idx = col;
                     }
@@ -3408,7 +3408,7 @@ static void argmax_f32_i32_sycl(ggml_backend_sycl_context & ctx, const float * x
                         float val2 = shared_data[tid + stride];
                         int   idx1 = shared_indices[tid];
                         int   idx2 = shared_indices[tid + stride];
-                        if (val2 > val1 || (val2 == val1 && idx2 >= 0 && (idx1 < 0 || idx2 < idx1))) {
+                        if (val2 > val1 || (val2 == val1 && idx2 < idx1)) {
                             shared_data[tid] = val2;
                             shared_indices[tid] = idx2;
                         }
@@ -9579,7 +9579,6 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_COS:
         case GGML_OP_LOG:
         case GGML_OP_LEAKY_RELU:
-            return ggml_is_contiguous(op->src[0]);
         case GGML_OP_CLAMP:
         case GGML_OP_NORM:
         case GGML_OP_L2_NORM:
