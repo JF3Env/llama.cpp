@@ -77,6 +77,7 @@ extern int g_ggml_sycl_enable_fusion;
 extern int g_ggml_sycl_moe_tiles;
 extern std::atomic<uint64_t> g_ggml_sycl_layout_changes; // of weights, in place: launches recorded before read the old layout
 extern int g_ggml_sycl_dense_fp32;
+extern int g_ggml_sycl_output_search;
 extern int g_ggml_sycl_fuse_conv_window;
 extern int g_ggml_sycl_enable_esimd;
 extern int g_ggml_sycl_mmid_esimd;
@@ -487,6 +488,7 @@ struct ggml_tensor_extra_gpu {
   dpct::event_ptr events[GGML_SYCL_MAX_DEVICES]
                         [GGML_SYCL_MAX_STREAMS]; // events for synchronizing multiple GPUs
   optimize_feature optimized_feature;
+  void * copy = nullptr; // another form of the data that some kernels read: the sketch of an output matrix (output-search.hpp)
 };
 
 extern int g_ggml_sycl_use_level_zero_api;

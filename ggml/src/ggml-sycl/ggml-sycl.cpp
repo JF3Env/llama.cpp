@@ -72,6 +72,7 @@
 #include "ggml-sycl/heads.hpp"
 #include "ggml-sycl/hyper-connection.hpp"
 #include "ggml-sycl/moe-tiles.hpp"
+#include "ggml-sycl/output-search.hpp"
 #include "ggml-sycl/element_wise.hpp"
 #include "ggml-sycl/fusion.hpp"
 #include "ggml-sycl/fwht.hpp"
@@ -132,6 +133,7 @@ int g_ggml_sycl_enable_fusion = 1;
 int g_ggml_sycl_moe_tiles = 1;
 std::atomic<uint64_t> g_ggml_sycl_layout_changes{ 0 };
 int g_ggml_sycl_dense_fp32 = 1;
+int g_ggml_sycl_output_search = 1;
 int g_ggml_sycl_fa_few = 1;
 int g_ggml_sycl_fuse_conv_window = 1;
 int g_ggml_sycl_enable_esimd = 1;
@@ -498,6 +500,7 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_enable_fusion = ggml_sycl_get_env("GGML_SYCL_ENABLE_FUSION", 1);
         g_ggml_sycl_moe_tiles = ggml_sycl_get_env("GGML_SYCL_MOE_TILES", 1);
         g_ggml_sycl_dense_fp32 = ggml_sycl_get_env("GGML_SYCL_DENSE_FP32", 1);
+        g_ggml_sycl_output_search = ggml_sycl_get_env("GGML_SYCL_OUTPUT_SEARCH", 1);
         g_ggml_sycl_fa_few = ggml_sycl_get_env("GGML_SYCL_FA_FEW", 1);
         g_ggml_sycl_fuse_conv_window = ggml_sycl_get_env("GGML_SYCL_FUSE_CONV_WINDOW", 1);
         g_ggml_sycl_enable_esimd = ggml_sycl_get_env("GGML_SYCL_ENABLE_ESIMD", 1);
@@ -875,6 +878,7 @@ struct ggml_backend_sycl_buffer_context {
 
         //release extra used by tensors
         for (ggml_tensor_extra_gpu * extra : tensor_extras) {
+            ggml_sycl_free_device(extra->copy, *stream);
             release_extra_gpu(extra);
         }
 
@@ -911,7 +915,7 @@ static void ggml_sycl_forget_layout(const ggml_tensor * tensor, size_t size) {
     }
     const ggml_tensor *      w   = tensor->view_src != nullptr ? tensor->view_src : tensor;
     const optimize_feature & has = extra->optimized_feature;
-    if (!has.reorder && !has.tiles) {
+    if (!has.reorder && !has.tiles && extra->copy == nullptr) {
         return;
     }
     if (size != ggml_nbytes(w)) {
@@ -919,6 +923,8 @@ static void ggml_sycl_forget_layout(const ggml_tensor * tensor, size_t size) {
     }
     sycl::queue & q = *static_cast<ggml_backend_sycl_buffer_context *>(w->buffer->context)->stream;
     q.wait();
+    ggml_sycl_free_device(extra->copy, q);
+    extra->copy              = nullptr;
     extra->optimized_feature = {};
     ++g_ggml_sycl_layout_changes;
 }
@@ -7391,6 +7397,9 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             n_fused = ggml_sycl_try_fuse_flash_attn_ext_few(*sycl_ctx, cgraph, i);
         }
         if (n_fused == 0) {
+            n_fused = ggml_sycl_try_fuse_output_search(*sycl_ctx, cgraph, i);
+        }
+        if (n_fused == 0) {
             n_fused = ggml_sycl_try_fuse_block_select(*sycl_ctx, cgraph, i);
         }
         if (n_fused > 0) {
@@ -7703,6 +7712,9 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
         if (node_op == GGML_OP_MUL_MAT_ID) {
             ggml_sycl_prepare_moe_tiles(*ctx, cgraph, i);
         }
+        if (node_op == GGML_OP_MUL_MAT) {
+            ggml_sycl_prepare_output_search(*ctx, cgraph, i);
+        }
 
         // Reorder expert weights before recording, so the reorder state that
         // ggml_sycl_mul_mat_id_needs_sync() sees is the one the recorded graph runs with.
@@ -7941,7 +7953,7 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
             i += n - 1;
             continue;
         }
-        if (const int n = std::max({ ggml_sycl_match_heads(ctx, cgraph, i), ggml_sycl_match_flash_attn_ext_few(ctx, cgraph, i), ggml_sycl_match_block_select(ctx, cgraph, i) })) {
+        if (const int n = std::max({ ggml_sycl_match_heads(ctx, cgraph, i), ggml_sycl_match_flash_attn_ext_few(ctx, cgraph, i), ggml_sycl_match_output_search(ctx, cgraph, i), ggml_sycl_match_block_select(ctx, cgraph, i) })) {
             add_alloc_deps(i, i + n - 1);
             i += n - 1;
             continue;
