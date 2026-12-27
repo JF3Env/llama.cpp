@@ -60,7 +60,6 @@ CATEGORIES = {"prose": "writing", "code": "coding", "math": "math"}
 
 SERVER_ARGS = shlex.split("-c 409600 -b 512 -ub 512 -np 1 -t 10 -ngl 99 -fa on -ctk q8_0 -ctv q8_0 -lzm off --jinja -lv 3")
 DRAFT_ARGS = shlex.split("-ngld 99 --spec-type draft-dflash2 --spec-draft-n-max 7")
-DRAFT_VOCAB_ARGS = ["--spec-draft-vocab", "32768"]  # not in upstream
 
 SERVER_ENV = {
     "ONEAPI_DEVICE_SELECTOR": "level_zero:0",
@@ -238,19 +237,12 @@ def server_env(variant):
     return env
 
 
-def server_has(variant, option):
-    res = subprocess.run([str(variant.bin / "llama-server"), "--help"], env=server_env(variant), capture_output=True, text=True, check=True)
-    return option in res.stdout + res.stderr
-
-
 @contextlib.contextmanager
 def server(variant, opts, card):
     if card.users():
         sys.exit(f"the card is in use by pid {' '.join(card.users())}")
     draft = variant.draft or opts.draft
     spec = [] if draft in (None, "none") else ["-md", draft, *DRAFT_ARGS]
-    if spec and server_has(variant, DRAFT_VOCAB_ARGS[0]):
-        spec += DRAFT_VOCAB_ARGS
     extra = ["--spec-synth-len", str(opts.accept)] if opts.mode == "synth" else []
     if opts.context:
         HISTORY.mkdir(parents=True, exist_ok=True)

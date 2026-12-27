@@ -97,6 +97,17 @@ Checks, UD-Q4_K_XL, the old master against the merge:
 
 Contexts of 100k and 400k tokens were not measured with the merge. The texts differ between the two versions (24 of 48 equal on the B70), each version repeats its own texts.
 
+## Audit of the master of the fork, 2026-12-27
+
+Compared with `master`: all local and remote branches, the uncommitted changes of all worktrees, and what each merge dropped. Found missing and added:
+
+- 1.1a: `SQR`, `SQRT`, `SIN`, `COS`, `LOG` and `LEAKY_RELU` of rows that are not contiguous run on the card. The master gave them to the CPU.
+- 1.1b: `ARGMAX` of a row with only NaN gave the index -1 below 8192 columns, now 0 as on the CPU.
+- The ordered list of rows in `fattn-sparse.cpp` (off by default). The merge of upstream took the version with an atomic counter, whose order changes from run to run.
+- Test cases of 1.4, 2.3a, 2.14, 2.16 and 6.1.
+
+Dropped by the merge and not needed: our row lists in the XMX, tile and vector attention, the flat `CONCAT` and the `IQ4_NL` table helper, upstream has its own versions of all of them.
+
 ## New branches alone, on upstream `fd36a77cf`
 
 B70, UD-Q4_K_XL, Q8_0 K/V, `GGML_SYCL_F16=ON`, prompt speed in tok/s, mean of two runs (32768 tokens: one run). The speed of the generation without drafter does not change (86 tok/s).
@@ -116,11 +127,21 @@ B70, UD-Q4_K_XL, Q8_0 K/V, `GGML_SYCL_F16=ON`, prompt speed in tok/s, mean of tw
 
 `up/all` = upstream `fd36a77cf` and all `up/*` branches. B70, UD-Q4_K_XL, Q8_0 K/V.
 
-| Step added to `up/all` | Prompt of 4096 | Generation | Time of a round with the drafter |
+| Step added to `up/all` | Prompt of 4096 | Generation |
+|---|---|---|
+| 2.12, 2.13, 2.14, 2.15 | 2958 of 3048 tok/s | 122 of 134 tok/s |
+| 2.16, 1.12, rows of skipped experts in 2.2 | 3050 of 3048 tok/s | 123 of 133 tok/s |
+
+With the drafter, 3.12 included, short prompts with tools, sampled, 64 prompts in 2 interleaved blocks for each version:
+
+| Version | Speed | Round | Mean accepted length |
 |---|---|---|---|
-| 2.12, 2.13, 2.14, 2.15 | 2958 of 3048 tok/s | 122 of 134 tok/s | +14.7 % (short), +14.9 % (100k), +17.9 % (400k) |
-| 2.16, 1.12, rows of skipped experts in 2.2 | 3050 of 3048 tok/s | 123 of 133 tok/s | +14.1 % (8 requests, with the kernel trace) |
-| 3.12 | not measured | not measured | +8.7 % (short, 64 requests) |
+| master of the fork | 325.0 tok/s | 10.57 ms | 3.06 |
+| `up/all` | 325.4 tok/s | 11.23 ms (+5.4 %, 95 % interval +4.5 to +7.0) | 3.25 |
+
+The difference of the accepted length is not significant (95 % interval -1 to +15 %).
+
+Earlier numbers of this section (+8.7 to +17.9 % for a round) were wrong and are removed: `spec_bench.py` gave `--spec-draft-vocab 32768` to each binary that knows the option, so only the master ran with a cut vocabulary in the drafter. The script gives no such option any more.
 
 The time of a round is the fair number: the texts differ, and so do the accepted tokens. All 27601 cases of `test-backend-ops` passed before 3.12 was added.
 
