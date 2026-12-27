@@ -33,12 +33,12 @@ From `git diff up/all master`, without documents and profiling tools. Eleven ups
 
 | Part | Where | Target | Gain |
 | --- | --- | --- | --- |
-| attention with row lists: staged tiles, tiles shared by turns, empty tiles skipped | `fattn-dpas.cpp` | B70 | +1.6 % prompt speed, branch `up/2.12-sycl-attention-row-lists`, merged, 4912 of 4912 attention tests pass |
+| attention with row lists: staged tiles, tiles shared by turns, empty tiles skipped | `fattn-dpas.cpp` | B70 | `up/2.12-sycl-attention-row-lists`, on the fork, base `fd36a77cf` |
 | oneDNN: deterministic products, products kept | `gemm.hpp`, `common.hpp` | B70 | see the first table |
-| hyper-connections joined with the norm, the shared expert and the MoE sum | `fusion.cpp`, `dsv4-hc.cpp`, `binbcast.cpp` | B70 | trace of a batch of 512: output of the hyper-connections 10.4 -> 5.1 ms, sum of the experts about 12 -> 3.3 ms. The sum is written as `up/2.13-sycl-moe-weighted-sum`, not built |
+| hyper-connections joined with the norm, the shared expert and the MoE sum | `fusion.cpp`, `dsv4-hc.cpp`, `binbcast.cpp` | B70 | the output of the hyper-connections with whole vectors is `up/2.15-sycl-hc-post-vec4`, on the fork. The sum of the experts (`up/2.13-sycl-moe-weighted-sum`, 2610 -> 2693 tok/s) is not sent: the open PR 36043 of another author does the same. Open: the joined kernels |
 | delta net with its norm, gate and convolution window in one launch | `gated_delta_net.cpp`, `ssm_conv.cpp`, `norm.cpp` | B70 | open |
 | rope and Walsh-Hadamard transform that write straight into the cache | `rope.cpp`, `fwht.cpp`, `set_rows.cpp` | B70 | open |
-| lightning indexer that reads Q8_0 keys in place, on by default | `lightning-indexer.cpp` | B70 | the existing switch `GGML_SYCL_LIGHTNING_INDEXER=1` alone gives +6 % prompt speed (2610 -> 2773 tok/s), the kernel for Q8_0 keys is open |
+| lightning indexer that reads Q8_0 keys in place, on by default | `lightning-indexer.cpp` | B70 | `up/2.14-sycl-indexer-q8-keys`, on the fork. Open: the keys of a row list read without the GET_ROWS before |
 | two block selections in one launch | `top-k-mask.cpp`, `topk-radix.cpp`, `topk-moe.cpp` | B70 | open |
 | older single-expert kernels (ESIMD and reordered) | `dmmv.cpp`, `mmvq.cpp`, `esimd.hpp` | B70 | probably replaced by the expert tiles, to be checked |
 | activations kept in Q8_1 (`GGML_SYCL_Q8_1_CACHE`) | `ggml-sycl.cpp` | B70 | open |
@@ -69,6 +69,8 @@ B70, UD-Q4_K_XL, K and V in Q8_0, both built with `GGML_SYCL_F16=ON`, `up/all` a
 
 With `GGML_SYCL_F16=OFF`, the published kernel chain reads the prompt at 1857 tok/s. The numbers in issue 35954 were measured that way.
 
+With 2.12 and 2.13, `up/all` reads the prompt at 2693 tok/s, with the indexer switch at about 2850 tok/s.
+
 With 2.12, `up/all` reads the prompt at 2610 tok/s, with the indexer switch at 2773 tok/s, against 3053 tok/s for `master`.
 
 ## Upstream in the master of the fork, 2026-12-27
@@ -94,3 +96,38 @@ Checks, UD-Q4_K_XL, the old master against the merge:
 | RTX 4070, experts on GPU and CPU, drafter, 48 prompts, about 540 tokens of context, greedy | 26.42 ms per round | 26.46 ms per round |
 
 Contexts of 100k and 400k tokens were not measured with the merge. The texts differ between the two versions (24 of 48 equal on the B70), each version repeats its own texts.
+
+## New branches alone, on upstream `fd36a77cf`
+
+B70, UD-Q4_K_XL, Q8_0 K/V, `GGML_SYCL_F16=ON`, prompt speed in tok/s, mean of two runs (32768 tokens: one run). The speed of the generation without drafter does not change (86 tok/s).
+
+| Branch | Prompt | Upstream | Branch alone | Gain |
+|---|---|---|---|---|
+| 2.12 | 4096 | 2188 | 2462 | +12.5 % |
+| 2.12 | 32768 | 1823 | 1884 | +3.3 % |
+| 2.14 | 4096 | 2189 | 2237 | +2.2 % |
+| 2.14 (upstream with the switch on) | 32768 | 1823 | 2097 | +15.0 % |
+| 2.15 | 4096 | 2188 | 2239 | +2.3 % |
+| 2.16 | 4096 | 2190 | 2215 | +1.2 % |
+
+`test-llama-archs` fails for the MoE variant of `glm5-next` with plain upstream too (2 of 2 runs), PR 35259 corrects it.
+
+## All branches together against the master of the fork
+
+`up/all` = upstream `fd36a77cf` and all `up/*` branches. B70, UD-Q4_K_XL, Q8_0 K/V.
+
+| Step added to `up/all` | Prompt of 4096 | Generation | Time of a round with the drafter |
+|---|---|---|---|
+| 2.12, 2.13, 2.14, 2.15 | 2958 of 3048 tok/s | 122 of 134 tok/s | +14.7 % (short), +14.9 % (100k), +17.9 % (400k) |
+| 2.16, 1.12, rows of skipped experts in 2.2 | 3050 of 3048 tok/s | 123 of 133 tok/s | +14.1 % (8 requests, with the kernel trace) |
+| 3.12 | not measured | not measured | +8.7 % (short, 64 requests) |
+
+The time of a round is the fair number: the texts differ, and so do the accepted tokens. All 27601 cases of `test-backend-ops` passed before 3.12 was added.
+
+- `up/1.12-sycl-strided-mat-vec-f32`: a strided BF16 or F16 weight with an input that is not F32 stops at an assert, in upstream too.
+- `up/2.16-sycl-conv-window-in-place`: on top of the open PR 35866 (cwriter), which does the same for one token. Send it only after that PR is merged.
+- `up/3.12-dflash-graph`: a scale by 1.0 and an output that nobody reads kept the output search (2.9) and the DFlash kernels (2.10c) from the draft graph. No gain without these two.
+- Prompts of the gated delta net: the open PR 35005 (cwriter) works on it. Compare it with our kernel first.
+
+Open, from the kernel trace with the drafter (ms for each round, all branches against the master of the fork): gated delta net of a prompt with its convolution, norms and state copies; the scan of the output search (0.72 against 0.40); the full top-k of the target (0.20 against 0); 44 small copies from the host against 0.3.
+Open without a drafter: 908 kernel launches for a token against 527, measured before 2.16. Many of them are the norms, gates and copies around the gated delta net.
