@@ -551,6 +551,7 @@ struct sdpa_partition {
 // Counters in device memory for the work groups of a launch. They start at 0 and keep their values from launch to launch.
 struct ggml_sycl_group_counters {
     uint32_t router_done[16];
+    uint32_t delta_net_readers[32];  // see delta-net-kernels.hpp
 };
 
 struct ggml_backend_sycl_context {

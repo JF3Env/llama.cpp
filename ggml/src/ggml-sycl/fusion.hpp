@@ -19,8 +19,15 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
 // Tensors without memory count as disjoint: graph_optimize runs before the allocation.
 bool ggml_sycl_spans_disjoint(const ggml_tensor * a, const ggml_tensor * b);
 
+// for kernels that can work in place
+bool ggml_sycl_same_or_disjoint(const ggml_tensor * a, const ggml_tensor * b);
+
 // true if a product has a factor that the kernel must apply (ggml_mul_mat_ext)
 bool ggml_sycl_has_scale(const ggml_tensor * mul_mat);
+
+template <typename T> T * ggml_sycl_data_of(const ggml_tensor * t) {
+    return static_cast<T *>(t->data);
+}
 
 // the tensor that owns the memory of t
 const ggml_tensor * ggml_sycl_view_root(const ggml_tensor * t);
@@ -29,6 +36,10 @@ const ggml_tensor * ggml_sycl_view_root(const ggml_tensor * t);
 bool ggml_sycl_is_idle(const ggml_tensor * node);
 
 struct ggml_backend_graph_optimize_params;
+
+// source i of the node, or the owner of its memory if it is a view. Null if this tensor is not the result of `op`.
+const ggml_tensor * ggml_sycl_source(const ggml_tensor * node, int i, ggml_op op);
+const ggml_tensor * ggml_sycl_source(const ggml_tensor * node, int i, ggml_unary_op op);
 
 // true if t has all values of the result `of`, in the same order and without gaps
 bool ggml_sycl_is_whole(const ggml_tensor * t, const ggml_tensor * of);

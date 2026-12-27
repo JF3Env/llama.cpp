@@ -171,6 +171,12 @@ template <int N> static ESIMD_INLINE simd<float, N> sigmoid(simd<float, N> x) {
     return 1.0f / (1.0f + exp2(simd<float, N>(x * -LOG2_E)));
 }
 
+// log(1 + exp(x))
+template <int N> static ESIMD_INLINE simd<float, N> softplus(simd<float, N> x) {
+    simd<float, N> small = log2(simd<float, N>(1.0f + exp2(simd<float, N>(abs<float>(x) * -LOG2_E)))) * LN_2;
+    return small + max<float>(x, simd<float, N>(0.0f));
+}
+
 // The Hadamard transform of each block of `size` values, a power of 2. Every step takes the lowest bit of the index and puts it on top, so after all bits the values are in their order again.
 template <int N> static ESIMD_INLINE void hadamard(simd<float, N> & v, int size) {
     for (int step = 1; step < N; step *= 2) {

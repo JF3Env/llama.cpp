@@ -65,6 +65,7 @@
 #include "ggml-sycl/add-id.hpp"
 #include "ggml-sycl/backend.hpp"
 #include "ggml-sycl/common.hpp"
+#include "ggml-sycl/delta-net.hpp"
 #include "ggml-sycl/dense.hpp"
 #include "ggml-sycl/fattn-few.hpp"
 #include "ggml-sycl/moe-tiles.hpp"
@@ -7370,7 +7371,10 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             continue;
         }
 
-        int n_fused = ggml_sycl_try_fuse_moe_tiles(*sycl_ctx, cgraph, i);
+        int n_fused = ggml_sycl_try_fuse_delta_net(*sycl_ctx, cgraph, i);
+        if (n_fused == 0) {
+            n_fused = ggml_sycl_try_fuse_moe_tiles(*sycl_ctx, cgraph, i);
+        }
         if (n_fused == 0) {
             n_fused = ggml_sycl_try_fuse_mul_mats(*sycl_ctx, cgraph, i);
         }
@@ -7916,11 +7920,11 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
     };
     for (int i = 0; i < cgraph->n_nodes; ++i) {
-        i = std::max({ i, ggml_sycl_gather_moe_tiles(ctx, cgraph, i, params), ggml_sycl_gather_mul_mats(ctx, cgraph, i) });
+        i = std::max({ i, ggml_sycl_gather_delta_net(ctx, cgraph, i, params), ggml_sycl_gather_moe_tiles(ctx, cgraph, i, params), ggml_sycl_gather_mul_mats(ctx, cgraph, i) });
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         // these runs got their dependencies when they were gathered
-        if (const int n = ggml_sycl_match_moe_tiles(ctx, cgraph, i)) {
+        if (const int n = std::max({ ggml_sycl_match_delta_net(ctx, cgraph, i), ggml_sycl_match_moe_tiles(ctx, cgraph, i) })) {
             i += n - 1;
             continue;
         }

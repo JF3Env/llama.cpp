@@ -53,6 +53,16 @@ static int sycl_node_idx(const ggml_cgraph * cgraph, const ggml_tensor * t, int 
     return -1;
 }
 
+const ggml_tensor * ggml_sycl_source(const ggml_tensor * node, int i, ggml_op op) {
+    const ggml_tensor * t = node != nullptr && node->src[i] != nullptr ? ggml_sycl_view_root(node->src[i]) : nullptr;
+    return t != nullptr && t->op == op ? t : nullptr;
+}
+
+const ggml_tensor * ggml_sycl_source(const ggml_tensor * node, int i, ggml_unary_op op) {
+    const ggml_tensor * t = ggml_sycl_source(node, i, GGML_OP_UNARY);
+    return t != nullptr && ggml_get_unary_op(t) == op ? t : nullptr;
+}
+
 bool ggml_sycl_is_whole(const ggml_tensor * t, const ggml_tensor * of) {
     return ggml_sycl_view_root(t) == of && t->view_offs == 0 && ggml_nelements(t) == ggml_nelements(of) && ggml_is_contiguous(t) && ggml_is_contiguous(of);
 }
@@ -191,6 +201,10 @@ int ggml_sycl_match_run(const ggml_cgraph * cgraph, int i, const std::vector<con
 
 bool ggml_sycl_has_scale(const ggml_tensor * mul_mat) {
     return ggml_get_src_scale(mul_mat, 0) != nullptr || ggml_get_src_scale(mul_mat, 1) != nullptr;
+}
+
+bool ggml_sycl_same_or_disjoint(const ggml_tensor * a, const ggml_tensor * b) {
+    return a->data == b->data || ggml_sycl_spans_disjoint(a, b);
 }
 
 // mul_mat(gate) + mul_mat(up) + GLU: graph shape and tensor properties only. Backend state
