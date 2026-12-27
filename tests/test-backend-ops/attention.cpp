@@ -1214,7 +1214,7 @@ struct test_top_k_rows : public test_top_k_mask {
         ggml_tensor * args[] = { top_k, s, blocks, extra };
         ggml_tensor * out = ggml_custom_4d(ctx, type_res, n_res, ne1, 1, ns, args, 4, nullptr, GGML_N_TASKS_MAX,
                 const_cast<char *>("ggml_internal_top_k_rows"));
-        const int32_t params[3] = { (int32_t) n_kv, (int32_t) n_group, (int32_t) std::max<int64_t>(n_blk, 1) };
+        const int32_t params[3] = { (int32_t) n_kv, (int32_t) n_group, blocks ? 0 : (int32_t) std::max<int64_t>(n_blk, 1) };
         memcpy(&out->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
         ggml_set_name(out, "out");
 
