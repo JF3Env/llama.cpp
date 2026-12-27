@@ -92,6 +92,11 @@ template <typename T, int N> static ESIMD_INLINE simd<T, N> load(const void * fr
     return load<T, N>(from, properties{ alignment<8> });
 }
 
+template <typename T> static ESIMD_INLINE T load_one(const T * from) {
+    simd<T, 1> v = block_load<T, 1>(from);
+    return v[0];
+}
+
 // N values with a fixed distance in one message, `other` from value n on
 template <int N, typename T> static ESIMD_INLINE simd<T, N> load_some(const T * from, int first, int distance, int n, T other) {
     simd<uint32_t, N> i(0, 1);

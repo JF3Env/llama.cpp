@@ -68,6 +68,7 @@
 #include "ggml-sycl/block-select.hpp"
 #include "ggml-sycl/delta-net.hpp"
 #include "ggml-sycl/dense.hpp"
+#include "ggml-sycl/dflash.hpp"
 #include "ggml-sycl/fattn-few.hpp"
 #include "ggml-sycl/heads.hpp"
 #include "ggml-sycl/hyper-connection.hpp"
@@ -7024,6 +7025,10 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
                 const char * id = ggml_internal_op_id(dst);
                 if (id != nullptr && std::strcmp(id, "ggml_internal_top_k_rows") == 0) {
                     ggml_sycl_op_top_k_rows(ctx, dst);
+                } else if (id != nullptr && std::strcmp(id, "ggml_internal_dflash2_conv") == 0) {
+                    ggml_sycl_op_dflash2_conv(ctx, dst);
+                } else if (id != nullptr && std::strcmp(id, "ggml_internal_dflash2_selector") == 0) {
+                    ggml_sycl_op_dflash2_selector(ctx, dst);
                 } else {
                     return false;
                 }
@@ -7380,7 +7385,10 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             continue;
         }
 
-        int n_fused = ggml_sycl_try_fuse_delta_net(*sycl_ctx, cgraph, i);
+        int n_fused = ggml_sycl_try_fuse_dflash(*sycl_ctx, cgraph, i);
+        if (n_fused == 0) {
+            n_fused = ggml_sycl_try_fuse_delta_net(*sycl_ctx, cgraph, i);
+        }
         if (n_fused == 0) {
             n_fused = ggml_sycl_try_fuse_hyper_connection(*sycl_ctx, cgraph, i);
         }
@@ -7709,6 +7717,7 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
         }
 
         ggml_sycl_prepare_hyper_connection(*ctx, cgraph, i);
+        ggml_sycl_prepare_dflash(*ctx, cgraph, i);
         if (node_op == GGML_OP_MUL_MAT_ID) {
             ggml_sycl_prepare_moe_tiles(*ctx, cgraph, i);
         }
@@ -7945,6 +7954,10 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
     };
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (const int n = ggml_sycl_match_dflash(ctx, cgraph, i)) {
+            i += n - 1;
+            continue;
+        }
         i = std::max({ i, ggml_sycl_gather_delta_net(ctx, cgraph, i, params), ggml_sycl_gather_hyper_connection(ctx, cgraph, i, params), ggml_sycl_gather_moe_tiles(ctx, cgraph, i, params), ggml_sycl_gather_mul_mats(ctx, cgraph, i) });
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
@@ -7953,7 +7966,7 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
             i += n - 1;
             continue;
         }
-        if (const int n = std::max({ ggml_sycl_match_heads(ctx, cgraph, i), ggml_sycl_match_flash_attn_ext_few(ctx, cgraph, i), ggml_sycl_match_output_search(ctx, cgraph, i), ggml_sycl_match_block_select(ctx, cgraph, i) })) {
+        if (const int n = std::max({ ggml_sycl_match_dflash(ctx, cgraph, i), ggml_sycl_match_heads(ctx, cgraph, i), ggml_sycl_match_flash_attn_ext_few(ctx, cgraph, i), ggml_sycl_match_output_search(ctx, cgraph, i), ggml_sycl_match_block_select(ctx, cgraph, i) })) {
             add_alloc_deps(i, i + n - 1);
             i += n - 1;
             continue;
@@ -8518,8 +8531,19 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_CUSTOM:
             {
                 const char * id = ggml_internal_op_id(op);
-                return id != nullptr && std::strcmp(id, "ggml_internal_top_k_rows") == 0 &&
-                       ggml_sycl_internal_top_k_rows_supported(op);
+                if (id == nullptr) {
+                    return false;
+                }
+                if (std::strcmp(id, "ggml_internal_top_k_rows") == 0) {
+                    return ggml_sycl_internal_top_k_rows_supported(op);
+                }
+                if (std::strcmp(id, "ggml_internal_dflash2_conv") == 0) {
+                    return ggml_sycl_internal_dflash2_conv_supported(op);
+                }
+                if (std::strcmp(id, "ggml_internal_dflash2_selector") == 0) {
+                    return ggml_sycl_internal_dflash2_selector_supported(op, device);
+                }
+                return false;
             }
         case GGML_OP_POOL_2D:
         case GGML_OP_POOL_1D:
