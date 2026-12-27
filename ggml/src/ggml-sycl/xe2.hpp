@@ -92,6 +92,12 @@ template <typename T, int N> static ESIMD_INLINE simd<T, N> load(const void * fr
     return load<T, N>(from, properties{ alignment<8> });
 }
 
+// N values with a fixed distance in one message, `other` from value n on
+template <int N, typename T> static ESIMD_INLINE simd<T, N> load_some(const T * from, int first, int distance, int n, T other) {
+    simd<uint32_t, N> i(0, 1);
+    return gather<T, N>(from, simd<uint32_t, N>((i * distance + first) * sizeof(T)), simd_mask<N>(i < (uint32_t) n), simd<T, N>(other));
+}
+
 // weights are used once, they stay out of L1
 template <int WORDS> static ESIMD_INLINE simd<uint32_t, WORDS> load_weights(const void * from) {
     return load<uint32_t, WORDS>(from, properties{ cache_hint_L1<cache_hint::uncached>, cache_hint_L2<cache_hint::cached>, alignment<8> });

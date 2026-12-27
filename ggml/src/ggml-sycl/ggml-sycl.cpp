@@ -69,6 +69,7 @@
 #include "ggml-sycl/delta-net.hpp"
 #include "ggml-sycl/dense.hpp"
 #include "ggml-sycl/fattn-few.hpp"
+#include "ggml-sycl/heads.hpp"
 #include "ggml-sycl/hyper-connection.hpp"
 #include "ggml-sycl/moe-tiles.hpp"
 #include "ggml-sycl/element_wise.hpp"
@@ -7384,6 +7385,9 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             n_fused = ggml_sycl_try_fuse_mul_mats(*sycl_ctx, cgraph, i);
         }
         if (n_fused == 0) {
+            n_fused = ggml_sycl_try_fuse_heads(*sycl_ctx, cgraph, i);
+        }
+        if (n_fused == 0) {
             n_fused = ggml_sycl_try_fuse_flash_attn_ext_few(*sycl_ctx, cgraph, i);
         }
         if (n_fused == 0) {
@@ -7937,7 +7941,7 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
             i += n - 1;
             continue;
         }
-        if (const int n = std::max({ ggml_sycl_match_flash_attn_ext_few(ctx, cgraph, i), ggml_sycl_match_block_select(ctx, cgraph, i) })) {
+        if (const int n = std::max({ ggml_sycl_match_heads(ctx, cgraph, i), ggml_sycl_match_flash_attn_ext_few(ctx, cgraph, i), ggml_sycl_match_block_select(ctx, cgraph, i) })) {
             add_alloc_deps(i, i + n - 1);
             i += n - 1;
             continue;

@@ -13,11 +13,13 @@
 #ifndef GGML_SYCL_COMMON_HPP
 #define GGML_SYCL_COMMON_HPP
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -699,9 +701,13 @@ struct ggml_backend_sycl_context {
         return group_counters;
     }
     ggml_sycl_group_counters * group_counters = nullptr;
+    std::map<std::array<int32_t, 8>, void *> rope_tables;  // by the parameters of the rope
 
     ~ggml_backend_sycl_context() {
         sycl::free(group_counters, *stream());
+        for (const auto & [parameters, table] : rope_tables) {
+            sycl::free(table, *stream());
+        }
     }
 };
 

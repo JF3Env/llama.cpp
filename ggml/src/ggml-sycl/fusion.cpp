@@ -579,3 +579,112 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
     }
     return false;
 }
+
+static const ggml_tensor * sycl_other_src(const ggml_tensor * bin, const ggml_tensor * known) {
+    return bin->src[0] == known ? bin->src[1] : bin->src[1] == known ? bin->src[0] : nullptr;
+}
+
+static bool sycl_rope_params_ok(const ggml_tensor * rope, bool allow_f16_src, bool allow_q8_dst, const ggml_tensor * sr) {
+    const int mode   = ggml_get_op_params_i32(rope, 2);
+    const int n_dims = ggml_get_op_params_i32(rope, 1);
+    const int n_offs = ggml_get_op_params_i32(rope, 15);
+    if (rope->src[0]->ne[0] % 2 != 0 || n_dims % 2 != 0 || n_offs != 0 ||
+            rope->src[1]->type != GGML_TYPE_I32 ||
+            (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX &&
+             mode != GGML_ROPE_TYPE_MROPE && mode != GGML_ROPE_TYPE_IMROPE)) {
+        return false;
+    }
+    if (mode & GGML_ROPE_TYPE_MROPE) {
+        const int32_t * sections = (const int32_t *) rope->op_params + 11;
+        if ((sections[0] <= 0 && sections[1] <= 0 && sections[2] <= 0) ||
+                sections[0] + sections[1] + sections[2] + sections[3] <= 0) {
+            return false;
+        }
+    }
+    if (!allow_f16_src && rope->src[0]->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (rope->src[0]->type != GGML_TYPE_F32 && rope->src[0]->type != GGML_TYPE_F16) {
+        return false;
+    }
+    if (sr != nullptr) {
+        if (rope->src[0]->ne[3] != 1 || sr->src[1]->type != GGML_TYPE_I64) {
+            return false;
+        }
+        if (sr->type == GGML_TYPE_Q8_0) {
+            return allow_q8_dst && rope->src[0]->ne[0] % QK8_0 == 0 && rope->src[0]->ne[0] <= 512 &&
+                   sr->nb[1] % sizeof(block_q8_0) == 0;
+        }
+        return sr->type == GGML_TYPE_F32 || sr->type == GGML_TYPE_F16;
+    }
+    return rope->type == GGML_TYPE_F32 || rope->type == GGML_TYPE_F16;
+}
+
+int ggml_sycl_match_kpool_rope_set_rows(const ggml_cgraph * cgraph, int i, ggml_sycl_kpool_nodes & k) {
+    if (!g_ggml_sycl_enable_fusion || i + 12 >= cgraph->n_nodes || cgraph->nodes[i]->op != GGML_OP_GET_ROWS) {
+        return -1;
+    }
+    const ggml_tensor * rows   = cgraph->nodes[i];
+    const ggml_tensor * pooled = cgraph->nodes[i + 1];
+    const int64_t       n_dims = pooled->ne[0], n_members = pooled->ne[1], n_new = pooled->ne[2];
+    if (pooled->op != GGML_OP_RESHAPE || pooled->src[0] != rows || pooled->ne[3] != 1 || n_members < 2 || n_members > 8 || n_dims != rows->ne[0] || n_members * n_new != rows->ne[1] ||
+        rows->ne[2] != 1 || rows->ne[3] != 1 || !ggml_is_contiguous(pooled)) {
+        return -1;
+    }
+
+    const int           first_view = i + 2, idx_scale = first_view + 2 * (int) n_members;
+    const ggml_tensor * sum = nullptr;
+    if (idx_scale + 6 >= cgraph->n_nodes) {
+        return -1;
+    }
+    for (int m = 0; m < n_members; ++m) {
+        const ggml_tensor * view = cgraph->nodes[first_view + 2 * m];
+        const ggml_tensor * next = cgraph->nodes[first_view + 2 * m + 1];
+        if (view->op != GGML_OP_VIEW || view->src[0] != pooled || view->view_offs != (size_t) m * pooled->nb[1] || view->ne[0] != n_dims || ggml_nrows(view) != n_new || view->nb[1] != pooled->nb[2] ||
+            (m == 0 ? next->op != GGML_OP_CONT || next->src[0] != view : next->op != GGML_OP_ADD || sycl_other_src(next, sum) != view)) {
+            return -1;
+        }
+        sum = next;
+    }
+
+    static constexpr ggml_op tail[] = { GGML_OP_SCALE, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_ROPE, GGML_OP_RESHAPE };
+    for (int t = 0; t < 6; ++t) {
+        const ggml_tensor * node = cgraph->nodes[idx_scale + t];
+        if (node->op != tail[t] || node->type != GGML_TYPE_F32 || (node->src[0] != sum && (node->op != GGML_OP_MUL || node->src[1] != sum))) {
+            return -1;
+        }
+        sum = node;
+    }
+    k.raw     = rows->src[0];
+    k.members = rows->src[1];
+    k.scale   = cgraph->nodes[idx_scale];
+    k.norm    = cgraph->nodes[idx_scale + 1];
+    k.gamma   = sycl_other_src(cgraph->nodes[idx_scale + 2], k.norm);
+    k.rope    = cgraph->nodes[idx_scale + 4];
+
+    int idx_store = idx_scale + 6;
+    while (idx_store < cgraph->n_nodes - 1 && ggml_sycl_is_idle(cgraph->nodes[idx_store]) && idx_store < idx_scale + 8) {
+        ++idx_store;
+    }
+    k.store = cgraph->nodes[idx_store];
+    if (k.store->op != GGML_OP_SET_ROWS || k.store->src[0] != sum) {
+        return -1;
+    }
+    const ggml_tensor * slots = k.store->src[1];
+    const auto is_table = [&](const ggml_tensor * t) { return t->ne[0] == n_dims && t->ne[2] == 1 && t->ne[3] == 1 && t->nb[0] == ggml_type_size(t->type); };
+    const bool are_types_ok = k.raw->type == k.store->type && (k.raw->type == GGML_TYPE_F16 || (k.raw->type == GGML_TYPE_Q8_0 && n_dims % QK8_0 == 0 && k.raw->nb[1] % sizeof(block_q8_0) == 0 && k.store->nb[1] % sizeof(block_q8_0) == 0));
+    if (!are_types_ok || !is_table(k.raw) || !is_table(k.store) || ggml_get_op_params_f32(k.scale, 1) != 0.0f || k.gamma == nullptr || k.gamma == k.norm || k.gamma->type != GGML_TYPE_F32 || !ggml_is_contiguous(k.gamma) ||
+        k.gamma->ne[0] != n_dims || ggml_nrows(k.gamma) != 1 || k.rope->ne[0] != n_dims || k.rope->ne[1] != 1 || k.rope->ne[2] != n_new || !sycl_rope_params_ok(k.rope, false, true, nullptr) ||
+        k.members->type != GGML_TYPE_I32 || !ggml_is_contiguous(k.members) || ggml_nelements(k.members) != n_members * n_new || slots->type != GGML_TYPE_I64 || !ggml_is_contiguous(slots) || ggml_nelements(slots) != n_new ||
+        n_dims > 512 || n_new > 65535) {
+        return -1;
+    }
+
+    std::vector<const ggml_tensor *> nodes;
+    for (int j = i; j <= idx_store; ++j) {
+        if (!ggml_sycl_is_idle(cgraph->nodes[j])) {
+            nodes.push_back(cgraph->nodes[j]);
+        }
+    }
+    return ggml_sycl_match_run(cgraph, i, nodes, { k.store }) > 0 ? idx_store : -1;
+}

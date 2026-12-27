@@ -53,6 +53,20 @@ bool ggml_sycl_is_whole(const ggml_tensor * t, const ggml_tensor * of);
 int ggml_sycl_gather_run(ggml_cgraph * cgraph, const std::vector<const ggml_tensor *> & nodes, const std::vector<const ggml_tensor *> & outputs, ggml_backend_graph_optimize_params * params);
 int ggml_sycl_match_run(const ggml_cgraph * cgraph, int i, const std::vector<const ggml_tensor *> & nodes, const std::vector<const ggml_tensor *> & outputs, const ggml_tensor * updated = nullptr, const std::vector<const ggml_tensor *> & scratch = {});
 
+// The new keys of the blocks of a k-pool indexer: the mean of the raw keys of the cells of a block, then norm and rope, stored in the table of the block keys
+struct ggml_sycl_kpool_nodes {
+    const ggml_tensor * raw;      // the keys of all cells
+    const ggml_tensor * members;  // the cells of the new blocks
+    const ggml_tensor * scale;
+    const ggml_tensor * norm;
+    const ggml_tensor * gamma;    // the weights of the norm
+    const ggml_tensor * rope;
+    const ggml_tensor * store;
+};
+
+// returns the index of the store, or -1
+int  ggml_sycl_match_kpool_rope_set_rows(const ggml_cgraph * cgraph, int i, ggml_sycl_kpool_nodes & nodes);
+
 void ggml_sycl_opt_for_reorder_dmmv(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
                                     const ggml_tensor * src1, ggml_tensor * dst);
 
