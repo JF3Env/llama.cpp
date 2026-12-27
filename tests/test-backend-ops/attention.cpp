@@ -80,6 +80,41 @@ struct test_soft_max : public test_case {
     }
 };
 
+// values masked with -inf must get exactly 0, the log makes any other small value visible
+struct test_soft_max_masked : public test_case {
+    const std::array<int64_t, 4> ne;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SOFT_MAX";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR1(ne) + ",masked=1";
+    }
+
+    explicit test_soft_max_masked(std::array<int64_t, 4> ne) : ne(ne) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_set_name(a, "a");
+
+        ggml_tensor * out = ggml_log(ctx, ggml_soft_max(ctx, a));
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_get_tensor(ctx, "a");
+        std::vector<float> data(ggml_nelements(a));
+        for (size_t i = 0; i < data.size(); i++) {
+            data[i] = i % 3 == 0 ? 0.1f * (i % 7) : -INFINITY;
+        }
+        ggml_backend_tensor_set(a, data.data(), 0, ggml_nbytes(a));
+    }
+};
+
 // GGML_OP_SOFT_MAX_BACK
 struct test_soft_max_back : public test_case {
     const ggml_type type;
@@ -931,7 +966,7 @@ struct test_lightning_indexer : public test_case {
         ggml_set_param(k);
         if (pad) {
             ggml_set_name(k, "k_base");
-            k = ggml_view_4d(ctx, k, hsk, 1, kv, ns, k->nb[1], k->nb[2], k->nb[3], pad * ggml_type_size(type_K));
+            k = ggml_view_4d(ctx, k, hsk, 1, kv, ns, k->nb[1], k->nb[2], k->nb[3], ggml_row_size(type_K, pad));
         }
         ggml_set_name(k, "k");
 
@@ -1453,6 +1488,8 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         }
     }
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {16, 2, 32, 1}, true,  true,  GGML_TYPE_F32, {1, 1}, 0.1f, 0.0f));
+    test_cases.emplace_back(new test_soft_max_masked({16, 4, 2, 1}));
+    test_cases.emplace_back(new test_soft_max_masked({1024, 2, 1, 1}));
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {16, 2, 32, 1}, true,  false, GGML_TYPE_F16, {1, 1}, 0.1f, 0.0f));
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {16, 2, 32, 1}, false, true,  GGML_TYPE_F32, {1, 1}, 0.1f, 0.0f));
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {32, 2, 32, 1}, true,  true,  GGML_TYPE_F32, {1, 1}, 0.1f, 0.0f));
@@ -2260,7 +2297,7 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             }
         }
     }
-    for (ggml_type type_K : { GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+    for (ggml_type type_K : { GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0 }) {
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 1000, 33, 2, 1, type_K));
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 4097, 33, 1, 1, type_K));
     }
@@ -2271,6 +2308,7 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, type_K, 16));
     }
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, GGML_TYPE_F32, 1));
+    test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, GGML_TYPE_Q8_0, 32));
 
     // a range of keys as the mask
     for (ggml_type type_K : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
