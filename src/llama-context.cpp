@@ -2432,9 +2432,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     llm_graph_result *   res       = dgraph ? dgraph->res.get() : get_gf_res_prev();
     ggml_backend_sched * cur_sched = dgraph ? dgraph->sched.get() : sched.get();
 
-    gparams.res = res;
+    gparams.res   = res;
+    gparams.sched = cur_sched;
+    gparams.cb    = graph_get_cb(cur_sched);
 
     auto * gf = res->get_gf();
+
+    // the schedulers share the compute buffers
+    if (sched_active != nullptr && sched_active != cur_sched) {
+        ggml_backend_sched_synchronize(sched_active);
+    }
 
     const bool reuse_ok = !graph_reuse_disable &&
                (dgraph ? dgraph->active : gf_res_prev_active == res) &&
@@ -3837,7 +3844,7 @@ llm_graph_params llama_context::graph_params(
         /*.w_scales    =*/ &model.w_scales,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
-        /*.cb          =*/ graph_get_cb(),
+        /*.cb          =*/ graph_get_cb(sched.get()),
         /*.res         =*/ res,
     };
 }
@@ -3991,8 +3998,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     return true;
 }
 
-llm_graph_cb llama_context::graph_get_cb() const {
-    return [&](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
+llm_graph_cb llama_context::graph_get_cb(ggml_backend_sched_t sched) const {
+    return [this, sched](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
         if (il >= 0) {
             ggml_format_name(cur, "%s-%d", name, il);
         } else {
@@ -4009,7 +4016,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
                 for (const auto & backend : backends) {
                     if (ggml_backend_get_device(backend.get()) == dev_layer) {
                         if (ggml_backend_supports_op(backend.get(), cur)) {
-                            ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
+                            ggml_backend_sched_set_tensor_backend(sched, cur, backend.get());
                         }
                     }
                 }
