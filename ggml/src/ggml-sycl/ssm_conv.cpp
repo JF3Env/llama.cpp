@@ -483,9 +483,9 @@ bool ggml_sycl_match_conv_window(const ggml_cgraph * cgraph, int node_idx, ggml_
         return false;
     }
     if (state_base == cache) {
-        // exception: with one token, each work-item reads the 3 state values of its channel before it writes the same 3 values
+        // exception: the work-item that writes the 3 state values of a channel is the only one that reads them, and it reads them first
         const ggml_tensor * dst = r.cpy[0]->src[1];
-        if (xt->ne[0] != 1 || r.n_slots != 1 || state->view_offs != dst->view_offs || state->nb[2] != dst->nb[1] ||
+        if (r.n_slots != 1 || state->view_offs != dst->view_offs || (n_seqs > 1 && state->nb[2] != dst->nb[1]) ||
             state->nb[0] != sizeof(float) || state->nb[1] != state_cols * sizeof(float)) {
             return false;
         }
@@ -550,7 +550,7 @@ struct conv_window_slots {
 };
 
 // Each work-item slides a four-value window over up to eight tokens.
-// Token max(0, w - 3) writes cache column w, so each cache value has one writer.
+// The work-items of the first tokens write the cache: only they read the old state, which can be the cache itself.
 static void kernel_ssm_conv_window(queue & q, const float * state, const float * x, const float * weights,
                                    const float * bias, float * dst, conv_window_slots slots, int d_inner, int n_t,
                                    int n_s, int64_t st_col, int64_t st_ch, int64_t st_seq, int64_t x_tok,
@@ -576,11 +576,25 @@ static void kernel_ssm_conv_window(queue & q, const float * state, const float *
         const float * sp = state + s * st_seq + c * st_ch;
         const float * xp = x + s * x_seq + c * x_ch;
 
+        const auto column = [=](int w) { return w < NC ? sp[w * st_col] : xp[(w - NC) * x_tok]; };
+
         float win[DC];
 #pragma unroll
         for (int k = 0; k < NC; ++k) {
-            const int w = t0 + k;
-            win[k + 1] = w < NC ? sp[w * st_col] : xp[(w - NC) * x_tok];
+            win[k + 1] = column(t0 + k);
+        }
+
+        for (int p = 0; t0 == 0 && p < slots.n; ++p) {
+            float   tail[NC];
+            float * cd = slots.dst[p] + s * cache_seq + static_cast<size_t>(c) * NC;
+#pragma unroll
+            for (int k = 0; k < NC; ++k) {
+                tail[k] = column(slots.s_idx[p] + k);
+            }
+#pragma unroll
+            for (int k = 0; k < NC; ++k) {
+                cd[k] = tail[k];
+            }
         }
 
         float cw[DC];
@@ -606,19 +620,6 @@ static void kernel_ssm_conv_window(queue & q, const float * state, const float *
                 sumf += b;
             }
             dst[(static_cast<size_t>(s) * n_t + t) * d_inner + c] = op_silu(sumf);
-
-            // constant win[] indices keep the window in registers
-            for (int p = 0; p < slots.n; ++p) {
-                float * cd = slots.dst[p] + s * cache_seq + static_cast<size_t>(c) * NC;
-#pragma unroll
-                for (int k = 0; k < DC; ++k) {
-                    const int w = t + k;
-                    const int j = w - slots.s_idx[p];
-                    if (j >= 0 && j < NC && sycl::max(w - NC, 0) == t) {
-                        cd[j] = win[k];
-                    }
-                }
-            }
         }
     });
 }

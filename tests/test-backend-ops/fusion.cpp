@@ -5154,6 +5154,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     }
     test_cases.emplace_back(new test_ssm_conv_state(10240, 1, 1, false, false));
     test_cases.emplace_back(new test_ssm_conv_state(256,   3, 5, false, false));
+    test_cases.emplace_back(new test_ssm_conv_state(1024, 130, 2, false, false));
     // BF16 x: the state is cast to BF16 before the concat; the stored window is exact, so it is also checked alone
     test_cases.emplace_back(new test_ssm_conv_state(1024,  2, 2, false, false, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_ssm_conv_state(1024,  2, 2, false, false, GGML_TYPE_BF16, true));
