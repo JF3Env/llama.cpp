@@ -152,14 +152,15 @@ static void dsv4_hc_comb_f32_sycl(
         });
 }
 
-// tunable: one work-item per (embedding element, stream, token)
+// tunable: one work-item per (T of the row, stream, token)
 static constexpr int dsv4_hc_post_block_size = 256;
 
 // comb == nullptr is identity mixing: each destination stream keeps its own residual
 // instead of summing across the streams.
-template <bool has_comb>
+// T is float, or float4 for rows of whole vectors: n_embd and the strides of x, residual and dst count in T
+template <typename T, bool has_comb>
 static void dsv4_hc_post_f32_sycl(
-        const float * x, const float * residual, const float * post, const float * comb, float * dst,
+        const T * x, const T * residual, const float * post, const float * comb, T * dst,
         int64_t n_embd, int64_t hc, int64_t n_tokens,
         int64_t sx0, int64_t sx1,
         int64_t sr0, int64_t sr1, int64_t sr2,
@@ -167,23 +168,20 @@ static void dsv4_hc_post_f32_sycl(
         int64_t sc0, int64_t sc1, int64_t sc2,
         int64_t sd0, int64_t sd1, int64_t sd2,
         queue_ptr stream) {
-    const int64_t nr = n_embd * hc * n_tokens;
     const int64_t block_size = dsv4_hc_post_block_size;
-    const int64_t num_blocks = (nr + block_size - 1) / block_size;
+    const int64_t num_blocks = (n_embd + block_size - 1) / block_size;
 
     stream->parallel_for(
-        sycl::nd_range<1>(sycl::range<1>(num_blocks * block_size), sycl::range<1>(block_size)),
-        [=](sycl::nd_item<1> item) {
-            const int64_t ir = item.get_global_id(0);
-            if (ir >= nr) {
+        sycl::nd_range<3>(sycl::range<3>(n_tokens, hc, num_blocks * block_size), sycl::range<3>(1, 1, block_size)),
+        [=](sycl::nd_item<3> item) {
+            const int64_t it   = item.get_global_id(0);
+            const int64_t idst = item.get_global_id(1);
+            const int64_t i0   = item.get_global_id(2);
+            if (i0 >= n_embd) {
                 return;
             }
 
-            const int64_t i0   = ir % n_embd;
-            const int64_t idst = (ir / n_embd) % hc;
-            const int64_t it   = ir / (n_embd * hc);
-
-            float sum = x[i0*sx0 + it*sx1] * post[idst*sp0 + it*sp1];
+            T sum = x[i0*sx0 + it*sx1] * post[idst*sp0 + it*sp1];
             if constexpr (has_comb) {
                 for (int64_t isrc = 0; isrc < hc; ++isrc) {
                     sum += residual[i0*sr0 + isrc*sr1 + it*sr2] * comb[idst*sc0 + isrc*sc1 + it*sc2];
@@ -317,22 +315,34 @@ void ggml_sycl_op_dsv4_hc_post(ggml_backend_sycl_context & ctx, ggml_tensor * ds
 
     queue_ptr stream = ctx.stream();
 
-    const auto launch = [&](auto has_comb) {
-        dsv4_hc_post_f32_sycl<decltype(has_comb)::value>(
-            (const float *) x->data, (const float *) residual->data,
-            (const float *) post->data, comb ? (const float *) comb->data : nullptr, (float *) dst->data,
-            n_embd, hc, n_tokens,
-            nbx0 / sizeof(float), nbx1 / sizeof(float),
-            nbr0 / sizeof(float), nbr1 / sizeof(float), nbr2 / sizeof(float),
+    const auto launch = [&](auto type, auto has_comb) {
+        using T = decltype(type);
+        dsv4_hc_post_f32_sycl<T, decltype(has_comb)::value>(
+            (const T *) x->data, (const T *) residual->data,
+            (const float *) post->data, comb ? (const float *) comb->data : nullptr, (T *) dst->data,
+            n_embd * sizeof(float) / sizeof(T), hc, n_tokens,
+            nbx0 / sizeof(float), nbx1 / sizeof(T),
+            nbr0 / sizeof(float), nbr1 / sizeof(T), nbr2 / sizeof(T),
             nbp0 / sizeof(float), nbp1 / sizeof(float),
             nbc0 / sizeof(float), nbc1 / sizeof(float), nbc2 / sizeof(float),
-            nbd0 / sizeof(float), nbd1 / sizeof(float), nbd2 / sizeof(float),
+            nbd0 / sizeof(float), nbd1 / sizeof(T), nbd2 / sizeof(T),
             stream);
     };
+    const auto launch_type = [&](auto type) {
+        if (comb) {
+            launch(type, std::true_type{});
+        } else {
+            launch(type, std::false_type{});
+        }
+    };
 
-    if (comb) {
-        launch(std::true_type{});
+    const auto has_float4_rows = [](const ggml_tensor * t) {
+        const size_t align = sizeof(sycl::float4);
+        return t->nb[0] == sizeof(float) && (uintptr_t) t->data % align == 0 && t->nb[1] % align == 0 && t->nb[2] % align == 0;
+    };
+    if (n_embd % 4 == 0 && has_float4_rows(x) && has_float4_rows(residual) && has_float4_rows(dst)) {
+        launch_type(sycl::float4{});
     } else {
-        launch(std::false_type{});
+        launch_type(float{});
     }
 }
