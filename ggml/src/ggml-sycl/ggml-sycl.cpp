@@ -65,6 +65,7 @@
 #include "ggml-sycl/add-id.hpp"
 #include "ggml-sycl/backend.hpp"
 #include "ggml-sycl/common.hpp"
+#include "ggml-sycl/block-select.hpp"
 #include "ggml-sycl/delta-net.hpp"
 #include "ggml-sycl/dense.hpp"
 #include "ggml-sycl/fattn-few.hpp"
@@ -7385,6 +7386,9 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         if (n_fused == 0) {
             n_fused = ggml_sycl_try_fuse_flash_attn_ext_few(*sycl_ctx, cgraph, i);
         }
+        if (n_fused == 0) {
+            n_fused = ggml_sycl_try_fuse_block_select(*sycl_ctx, cgraph, i);
+        }
         if (n_fused > 0) {
             i += n_fused - 1;
             continue;
@@ -7933,7 +7937,7 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
             i += n - 1;
             continue;
         }
-        if (const int n = ggml_sycl_match_flash_attn_ext_few(ctx, cgraph, i)) {
+        if (const int n = std::max({ ggml_sycl_match_flash_attn_ext_few(ctx, cgraph, i), ggml_sycl_match_block_select(ctx, cgraph, i) })) {
             add_alloc_deps(i, i + n - 1);
             i += n - 1;
             continue;
