@@ -1788,8 +1788,8 @@ struct test_hyper_connection : public test_case {
 
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
-    // the CPU rounds the activations to 8 bits
-    double max_nmse_err() override { return 5e-4; }
+    // the CPU rounds the activations to 8 bits, and one token has only 4 scales, which can all be small
+    double max_nmse_err() override { return inject && n_tokens == 1 ? 1e-2 : 5e-4; }
 
     // the last rows of a tensor, like the scales behind the low rows
     static ggml_tensor * rows_behind(ggml_context * ctx, ggml_tensor * t) { return ggml_view_2d(ctx, t, N_HC, t->ne[1], t->nb[1], ggml_row_size(t->type, N_LOW)); }
@@ -2128,7 +2128,8 @@ struct test_dflash_part : public test_case {
 
     std::vector<ggml_tensor *> fusion_test_nodes() override { return outputs; }
 
-    double max_nmse_err() override { return 5e-4; }
+    // the CPU rounds the inputs of each quantized product to 8 bits, and a FFN has three of them with the large matrices
+    double max_nmse_err() override { return part == "ffn" ? 1e-3 : 5e-4; }
 
     void add_output(ggml_tensor * t, const char * name) {
         ggml_set_name(t, name);
