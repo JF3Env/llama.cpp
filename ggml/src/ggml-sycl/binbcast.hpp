@@ -65,5 +65,8 @@ inline bool ggml_sycl_add_kernel_supports(enum ggml_type src0, enum ggml_type sr
     return false;
 }
 
+// false: dst shares memory with the inputs
+bool ggml_sycl_op_expert_sum(ggml_backend_sycl_context & ctx, const ggml_tensor * experts, const ggml_tensor * weights, ggml_tensor * dst);
+
 #endif //GGML_SYCL_BINBCAST_HPP
 

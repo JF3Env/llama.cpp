@@ -671,3 +671,33 @@ void ggml_sycl_op_add_add_fused(ggml_backend_sycl_context & ctx, ggml_tensor * a
         GGML_ABORT("fatal error");
     }
 }
+
+bool ggml_sycl_op_expert_sum(ggml_backend_sycl_context & ctx, const ggml_tensor * experts, const ggml_tensor * weights, ggml_tensor * dst) {
+    const auto overlaps = [dst](const ggml_tensor * t) {
+        const char * a = (const char *) t->data;
+        const char * b = (const char *) dst->data;
+        return a < b + ggml_nbytes(dst) && b < a + ggml_nbytes(t);
+    };
+    if (overlaps(experts) || overlaps(weights)) {
+        return false;
+    }
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
+
+    const float * x        = (const float *) experts->data;
+    const float * w        = (const float *) weights->data;
+    float *       y        = (float *) dst->data;
+    const int64_t n_embd   = experts->ne[0];
+    const int64_t n_expert = experts->ne[1];
+    ctx.stream()->parallel_for(sycl::range<2>(experts->ne[2], n_embd), [=](sycl::item<2> item) {
+        const int64_t token = item.get_id(0);
+        const int64_t i     = item.get_id(1);
+        const float * xt    = x + token * n_expert * n_embd + i;
+        const float * wt    = w + token * n_expert;
+        float         sum   = xt[0] * wt[0];
+        for (int64_t e = 1; e < n_expert; ++e) {
+            sum += xt[e * n_embd] * wt[e];
+        }
+        y[token * n_embd + i] = sum;
+    });
+    return true;
+}

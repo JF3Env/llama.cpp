@@ -14,4 +14,15 @@
 bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializer_list<enum ggml_op> ops,
                         std::initializer_list<enum ggml_unary_op> unary_ops);
 
+// MUL of the experts [n_embd, n_expert, n_tokens] with their weights [1, n_expert, n_tokens],
+// then a view of each expert and a chain of ADD: the sum of the experts in build_moe_ffn
+struct ggml_sycl_expert_sum {
+    const ggml_tensor * experts = nullptr;
+    const ggml_tensor * weights = nullptr;
+    ggml_tensor *       dst     = nullptr;
+    int                 n_nodes = 0;
+};
+
+bool ggml_sycl_match_expert_sum(const ggml_cgraph * cgraph, int node_idx, ggml_sycl_expert_sum & sum);
+
 #endif  // GGML_SYCL_FUSION_HPP

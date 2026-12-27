@@ -375,3 +375,54 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
     }
     return false;
 }
+
+bool ggml_sycl_match_expert_sum(const ggml_cgraph * cgraph, int node_idx, ggml_sycl_expert_sum & sum) {
+    const ggml_tensor * mul = cgraph->nodes[node_idx];
+    if (!g_ggml_sycl_enable_fusion || mul->op != GGML_OP_MUL || mul->type != GGML_TYPE_F32 || mul->ne[3] != 1) {
+        return false;
+    }
+    const bool          swapped  = ggml_are_same_shape(mul->src[1], mul);
+    const ggml_tensor * experts  = mul->src[swapped ? 1 : 0];
+    const ggml_tensor * weights  = mul->src[swapped ? 0 : 1];
+    const int           n_expert = (int) mul->ne[1];
+    const int           n_nodes  = 2 * n_expert; // MUL, a view of each expert, ADD
+    if (n_expert < 2 || n_nodes > 31 || node_idx + n_nodes > cgraph->n_nodes ||
+        experts->type != GGML_TYPE_F32 || !ggml_are_same_shape(experts, mul) || !ggml_is_contiguous(experts) ||
+        weights->type != GGML_TYPE_F32 || !ggml_is_contiguous(weights) ||
+        weights->ne[0] != 1 || weights->ne[1] != mul->ne[1] || weights->ne[2] != mul->ne[2] || weights->ne[3] != 1) {
+        return false;
+    }
+
+    ggml_op             ops[31] = { GGML_OP_MUL };
+    const ggml_tensor * views[16];
+    const ggml_tensor * last    = nullptr;
+    int                 n_views = 0;
+    int                 n_adds  = 0;
+    for (int i = 1; i < n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[node_idx + i];
+        ops[i] = node->op;
+        if (node->op == GGML_OP_VIEW) {
+            if (n_views == n_expert || node->view_src != mul || node->view_offs != n_views * mul->nb[1] ||
+                node->ne[0] != mul->ne[0] || node->ne[1] != mul->ne[2] || ggml_nrows(node) != node->ne[1] ||
+                node->nb[0] != mul->nb[0] || node->nb[1] != mul->nb[2]) {
+                return false;
+            }
+            views[n_views++] = node;
+        } else if (node->op == GGML_OP_ADD && n_adds + 1 < n_views) {
+            if (node->src[0] != (n_adds == 0 ? views[0] : last) || node->src[1] != views[n_adds + 1]) {
+                return false;
+            }
+            last = node;
+            n_adds++;
+        } else {
+            return false;
+        }
+    }
+    const int out = node_idx + n_nodes - 1;
+    if (n_views != n_expert || n_adds != n_expert - 1 || !ggml_is_contiguous(last) ||
+        !ggml_can_fuse_subgraph(cgraph, node_idx, n_nodes, ops, &out, 1)) {
+        return false;
+    }
+    sum = { experts, weights, cgraph->nodes[out], n_nodes };
+    return true;
+}

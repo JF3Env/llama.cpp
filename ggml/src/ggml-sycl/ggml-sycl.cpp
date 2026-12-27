@@ -7247,6 +7247,12 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 continue;
             }
         }
+        ggml_sycl_expert_sum expert_sum;
+        if (ggml_sycl_match_expert_sum(cgraph, i, expert_sum) &&
+            ggml_sycl_op_expert_sum(*sycl_ctx, expert_sum.experts, expert_sum.weights, expert_sum.dst)) {
+            i += expert_sum.n_nodes - 1;
+            continue;
+        }
         if (node->op == GGML_OP_ADD &&
             ggml_sycl_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL }, {}) &&
             ggml_sycl_op_add_rms_norm_fused(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
@@ -7722,6 +7728,15 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
                                               ggml_backend_graph_optimize_params * params) {
     GGML_UNUSED(backend);
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_sycl_expert_sum expert_sum;
+        if (ggml_sycl_match_expert_sum(cgraph, i, expert_sum)) {
+            // the kernel reads both while it writes the sum
+            for (const ggml_tensor * t : { expert_sum.experts, expert_sum.weights }) {
+                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t->view_src ? t->view_src : t), expert_sum.dst);
+            }
+            i += expert_sum.n_nodes - 1;
+            continue;
+        }
         ggml_sycl_conv_window_match match;
         if (cgraph->nodes[i]->op != GGML_OP_CONCAT || !ggml_sycl_match_conv_window(cgraph, i, match)) {
             continue;
