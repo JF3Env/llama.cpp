@@ -353,8 +353,11 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                 }
                 sycl::group_barrier(it.get_group());
 
-                const int    k_begin = split * p.chunk;
-                const int    k_end   = sycl::min(k_begin + p.chunk, p.ne11);
+                // row lists: the splits take turns by tile, because the rows in use are at the front of the list
+                constexpr bool TURNS = KR && !PIPE;
+                const int    k_begin = TURNS ? split * TK : split * p.chunk;
+                const int    k_end   = TURNS ? p.ne11 : sycl::min(k_begin + p.chunk, p.ne11);
+                const int    k_step  = TURNS ? p.nsplit * TK : TK;
                 const char * Kh      = p.K + seq * p.nb13 + kvh * p.nb12;
                 const char * Vh      = p.V + seq * p.nb23 + kvh * p.nb22;
                 const sycl::half * mrow = p.mask ? (const sycl::half *) (p.mask + (seq % p.ne33) * p.nb33) : nullptr;
@@ -501,7 +504,16 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                 }
 
                 const int nch = (RT + TC - 1) / TC;
-                for (int t0 = k_begin; t0 < k_end; t0 += TK) {
+                for (int t0 = k_begin; t0 < k_end; t0 += k_step) {
+                    if constexpr (TURNS) {
+                        bool used = false;
+                        for (int j = t0 + lane; j < sycl::min(t0 + TK, k_end); j += 16) {
+                            used = used || rows[j] >= 0;
+                        }
+                        if (!sycl::any_of_group(sg, used)) {
+                            continue;
+                        }
+                    }
                     if constexpr (PIPE) {
                         issue(Vh, p.nb21, t0);
                     } else {
@@ -642,7 +654,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                     sycl::group_barrier(it.get_group());
 
                     if constexpr (!PIPE) {
-                        prefetch_rows(Kh, p.nb11, t0 + TK);
+                        prefetch_rows(Kh, p.nb11, t0 + k_step);
                     }
 
                     // O^T = diag(alpha) O^T + V^T P^T. A = V^T (8 dims x 16 keys, lane = key), B = P^T (16 keys x 16 rows)
@@ -1020,8 +1032,8 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
         // the large register file holds PIPE's tile in flight
         launch(std::true_type{});
     } else if constexpr (NR16 == 2) {
-        // the large register file pays off for 32-row launches from about 4K keys
-        if (ne11 >= 4096) {
+        // the large register file pays off for 32-row launches from about 1K keys
+        if (ne11 >= 1024) {
             launch(std::true_type{});
         } else {
             launch(std::false_type{});
@@ -1061,6 +1073,11 @@ template <bool Q8> static void fattn_dpas_dispatch(ggml_backend_sycl_context & c
                     (uintptr_t) t->data % 16 == 0;
     }
 
+    // row lists of up to 16 tokens: staged K/V tiles, so that the two tiles of 16 rows do not both read K and V
+    if (D == 256 && dst->src[5] && ne01 * G > 16 && ne01 <= 16 && aligned16) {
+        fattn_dpas_case<256, 2, 4, 2, 1, Q8>(ctx, dst);
+        return;
+    }
     // single token decode: staged K/V tiles are faster at long context.
     // GGML_SYCL_FA_DPAS_Q8_0_RETILE=1 re-tiles the Q8_0 arm: the staged tile halves to ~17.7 KB SLM
     // (64 keys per tile), doubling work-group co-residency -- measured +9.8-10.5% tg128 at 128k
