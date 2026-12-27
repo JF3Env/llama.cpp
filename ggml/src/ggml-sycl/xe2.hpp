@@ -97,6 +97,29 @@ template <int WORDS> static ESIMD_INLINE simd<uint32_t, WORDS> load_weights(cons
     return load<uint32_t, WORDS>(from, properties{ cache_hint_L1<cache_hint::uncached>, cache_hint_L2<cache_hint::cached>, alignment<8> });
 }
 
+// N values of 4 bytes from the local memory, `at` values behind its start
+template <int N, typename T = float> static ESIMD_INLINE simd<T, N> load_slm(int at) {
+    simd<T, N> v;
+    repeat<N / 64>([&](auto value) SYCL_ESIMD_FUNCTION {
+        constexpr int I = value;
+        v.template select<64, 1>(I * 64) = slm_block_load<T, 64>((at + I * 64) * sizeof(T));
+    });
+    if constexpr (N % 64 != 0) {
+        v.template select<N % 64, 1>(N / 64 * 64) = slm_block_load<T, N % 64>((at + N / 64 * 64) * sizeof(T));
+    }
+    return v;
+}
+
+template <int N, typename T = float> static ESIMD_INLINE void store_slm(int at, simd<T, N> v) {
+    repeat<N / 64>([&](auto value) SYCL_ESIMD_FUNCTION {
+        constexpr int I = value;
+        slm_block_store<T, 64>((at + I * 64) * sizeof(T), v.template select<64, 1>(I * 64));
+    });
+    if constexpr (N % 64 != 0) {
+        slm_block_store<T, N % 64>((at + N / 64 * 64) * sizeof(T), v.template select<N % 64, 1>(N / 64 * 64));
+    }
+}
+
 // the sums over SIZE neighbours, SIZE is a power of 2
 template <int COUNT, int SIZE, typename T = float> static ESIMD_INLINE simd<T, COUNT> sum_neighbours(simd<T, COUNT * SIZE> v) {
     if constexpr (SIZE == 1) {
@@ -121,11 +144,46 @@ template <int COUNT, int SIZE, typename T = float> static ESIMD_INLINE simd<T, C
     }
 }
 
+// the sum of COUNT rows of N values, COUNT is a power of 2
+template <int COUNT, int N, typename T = float> static ESIMD_INLINE simd<T, N> sum_rows(simd<T, COUNT * N> v) {
+    if constexpr (COUNT == 1) {
+        return v;
+    } else {
+        constexpr int HALF = COUNT * N / 2;
+        return sum_rows<COUNT / 2, N, T>(simd<T, HALF>(v.template select<HALF, 1>(0) + v.template select<HALF, 1>(HALF)));
+    }
+}
+
+// the maxima of COUNT rows of N values, COUNT is a power of 2
+template <int COUNT, int N, typename T = float> static ESIMD_INLINE simd<T, N> max_rows(simd<T, COUNT * N> v) {
+    if constexpr (COUNT == 1) {
+        return v;
+    } else {
+        constexpr int HALF = COUNT * N / 2;
+        return max_rows<COUNT / 2, N, T>(max<T>(simd<T, HALF>(v.template select<HALF, 1>(0)), simd<T, HALF>(v.template select<HALF, 1>(HALF))));
+    }
+}
+
 static constexpr float LOG2_E = 1.44269504088896341f;
 static constexpr float LN_2   = 0.693147180559945309f;
 
 template <int N> static ESIMD_INLINE simd<float, N> sigmoid(simd<float, N> x) {
     return 1.0f / (1.0f + exp2(simd<float, N>(x * -LOG2_E)));
+}
+
+// The Hadamard transform of each block of `size` values, a power of 2. Every step takes the lowest bit of the index and puts it on top, so after all bits the values are in their order again.
+template <int N> static ESIMD_INLINE void hadamard(simd<float, N> & v, int size) {
+    for (int step = 1; step < N; step *= 2) {
+        simd<float, N / 2> even = v.template select<N / 2, 2>(0), odd = v.template select<N / 2, 2>(1);
+        if (step < size) {
+            v.template select<N / 2, 1>(0)     = even + odd;
+            v.template select<N / 2, 1>(N / 2) = even - odd;
+        } else {
+            v.template select<N / 2, 1>(0)     = even;
+            v.template select<N / 2, 1>(N / 2) = odd;
+        }
+    }
+    v *= (float) rsqrt(simd<float, 1>((float) size))[0];
 }
 
 // rows [n_inputs, n_tokens]

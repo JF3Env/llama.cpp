@@ -30,6 +30,9 @@ bool ggml_sycl_is_idle(const ggml_tensor * node);
 
 struct ggml_backend_graph_optimize_params;
 
+// true if t has all values of the result `of`, in the same order and without gaps
+bool ggml_sycl_is_whole(const ggml_tensor * t, const ggml_tensor * of);
+
 // A launch can compute nodes that are not neighbors. graph_optimize moves them into one run, with the views of their results, and the launch is found again at the first node of the run.
 // `nodes` has all nodes that the launch computes, the last one in the graph is the last one here. The rest of the graph reads only `outputs`, a part of them, and what the nodes store into other tensors.
 //

@@ -53,6 +53,10 @@ static int sycl_node_idx(const ggml_cgraph * cgraph, const ggml_tensor * t, int 
     return -1;
 }
 
+bool ggml_sycl_is_whole(const ggml_tensor * t, const ggml_tensor * of) {
+    return ggml_sycl_view_root(t) == of && t->view_offs == 0 && ggml_nelements(t) == ggml_nelements(of) && ggml_is_contiguous(t) && ggml_is_contiguous(of);
+}
+
 static bool sycl_is_store(const ggml_tensor * node) {
     return !ggml_sycl_is_idle(node) && node->view_src != nullptr;
 }
