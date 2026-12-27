@@ -11367,8 +11367,6 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
     const int64_t K = ggml_get_op_params_i32(dst, 0);
     GGML_ASSERT(K >= 1);
-    // per-seq stride in floats (seq s starts at state + s * seq_stride)
-    const int64_t state_seq_stride = src_state->nb[3] / sizeof(float);
 
     // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
     const ggml_tensor * src_pk    = dst->src[6];
@@ -11400,8 +11398,6 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     // snapshot slot mapping: slot 0 = most recent state, slot s = s tokens back.
     // When n_tokens < K only slots 0..n_tokens-1 are written; older slots are caller-owned.
 
-    const float * state_in_base = (const float *)src_state->data;
-
   //const int64_t rq1 = nev1 / neq1;
   //const int64_t rk1 = nev1 / nek1;
     const int64_t rq3 = nev3 / neq3;
@@ -11426,9 +11422,12 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
             : state_out_base + (iv3 * H + iv1) * S_v * S_v;
 
         // copy input state into the working buffer and operate in-place
-        // state layout [S_v, S_v, H, n_seqs]: seq iv3 starts at iv3 * state_seq_stride.
-        const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
-        memcpy(s_out, s_in, S_v * S_v * sizeof(float));
+        const char * s_in = (const char *) src_state->data + iv3 * src_state->nb[3] + iv1 * src_state->nb[2];
+        if (src_state->type == GGML_TYPE_F16) {
+            ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) s_in, s_out, S_v * S_v);
+        } else {
+            memcpy(s_out, s_in, S_v * S_v * sizeof(float));
+        }
 
         if (src_pk) {
             const int64_t n_r = ((const int32_t *) src_n_rep->data)[iv3];

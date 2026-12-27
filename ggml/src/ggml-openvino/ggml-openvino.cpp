@@ -3188,6 +3188,9 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         break;
     }
     case GGML_OP_GATED_DELTA_NET: {
+        if (op->src[5]->type != GGML_TYPE_F32) {
+            return {false, "GATED_DELTA_NET with a non-F32 state is not supported"};
+        }
         const char * reason = nullptr;
         // a VIEW of the PERMUTE (v with padded heads) is still a permuted v
         const ggml_tensor * v_src = op->src[2]->op == GGML_OP_VIEW ? op->src[2]->src[0] : op->src[2];

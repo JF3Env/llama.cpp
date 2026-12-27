@@ -455,6 +455,97 @@ struct test_gated_delta_net_replay : public test_case {
     }
 };
 
+// GGML_OP_GATED_DELTA_NET with an F32 or F16 state. store: + the CPY of the new state into the cache, as the models build it
+struct test_gated_delta_net_state : public test_gated_delta_net_replay {
+    // lives in recurrent.cpp, its fused cases too
+    test_group group(ggml_tensor *) override { return TEST_GROUP_RECURRENT; }
+
+    const ggml_type type_state;
+    const bool      replay;
+    const bool      store;
+
+    ggml_tensor * out_node   = nullptr;
+    ggml_tensor * state_node = nullptr;
+    ggml_tensor * cache_node = nullptr; // store: the whole cache, to find writes outside the stored rows
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GATED_DELTA_NET_STATE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return test_gated_delta_net_replay::vars() + "," + VARS_TO_STR3(type_state, replay, store);
+    }
+
+    test_gated_delta_net_state(ggml_type type_state, int64_t head_count, int64_t head_size, int64_t n_seq_tokens, int64_t n_seqs,
+            bool kda, bool replay, bool keep, bool store)
+        : test_gated_delta_net_replay(head_count, head_size, n_seq_tokens, n_seqs, 1, kda, 4, keep),
+          type_state(type_state), replay(replay), store(store) {}
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        if (store) {
+            return { out_node, state_node, cache_node };
+        }
+        return { out_node, state_node };
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t S  = head_size;
+        const int64_t H  = head_count;
+        const int64_t D  = S*S*H;
+        const int64_t g0 = kda ? S : 1;
+
+        ggml_tensor * q     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H, n_seq_tokens, n_seqs);
+        ggml_tensor * k     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H, n_seq_tokens, n_seqs);
+        ggml_tensor * v     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H, n_seq_tokens, n_seqs);
+        ggml_tensor * g     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, g0, H, n_seq_tokens, n_seqs);
+        ggml_tensor * beta  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, n_seq_tokens, n_seqs);
+        ggml_tensor * state = ggml_new_tensor_4d(ctx, type_state, S, S, H, n_seqs);
+        ggml_set_name(v,    "v");
+        ggml_set_name(g,    "g");
+        ggml_set_name(beta, "beta");
+
+        q = ggml_l2_norm(ctx, q, 1e-6f);
+        k = ggml_l2_norm(ctx, k, 1e-6f);
+
+        ggml_tensor * pk    = nullptr;
+        ggml_tensor * pv    = nullptr;
+        ggml_tensor * pgb   = nullptr;
+        ggml_tensor * n_rep = nullptr;
+        if (replay) {
+            pk    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S,  H, n_pend,   n_seqs);
+            pv    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S,  H, n_pend,   n_seqs);
+            pgb   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, g0, H, 2*n_pend, n_seqs);
+            n_rep = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
+            ggml_set_name(pk,    "pend_k");
+            ggml_set_name(pv,    "pend_v");
+            ggml_set_name(pgb,   "pend_gb");
+            ggml_set_name(n_rep, "n_rep");
+        }
+
+        ggml_tensor * gdn = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, pk, pv, pgb, n_rep, keep);
+
+        const int64_t n_attn = S*H*n_seq_tokens*n_seqs;
+        state_node = ggml_view_2d(ctx, gdn, D, n_seqs, D*sizeof(float), n_attn*sizeof(float));
+        if (store) {
+            ggml_tensor * cache = ggml_new_tensor_2d(ctx, type_state, D, n_seqs + 2); // one row before and one after the stored rows
+            state_node = ggml_cpy(ctx, state_node, ggml_view_2d(ctx, cache, D, n_seqs, cache->nb[1], cache->nb[1]));
+            cache_node = ggml_view_2d(ctx, cache, D, n_seqs + 2, cache->nb[1], 0);
+        } else {
+            state_node = ggml_scale(ctx, state_node, 2.0f);
+        }
+        ggml_build_forward_expand(gf, state_node);
+        if (store) {
+            ggml_build_forward_expand(gf, cache_node);
+        }
+
+        out_node = ggml_scale(ctx, ggml_view_1d(ctx, gdn, n_attn, 0), 2.0f);
+        return out_node;
+    }
+};
+
 // GGML_OP_GATED_LINEAR_ATTN
 struct test_gla : public test_case {
     const ggml_type type;
@@ -612,6 +703,19 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 8, 2, 3, false, 8, keep));
         test_cases.emplace_back(new test_gated_delta_net_replay(4, 32,  1, 2, 2, false, 3, keep));
         test_cases.emplace_back(new test_gated_delta_net_replay(4, 64,  3, 2, 1, true,  4, keep));
+    }
+    for (ggml_type type_state : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+        for (bool store : { false, true }) {
+            // few and many heads, one token, the chunked kernels, KDA, replay
+            test_cases.emplace_back(new test_gated_delta_net_state(type_state,  4,  64,  4, 2, false, false, false, store));
+            test_cases.emplace_back(new test_gated_delta_net_state(type_state, 32, 128,  1, 1, false, false, false, store));
+            test_cases.emplace_back(new test_gated_delta_net_state(type_state, 16, 128, 65, 2, false, false, false, store));
+            test_cases.emplace_back(new test_gated_delta_net_state(type_state, 32, 128,  4, 1, true,  false, false, store));
+            for (bool keep : { true, false }) {
+                test_cases.emplace_back(new test_gated_delta_net_state(type_state,  4,  64, 3, 2, true,  true, keep, store));
+                test_cases.emplace_back(new test_gated_delta_net_state(type_state, 32, 128, 1, 1, false, true, keep, store));
+            }
+        }
     }
     // Prefill sized to exercise chunked kernels that support replay.
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   65, 1, 1, false, 4, false));
